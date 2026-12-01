@@ -413,7 +413,29 @@ def route(store: Store, cwd: Path, query: str, session: str,
 
 def execute_solution(store: Store, workspace: str, solution: str, session: str,
                      invocation: str, parameters: Dict[str, Any], actual: Dict[str, Any],
-                     verify_candidate: bool = False, approve: bool = False) -> Dict[str, Any]:
+                     verify_candidate: bool = False, approve: bool = False,
+                     time_episode: Optional[str] = None) -> Dict[str, Any]:
+    if time_episode is not None:
+        identifier(time_episode, "Investigation episode")
+        require(not time_episode.startswith("import:") and not verify_candidate and session != "bundle-import",
+                "Only a local production invocation can settle investigation time")
+    result = _execute_solution(store, workspace, solution, session, invocation, parameters, actual,
+                               verify_candidate, approve)
+    if time_episode is not None and result["status"] == "LOCAL_SOLVED":
+        from .investigation import record_time
+        try:
+            receipt = record_time(store, workspace, time_episode, "reuse", "solution", solution, result["version"],
+                                  "resolution", parameters, None, True, result["run_id"])
+        except RuntimeErrorBase as exc:
+            # Accounting must not turn a successfully executed contract into a failed operation to retry.
+            receipt = {"status": "NOT_RECORDED", "reason": str(exc)}
+        return dict(result, investigation_time=receipt)
+    return result
+
+
+def _execute_solution(store: Store, workspace: str, solution: str, session: str,
+                      invocation: str, parameters: Dict[str, Any], actual: Dict[str, Any],
+                      verify_candidate: bool, approve: bool) -> Dict[str, Any]:
     identifier(session, "Session")
     identifier(invocation, "Invocation")
     load_policy(store, workspace)
@@ -509,6 +531,7 @@ def execute_solution(store: Store, workspace: str, solution: str, session: str,
     safe_outputs, redactions = sanitize(outputs, privacy_key(store))
     require(not redactions, "Execution evidence changed under redaction; cannot claim success")
     report = {"status": "LOCAL_SOLVED" if verdict == "PASS" else "FAILED", "run_id": run_id,
+              "verification_trial": verify_candidate,
               "solution": solution, "version": record["version"], "parameters": parameters, "checks": checks,
               "assertions": assertions, "outputs": safe_outputs,
               "result": bind(spec["result"], parameters, safe_outputs) if verdict == "PASS" else None,

@@ -27,13 +27,28 @@ Most coding-agent "memory" features are invisible, single-vendor prose scratchpa
   - One-click **AirDrop** share (`NSSharingService(.sendViaAirDrop)`) and `.noomesh` import directly from the macOS Menu Bar HUD: the receiving Mac verifies `manifest.json` `SHA-256` digests, merges content-hash lineages (`NOOP` / `FAST_FORWARDED` / non-destructive `CONFLICT_PENDING`), re-attests anchors against its own local branch (`APPLICABLE` / `SOFT_DRIFT` / `BRANCH_MISMATCH`), and downgrades external-runner contracts until locally re-approved.
 - **Deterministic Offline Consolidation (`llr dream-pass` & Idle Auto-Dream)**
   - Audits symbol-anchor drift, repairs sharded `L1` theme links with optimistic CAS and bloat warnings, and surfaces sanitized `fail -> pass` debugging turnarounds—running with zero LLM calls via CLI, MCP (`local_learning_dream`), or automatically before the Host's 10-minute idle shutdown (`--auto-dream-source`).
+  - Supports optional, pre-approved **workspace-scoped Dream collectors** (`llr dream-collector-register`, stored privately in `~/.local-learning-runtime/dream-collectors.json` outside Git): a workspace can attach its own zero-model external evidence collector during `APPLIED` dream passes while leaving unrelated workspaces and the core engine completely generic.
 - **Native macOS Liquid Glass Menu Bar HUD (`llr menubar-*`)**
   - Standalone zero-Dock-icon AppKit + SwiftUI floating glass panel (`NSGlassEffectView` on macOS 26+ with `NSVisualEffectView` fallback, crowned by a custom **Throne-Crown, Doctrine-Tome & Contract-Cog** template emblem).
   - Displays stable, anti-jitter **Active Session Tasks** (auto-extracting clean titles from Copilot/Codex metadata and compacting PR/Bug/IcM URLs), exact local doctrine invoked per session, chronological learning/hit feeds, **click-to-inspect full doctrine detail** with one-click Markdown copy and *Open in VS Code* source links, plus one-click offline HTML portal export and `dream-pass` triggers.
+  - Home shows up to three plain-language shortcuts, not category counts. An active memo or verified task needs a short scenario-and-rule or action title
+    and active use of its current version by at least three distinct sessions in the past 30 days. Explicit lookups, detail requests and non-training
+    executions count; repeated calls in one session, automatic context injection, imports and HUD browsing do not. If none qualify, there are no shortcuts.
+  - **All knowledge** still lists guidance, verified tasks and evidence, including rarely used records. Opening a task previews it; it never runs the contract.
+  - **View evidence** expands the item's supporting material. A separate searchable **Evidence library** keeps standalone Claims accessible.
+    Same-title records in one workspace can be expanded individually. A shared file revision and symbol identify related observations, not proof of a rule.
+    Browsing any of these views does not count as a knowledge hit.
+    - Session cards show every distinct recalled item, including unpublished candidates from retrieval receipts and Userbot's revision-pinned session reads.
+      Candidates and legacy experience remain labeled as unverified, with read-only details; they are not promoted to verified knowledge or credited as token savings.
+      Historical session hits are not hidden by newer activity in other sessions or a four-item display limit.
   - Queries SQLite read-only and checks `host-owner.lock` via non-blocking `flock` so UI refreshes never wake a sleeping Host or reset its idle timer.
 - **Token Savings Gas Gauge & Per-Item Ledger**
   - Tracks acquisition token cost (automatically captured from incremental non-cached Copilot turn telemetry, or computed conservatively from bounded source anchors and evidence blobs) against injected payload overhead.
-  - Renders a 240° radial **Gas Gauge** (cumulative net saved tokens, 24h delta, acquisition investment, ROI multiple, and next milestone target), deduplicates shared source anchors within the same retrieval batch, and shows a 4-cell Token Ledger on every doctrine item.
+  - The 240° **Gas Gauge** stays visible on the home screen even when there are no frequent items. Click it for the 24-hour hit breakdown.
+    It shows cumulative net savings, the 24-hour delta, acquisition cost, ROI, and the next milestone. Shared anchors count once per retrieval batch;
+    each doctrine item also has a four-cell Token Ledger.
+- **Investigation Time Saved (estimate)**: Expand **Investigation time statistics** below the gauge and click the clock to see confirmed cases. Each compares first-discovery time with
+  reuse time for the same item version, conditions and endpoint. Slower outcomes remain negative; unknown durations are not counted as zero.
 - **Single-Session Command & Mobile Relay (`Teams Workflows` + Multi-Mac)**
   - **Presence-Aware Continuation (`--away-only`)**: Queries macOS `IOConsoleUsers` screen-lock state and `HIDIdleTime` so local turns stay silent while you are actively typing at your Mac, and seamlessly switch to Microsoft Teams Adaptive Cards (`PostCardAndWaitForResponse` with Entra ID `az` Bearer auth) when your screen locks or goes idle.
   - **Mid-Turn Mobile Decisions**: Send radio-button + free-text Adaptive Cards mid-turn from VS Code (`ask_teams_choice`) or any MCP client (`local_learning_ask_choice`) and resume execution immediately upon mobile reply.
@@ -224,6 +239,33 @@ NooMesh never fabricates arbitrary "tokens saved" numbers:
 2. **Net Marginal Reuse**: `saved_tokens = max(0, acquisition_tokens - injected_tokens)` (`injected_tokens = 0` for zero-model `P/R/Q` executions).
 3. **Shared-Anchor Deduplication**: If a single turn retrieves both a `Memo` and a `Claim` anchored to the same `.kt` / `.py` / `.ts` source files, overlapping source files are counted **once** per turn batch—never double-counted.
 
+#### Investigation time: compare outcomes, not lookups
+Start one episode at the **first relevant investigative action**, before looking for reusable knowledge. Pause when switching tasks or waiting on a
+person; resume with `time-start`. Include work on the issue and necessary blocking checks. Agents working on the same issue on this Mac share the
+episode ID and use separate `--lane` IDs. Overlapping active intervals count once, not as person-hours. The clock does not infer idle time.
+
+```bash
+# Original discovery. Pause at the verified endpoint if the item is published later.
+llr time-start --workspace demo/android --episode first-dns
+llr time-pause --workspace demo/android --episode first-dns
+llr time-record baseline --workspace demo/android --episode first-dns --kind memo --subject dns-fix --version 1 --endpoint diagnosis --approve
+
+# Later occurrence. Confirm only if this knowledge actually helped verify the same cause.
+llr time-start --workspace demo/android --episode wifi-switch-2
+llr time-record reuse --workspace demo/android --episode wifi-switch-2 --kind memo --subject dns-fix --version 1 --endpoint diagnosis --approve
+llr menubar-time
+```
+
+- Choose `diagnosis` for confirming a cause, `resolution` for verifying a result. `--case <json-file>` distinguishes conditions;
+  for contracts it is the full parameter object. Attribute each issue to one primary item even if several were consulted.
+- `--approve` on a manual receipt attests to the outcome, use of that item, and complete active periods. If a timer was missed or left running,
+  use `--estimate-seconds N` only for an explicitly sourced estimate. An untimed reuse stays unknown; there is no token-to-time conversion.
+- A production `solution-execute --time-episode <id>` (MCP: `time_episode`) can settle the comparison using its verified local run.
+  Alternatively pass `--run <run_id>` to `time-record reuse`. Failed runs, training, import verification, retrieval and HUD browsing earn nothing.
+- The difference **first minus repeat** is an estimate, even when both durations were timed. The ledger separates timed comparisons from those
+  containing an estimate and freezes the comparison at confirmation. AirDrop carries only acquisition duration, basis, endpoint and case digest;
+  activity spans, episode IDs and reuse receipts stay on the originating Mac.
+
 #### D. Portable `.noomesh` Doctrine Bundles & Cross-Mac Lineage Merge
 Sharing raw `runtime.sqlite` files across machines leaks absolute paths, overwrites peer discoveries, and bypasses branch verification. Instead, `llr bundle-export` compiles a deterministic, single-file `.noomesh` archive (`manifest.json` + `doctrine/*.json` + `evidence/*.blob`) stripped of machine-local paths, session heartbeats, and runner trust grants:
 
@@ -276,6 +318,8 @@ llr bundle-conflicts --workspace <workspace>
 llr menubar-start --install-login-agent --approve
 llr menubar-status
 llr menubar-hits --hours 24
+llr menubar-list --kind memo  # or claim / solution
+llr menubar-item --kind memo --workspace <workspace> --subject <id>
 llr menubar-open-portal --workspace <workspace>
 llr menubar-stop
 llr session-title --session <session_id> --title "<Phenomenon>: <Root cause / task summary>"

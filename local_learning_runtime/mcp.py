@@ -51,6 +51,7 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "workspace": {"type": "string"}, "solution": {"type": "string"}, "session": {"type": "string"},
          "invocation": {"type": "string"}, "parameters": {"type": "object"},
+         "time_episode": {"type": "string", "description": "Optional stable issue ID, shared with time-start; settle on PASS only."},
          "conditions": {"type": "object"}},
          "required": ["workspace", "solution", "session", "invocation", "parameters", "conditions"],
          "additionalProperties": False}},
@@ -139,7 +140,8 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
             raw_inv = str(args["invocation"]).strip()
             normalized_inv = re.sub(r"\s+", "-", raw_inv)
             result = execute_solution(store, args["workspace"], args["solution"], args["session"],
-                                      normalized_inv, args["parameters"], args["conditions"])
+                                      normalized_inv, args["parameters"], args["conditions"],
+                                      time_episode=args.get("time_episode"))
         elif params["name"] == "local_learning_status":
             result = status(store, args.get("task_run"))
         elif params["name"] == "local_learning_ask_choice":

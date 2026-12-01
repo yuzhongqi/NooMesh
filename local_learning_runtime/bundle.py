@@ -13,6 +13,7 @@ from .core import (MAX_EVIDENCE_BYTES, RuntimeErrorBase, SHA256, Store, canonica
                    check_evidence, conditions as validate_conditions, digest, file_digest,
                    identifier, now, object_fields, require, validate_anchor, verify_anchor)
 from .learning import privacy_key
+from .investigation import export_baselines, inherit_baselines, validate_portable_baselines
 from .lifecycle import SOURCE_PROVENANCE_KINDS, record as record_usage
 from .memos import validate_memo
 from .notifier import default_machine_name
@@ -166,6 +167,7 @@ def export_bundle(store: Store, workspace: Optional[str] = None,
                 "updated_at": row["updated_at"],
             },
             "economics": {
+                "investigation_baselines": export_baselines(store, ws, "memo", row["id"], row["version"]),
                 "acquisition_tokens": acq_tok,
                 "injected_tokens": inj_tok,
                 "basis": basis,
@@ -242,6 +244,7 @@ def export_bundle(store: Store, workspace: Optional[str] = None,
                 "updated_at": safe_spec.get("provenance", {}).get("validated_at") or exported_at,
             },
             "economics": {
+                "investigation_baselines": export_baselines(store, ws, "claim", claim_id, claim_obj["version"]),
                 "acquisition_tokens": int(prof.get("acquisition_tokens", 2400)),
                 "injected_tokens": int(prof.get("injected_tokens", 140)),
                 "basis": str(prof.get("basis", "source_anchors")),
@@ -315,6 +318,7 @@ def export_bundle(store: Store, workspace: Optional[str] = None,
                 "updated_at": row["updated_at"],
             },
             "economics": {
+                "investigation_baselines": export_baselines(store, ws, "solution", row["id"], row["version"]),
                 "acquisition_tokens": int(prof.get("acquisition_tokens", 3000)),
                 "injected_tokens": int(prof.get("injected_tokens", 0)),
                 "basis": str(prof.get("basis", "contract_steps")),
@@ -507,6 +511,8 @@ def import_bundle(store: Store, bundle_path: Path,
     claims_in = json.loads(members["doctrine/claims.json"].decode("utf-8"))
     solutions_in = json.loads(members["doctrine/solutions.json"].decode("utf-8"))
     themes_in = json.loads(members["doctrine/themes.json"].decode("utf-8"))
+    for item in (*memos_in, *claims_in, *solutions_in):
+        validate_portable_baselines(item.get("economics", {}).get("investigation_baselines", []))
 
     counts = {
         "imported": 0,
@@ -604,6 +610,12 @@ def import_bundle(store: Store, bundle_path: Path,
                     occurred_at=ts,
                 )
                 counts["imported"] += 1
+
+            if action in ("IMPORTED", "FAST_FORWARDED", "NOOP"):
+                version = store.db.execute("SELECT version FROM memos WHERE workspace=? AND id=?",
+                                           (ws, mid)).fetchone()[0]
+                inherit_baselines(store, ws, "memo", mid, version, safe_spec["title"],
+                                  item.get("economics", {}).get("investigation_baselines", []))
 
         if action in ("IMPORTED", "FAST_FORWARDED"):
             econ = item.get("economics", {})
@@ -773,6 +785,10 @@ def import_bundle(store: Store, bundle_path: Path,
                     )
                     counts["inherited_acquisition_tokens"] += acq
 
+            if action in ("IMPORTED", "NOOP"):
+                inherit_baselines(store, ws, "claim", cid, snapshot[cid]["version"],
+                                  str(prov.get("title") or safe_spec["statement"]),
+                                  item.get("economics", {}).get("investigation_baselines", []))
             if action != "CONFLICT_PENDING":
                 if attest_state == "APPLICABLE":
                     counts["applicable"] += 1
@@ -867,6 +883,10 @@ def import_bundle(store: Store, bundle_path: Path,
                     (ws, sid, 1, body_str, fp),
                 )
                 counts["imported"] += 1
+
+            if action in ("IMPORTED", "FAST_FORWARDED", "NOOP"):
+                inherit_baselines(store, ws, "solution", sid, installed_ver, safe_spec["problem"]["goal"],
+                                  item.get("economics", {}).get("investigation_baselines", []))
 
         # Re-verify pure file-inspection parameter cases directly against the receiving Mac's checkout!
         # This generates a genuine cryptographic proof blob on Mac B without faking proof on mismatched branches.

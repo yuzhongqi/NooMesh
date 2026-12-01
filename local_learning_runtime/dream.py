@@ -3,14 +3,175 @@
 import copy
 import json
 import os
+import subprocess
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from .context import DERIVED_THEME_IDS, _theme_anchor_bytes, build_view
 from .core import (MAX_PACKET_BYTES, RuntimeErrorBase, Store, canonical, digest,
-                   file_digest, now, require, workspace_file)
+                   file_digest, identifier, now, require, require_private_location, workspace_file)
+from .learning import load_policy, privacy_key
 from .lifecycle import SOURCE_PROVENANCE_KINDS, assess, parsed, record as record_usage
 from .memos import verify_memo_spec
+from .privacy import sanitize
+
+
+def _collectors_path(store: Store) -> Path:
+    path = store.home / "dream-collectors.json"
+    require_private_location(path)
+    return path
+
+
+def _load_collectors_map(store: Store) -> Dict[str, List[Dict[str, Any]]]:
+    path = _collectors_path(store)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_collectors_map(store: Store, mapping: Dict[str, List[Dict[str, Any]]]) -> None:
+    path = _collectors_path(store)
+    clean = {ws: items for ws, items in sorted(mapping.items()) if items}
+    if not clean:
+        if path.is_file():
+            path.unlink()
+        return
+    path.write_text(canonical(clean), encoding="utf-8")
+    path.chmod(0o600)
+
+
+def register_dream_collector(store: Store, workspace: str, name: str,
+                             argv: List[str], timeout_seconds: int = 60,
+                             approve: bool = False) -> Dict[str, Any]:
+    require(approve, "Explicit approval required to register a workspace dream collector")
+    store.workspace(workspace)
+    load_policy(store, workspace)
+    identifier(name, "Dream collector")
+    require(isinstance(argv, list) and 1 <= len(argv) <= 24
+            and all(isinstance(x, str) and 0 < len(x) <= 512 for x in argv),
+            "Collector argv must be 1-24 non-empty bounded strings")
+    exe = Path(argv[0])
+    require(exe.is_absolute() and exe.is_file(), "Collector executable must be an existing absolute file path")
+    require(type(timeout_seconds) is int and 5 <= timeout_seconds <= 90,
+            "Collector timeout_seconds must be an integer between 5 and 90")
+    safe_argv, redactions = sanitize(argv, privacy_key(store))
+    require(not redactions, "Collector argv cannot embed secrets or private literals")
+    mapping = _load_collectors_map(store)
+    entries = [item for item in mapping.get(workspace, []) if item.get("name") != name]
+    require(len(entries) < 8, "At most 8 dream collectors per workspace")
+    record = {
+        "name": name,
+        "argv": safe_argv,
+        "timeout_seconds": timeout_seconds,
+        "updated_at": now(),
+    }
+    entries.append(record)
+    mapping[workspace] = entries
+    _save_collectors_map(store, mapping)
+    return {"status": "COLLECTOR_REGISTERED", "workspace": workspace, "collector": record}
+
+
+def remove_dream_collector(store: Store, workspace: str, name: str,
+                           approve: bool = False) -> Dict[str, Any]:
+    require(approve, "Explicit approval required to remove a workspace dream collector")
+    identifier(name, "Dream collector")
+    mapping = _load_collectors_map(store)
+    before = list(mapping.get(workspace, []))
+    after = [item for item in before if item.get("name") != name]
+    mapping[workspace] = after
+    _save_collectors_map(store, mapping)
+    return {"status": "COLLECTOR_REMOVED" if len(after) < len(before) else "NOT_FOUND",
+            "workspace": workspace, "name": name}
+
+
+def purge_workspace_dream_collectors(store: Store, workspace: str) -> None:
+    mapping = _load_collectors_map(store)
+    if workspace in mapping:
+        mapping.pop(workspace, None)
+        _save_collectors_map(store, mapping)
+
+
+def list_dream_collectors(store: Store, workspace: Optional[str] = None) -> Dict[str, Any]:
+    mapping = _load_collectors_map(store)
+    if workspace is not None:
+        return {"workspace": workspace, "collectors": list(mapping.get(workspace, []))}
+    return {"collectors_by_workspace": mapping}
+
+
+def _run_dream_collectors(store: Store, workspace: str, root: Path,
+                          apply: bool) -> List[Dict[str, Any]]:
+    entries = _load_collectors_map(store).get(workspace, [])
+    if not entries:
+        return []
+    if not apply:
+        return [{"name": str(item.get("name", "")), "status": "DRY_RUN_SKIPPED"} for item in entries]
+    if not root.is_dir():
+        return [{"name": str(item.get("name", "")), "status": "SKIPPED_MISSING_WORKSPACE_ROOT"}
+                for item in entries]
+
+    key = privacy_key(store)
+    outcomes: List[Dict[str, Any]] = []
+    for item in entries[:8]:
+        name = str(item.get("name", "collector"))[:64]
+        argv = item.get("argv")
+        timeout_sec = int(item.get("timeout_seconds", 60) or 60)
+        timeout_sec = max(5, min(90, timeout_sec))
+        if not isinstance(argv, list) or not argv or not os.path.isfile(str(argv[0])):
+            outcomes.append({"name": name, "status": "SKIPPED_MISSING_EXECUTABLE"})
+            continue
+        env = dict(os.environ)
+        env.update({
+            "LLR_WORKSPACE": workspace,
+            "LLR_WORKSPACE_ROOT": str(root),
+            "LLR_STATE_HOME": str(store.home),
+        })
+        try:
+            completed = subprocess.run(
+                [str(x) for x in argv],
+                cwd=str(root),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+        except subprocess.TimeoutExpired:
+            outcomes.append({"name": name, "status": "TIMEOUT", "timeout_seconds": timeout_sec})
+            continue
+        except OSError as exc:
+            outcomes.append({"name": name, "status": "EXEC_ERROR",
+                             "reason": sanitize(str(exc)[:180], key)[0]})
+            continue
+
+        raw_out = (completed.stdout or "").strip()
+        if completed.returncode != 0:
+            err_txt = (completed.stderr or raw_out or f"exit {completed.returncode}").strip()
+            outcomes.append({
+                "name": name,
+                "status": "FAILED",
+                "exit_code": completed.returncode,
+                "reason": sanitize(err_txt[:200], key)[0],
+            })
+            continue
+
+        summary: Dict[str, Any] = {"name": name, "status": "OK", "model_calls": 0}
+        if raw_out and len(raw_out.encode("utf-8")) <= 64_000:
+            try:
+                parsed_json = json.loads(raw_out)
+                if isinstance(parsed_json, dict):
+                    for k in ("scanned_prs", "scanned_items", "new_findings_count",
+                              "anchor_backed_drafts_count", "hotspots_count"):
+                        val = parsed_json.get(k)
+                        if type(val) is int:
+                            summary[k] = val
+            except ValueError:
+                pass
+        outcomes.append(summary)
+    return outcomes
 
 
 def _collect_turnarounds(store: Store, workspace: str, limit: int = 8) -> List[Dict[str, Any]]:
@@ -49,6 +210,7 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
             "Explicit approval required to apply offline dream consolidation")
     scope = store.workspace(workspace)
     root = Path(scope["root"])
+    collector_runs = _run_dream_collectors(store, workspace, root, apply=apply)
     reanchorable: List[Dict[str, Any]] = []
     reanchored: List[Dict[str, Any]] = []
     broken_anchors: List[Dict[str, Any]] = []
@@ -213,6 +375,7 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
         "unmapped_verified_count": len(unmapped),
         "unmapped_verified_sample": unmapped[:12],
         "turnaround_episodes": turnarounds,
+        "collector_runs": collector_runs,
         "model_calls": 0,
         "notice": "Deterministic offline consolidation only; runtime claims without symbol anchors "
                   "still require approved App revalidation.",
@@ -264,6 +427,7 @@ def run_idle_dreams(store: Store) -> List[Dict[str, Any]]:
             "reanchored": len(report["reanchored"]),
             "theme_repairs": len(report["theme_repairs"]),
             "broken_anchors": len(report["broken_anchors"]),
+            "collector_runs": len(report.get("collector_runs", [])),
             "model_calls": 0,
         }
         receipt_id = digest(canonical(["host-idle", workspace, ts, receipt_body]).encode())

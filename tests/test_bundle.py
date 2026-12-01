@@ -11,6 +11,7 @@ from local_learning_runtime.bundle import (export_bundle, import_bundle,
 from local_learning_runtime.context import define_theme
 from local_learning_runtime.core import RuntimeErrorBase, Store, canonical, digest, file_digest
 from local_learning_runtime.learning import authorize, register_runner, search
+from local_learning_runtime.investigation import record_time, time_report, time_summary
 from local_learning_runtime.menubar import menubar_snapshot
 from local_learning_runtime.memos import propose_memo
 from local_learning_runtime.solutions import execute_solution, propose_solution, route
@@ -302,6 +303,36 @@ class PortableBundleTests(unittest.TestCase):
             "mac-b-sess-2",
         )
         self.assertNotEqual(runner_route["status"], "LOCAL_READY")
+
+    def test_time_baselines_travel_but_local_reuse_and_episode_ids_do_not(self):
+        self._seed_mac_a_doctrine()
+        ws = "demo/android"
+        entries = [("memo", "emulator-dns-deadlock", {}), ("claim", "network-service-singleton-claim", {}),
+                   ("solution", "verify-bxlconfig-seal", {"target_file": "bxlconfig.json"})]
+        for kind, subject, case in entries:
+            for role, seconds in (("baseline", 600), ("reuse", 120)):
+                record_time(self.store_a, ws, f"private-task-{role}-{kind}", role, kind, subject, 1,
+                            "resolution", case, seconds, True)
+        path = self.root / "shared.noomesh"
+        export_bundle(self.store_a, ws, path, approve=True)
+        with tarfile.open(path) as archive:
+            for kind, subject, _ in entries:
+                body = archive.extractfile(f"doctrine/{kind}s.json").read()
+                self.assertNotIn(b"private-task", body)
+                item = next(i for i in json.loads(body) if i["id"] == subject)
+                baseline, = item["economics"]["investigation_baselines"]
+                self.assertEqual(set(baseline), {"endpoint", "basis", "active_ms", "case_key"})
+                self.assertEqual(baseline["active_ms"], 600000)
+        for _ in range(2):
+            import_bundle(self.store_b, path, approve=True)
+        self.assertEqual(time_report(self.store_b)["records"], [])
+        self.assertEqual(time_summary(self.store_b)["compared"], 0)
+        for kind, subject, case in entries:
+            row, = time_report(self.store_b, (ws, kind, subject, 1))["records"]
+            self.assertEqual((row["active_ms"], row["proof"]), (600000, "bundle"))
+            receipt = record_time(self.store_b, ws, f"local-issue-{kind}", "reuse", kind, subject, 1,
+                                  "resolution", case, 150, True)
+            self.assertEqual(receipt["net_ms"], 450000)
 
     def test_lineage_fast_forward_and_divergent_conflict_detection(self):
         self._seed_mac_a_doctrine()

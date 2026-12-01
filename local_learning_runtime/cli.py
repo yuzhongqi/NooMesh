@@ -16,7 +16,8 @@ from .bundle import export_bundle, import_bundle, inspect_bundle, list_conflicts
 from .core import (MAX_EVIDENCE_BYTES, RuntimeErrorBase, Store, file_digest,
                    require, verify_anchor, workspace_file)
 from .devices import android_capture, ios_capture, run_android_recipe
-from .dream import dream_pass
+from .dream import (dream_pass, list_dream_collectors, register_dream_collector,
+                    remove_dream_collector)
 from .knowledge import catalog, export_portal, import_graph
 from .acceptance import android_acceptance
 from .discovery import discover, register_alias
@@ -28,9 +29,10 @@ from .clients import (hook, install_copilot, install_codex, install_codex_hooks,
 from .mcp import serve
 from .inbox import (claim_proactive_message, configure_inbox, inbox_status,
                     poll_proactive_inbox, register_live_session, set_session_display_title)
-from .menubar import (menubar_hits_detail, menubar_item_detail, menubar_snapshot,
+from .menubar import (menubar_hits_detail, menubar_item_detail, menubar_list, menubar_snapshot,
                       open_live_portal, probe_menubar_running, start_menubar, stop_menubar)
 from .memos import invalidate_memo, propose_memo
+from .investigation import ENDPOINTS, mark_time, record_time, time_report
 from .tokens import record_token_baseline
 from .notifier import configure_notifier, notifier_status, send_test_notification
 from .probes import android_node
@@ -74,6 +76,18 @@ def parser() -> argparse.ArgumentParser:
     dream_parser.add_argument("--workspace", required=True)
     dream_parser.add_argument("--apply", action="store_true")
     dream_parser.add_argument("--approve", action="store_true")
+    dc_reg = commands.add_parser("dream-collector-register")
+    dc_reg.add_argument("--workspace", required=True)
+    dc_reg.add_argument("--name", required=True)
+    dc_reg.add_argument("--arg", action="append", required=True)
+    dc_reg.add_argument("--timeout-seconds", type=int, default=60)
+    dc_reg.add_argument("--approve", action="store_true")
+    dc_rm = commands.add_parser("dream-collector-remove")
+    dc_rm.add_argument("--workspace", required=True)
+    dc_rm.add_argument("--name", required=True)
+    dc_rm.add_argument("--approve", action="store_true")
+    dc_ls = commands.add_parser("dream-collector-list")
+    dc_ls.add_argument("--workspace")
     setup = commands.add_parser("setup")
     setup.add_argument("workspace")
     setup.add_argument("--root", type=Path, required=True)
@@ -198,6 +212,23 @@ def parser() -> argparse.ArgumentParser:
     tok_rec.add_argument("--acquisition-tokens", type=int, required=True)
     tok_rec.add_argument("--injected-tokens", type=int)
     tok_rec.add_argument("--approve", action="store_true")
+    for name in ("time-start", "time-pause"):
+        timer = commands.add_parser(name)
+        timer.add_argument("--workspace", required=True)
+        timer.add_argument("--episode", required=True, help="One stable ID per issue, shared by cooperating agents")
+        timer.add_argument("--lane", default="main")
+    timing = commands.add_parser("time-record")
+    timing.add_argument("role", choices=["baseline", "reuse"])
+    timing.add_argument("--workspace", required=True)
+    timing.add_argument("--episode", required=True)
+    timing.add_argument("--kind", choices=["memo", "claim", "solution"], required=True)
+    timing.add_argument("--subject", required=True)
+    timing.add_argument("--version", required=True, type=int)
+    timing.add_argument("--endpoint", choices=ENDPOINTS, required=True)
+    timing.add_argument("--case", help="JSON file describing comparable conditions (parameters for contracts)")
+    timing.add_argument("--estimate-seconds", type=int, help="Explicit estimate, never labeled measured")
+    timing.add_argument("--run", help="Use this local successful production contract run as proof")
+    timing.add_argument("--approve", action="store_true", help="Attest to the same outcome and complete active time")
     memo_inv = commands.add_parser("memo-invalidate")
     memo_inv.add_argument("memo")
     memo_inv.add_argument("--workspace", required=True)
@@ -224,6 +255,8 @@ def parser() -> argparse.ArgumentParser:
         execution.add_argument("--parameters", required=True)
         execution.add_argument("--conditions", required=True)
         execution.add_argument("--approve", action="store_true")
+        if name == "solution-execute":
+            execution.add_argument("--time-episode", help="Settle this issue's time only on verified success")
     invalidation = commands.add_parser("solution-invalidate")
     invalidation.add_argument("solution")
     invalidation.add_argument("--workspace", required=True)
@@ -351,10 +384,13 @@ def parser() -> argparse.ArgumentParser:
     portal.add_argument("--workspace", required=True)
     portal.add_argument("--output", type=Path, required=True)
     commands.add_parser("menubar-snapshot")
+    commands.add_parser("menubar-time")
     mb_hits = commands.add_parser("menubar-hits")
     mb_hits.add_argument("--hours", type=int, default=24)
+    mb_list = commands.add_parser("menubar-list")
+    mb_list.add_argument("--kind", choices=["memo", "claim", "solution"], required=True)
     mb_item = commands.add_parser("menubar-item")
-    mb_item.add_argument("--kind", choices=["memo", "claim", "solution"], required=True)
+    mb_item.add_argument("--kind", choices=["memo", "claim", "solution", "candidate", "legacy"], required=True)
     mb_item.add_argument("--subject", required=True)
     mb_item.add_argument("--workspace")
     commands.add_parser("menubar-status")
@@ -431,6 +467,13 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
         return maintenance(store, args.workspace, args.limit, args.cursor)
     if args.command == "dream-pass":
         return dream_pass(store, args.workspace, args.apply, args.approve)
+    if args.command == "dream-collector-register":
+        return register_dream_collector(store, args.workspace, args.name,
+                                        args.arg, args.timeout_seconds, args.approve)
+    if args.command == "dream-collector-remove":
+        return remove_dream_collector(store, args.workspace, args.name, args.approve)
+    if args.command == "dream-collector-list":
+        return list_dream_collectors(store, args.workspace)
     if args.command == "setup":
         return setup_client(store, args.workspace, args.root, args.platform, args.client,
                             args.profile, args.approve, args.local_first_readonly)
@@ -526,6 +569,12 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
             store, args.workspace, args.kind, args.subject,
             args.acquisition_tokens, injected_tokens=args.injected_tokens, basis="measured",
         )
+    if args.command in ("time-start", "time-pause"):
+        return mark_time(store, args.workspace, args.episode, args.lane, args.command == "time-start")
+    if args.command == "time-record":
+        return record_time(store, args.workspace, args.episode, args.role, args.kind, args.subject, args.version,
+                           args.endpoint, read_json(args.case) if args.case else {}, args.estimate_seconds,
+                           args.approve, args.run)
     if args.command == "memo-invalidate":
         return invalidate_memo(store, args.workspace, args.memo, args.version,
                                args.state, args.reason, args.approve)
@@ -538,7 +587,7 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
     if args.command in ("solution-verify", "solution-execute"):
         return execute_solution(store, args.workspace, args.solution, args.session,
                                 args.invocation, read_json(args.parameters), read_json(args.conditions),
-                                args.command == "solution-verify", args.approve)
+                                args.command == "solution-verify", args.approve, getattr(args, "time_episode", None))
     if args.command == "solution-invalidate":
         return invalidate_solution(store, args.workspace, args.solution, args.version, args.state, args.approve)
     if args.command == "mission-create":
@@ -626,8 +675,12 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
         return export_portal(store, args.workspace, args.output)
     if args.command == "menubar-snapshot":
         return menubar_snapshot(store)
+    if args.command == "menubar-time":
+        return time_report(store)
     if args.command == "menubar-hits":
         return menubar_hits_detail(store, hours=args.hours)
+    if args.command == "menubar-list":
+        return menubar_list(store, args.kind)
     if args.command == "menubar-item":
         return menubar_item_detail(store, args.kind, args.subject, workspace=args.workspace)
     if args.command == "menubar-status":
@@ -737,7 +790,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
         elif args.command == "bundle-inspect":
             output = inspect_bundle(args.bundle)
-        elif args.command in ("menubar-snapshot", "menubar-hits", "menubar-item", "menubar-status",
+        elif args.command in ("menubar-snapshot", "menubar-hits", "menubar-list", "menubar-item", "menubar-status",
+                              "menubar-time", "time-start", "time-pause", "time-record",
                               "menubar-start", "menubar-stop", "menubar-open-portal", "session-title",
                               "bundle-export", "bundle-import", "bundle-conflicts"):
             store = Store(args.home)

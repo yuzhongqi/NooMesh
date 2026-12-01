@@ -176,14 +176,16 @@ def _evidence_tokens(store: Store, evidence_ids: Iterable[str],
     return total
 
 
-def build_token_profiles(store: Store) -> Dict[Tuple[str, str], Dict[str, Any]]:
-    """Build deterministic token profiles keyed by (kind, subject) across all workspaces."""
+def build_token_profiles(store: Store, workspace: Optional[str] = None) -> Dict[Tuple[str, str], Dict[str, Any]]:
+    """Build token profiles, optionally scoped to the workspace of an inspected item."""
     ws_roots = _workspace_roots(store)
     file_tok_cache: Dict[Tuple[str, str], int] = {}
     ev_tok_cache: Dict[str, int] = {}
+    where_ws = " WHERE workspace=?" if workspace is not None else ""
+    args = (workspace,) if workspace is not None else ()
 
     explicit_map: Dict[Tuple[str, str, str], sqlite3.Row] = {}
-    for row in store.db.execute("SELECT * FROM token_baselines"):
+    for row in store.db.execute("SELECT * FROM token_baselines" + where_ws, args):
         explicit_map[(row["workspace"], row["kind"], row["subject"])] = row
 
     basis_labels = {
@@ -197,7 +199,7 @@ def build_token_profiles(store: Store) -> Dict[Tuple[str, str], Dict[str, Any]]:
     profiles: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
     # 1) Memos
-    for row in store.db.execute("SELECT workspace,id,body FROM memos"):
+    for row in store.db.execute("SELECT workspace,id,body FROM memos" + where_ws, args):
         ws = row["workspace"]
         mid = row["id"]
         try:
@@ -253,6 +255,8 @@ def build_token_profiles(store: Store) -> Dict[Tuple[str, str], Dict[str, Any]]:
         except (KeyError, ValueError):
             continue
         ws = spec["workspace"]
+        if workspace is not None and ws != workspace:
+            continue
         prov = spec.get("provenance", {})
         injected_text = str(prov.get("title", "")) + " " + str(spec.get("statement", ""))
         inj_tok = max(45, estimate_text_tokens(injected_text))
@@ -295,7 +299,7 @@ def build_token_profiles(store: Store) -> Dict[Tuple[str, str], Dict[str, Any]]:
         }
 
     # 3) Solutions (Zero-model P/R/Q contracts)
-    for row in store.db.execute("SELECT workspace,id,body FROM solutions"):
+    for row in store.db.execute("SELECT workspace,id,body FROM solutions" + where_ws, args):
         ws = row["workspace"]
         sid = row["id"]
         try:
@@ -361,7 +365,7 @@ def fallback_profile(kind: str, subject: str, workspace: str = "") -> Dict[str, 
 
 def evaluate_hit_events(store: Store,
                         profiles: Dict[Tuple[str, str], Dict[str, Any]],
-                        day_ago_iso: str) -> Dict[str, Any]:
+                        day_ago_iso: str, workspace: Optional[str] = None) -> Dict[str, Any]:
     """
     Evaluate every hit event in memory_events with shared-anchor deduplication per retrieval batch.
     Returns per-event saved_tokens map, per-item cumulative savings, per-session savings, and Gas Gauge summary.
@@ -369,7 +373,8 @@ def evaluate_hit_events(store: Store,
     rows = store.db.execute(
         "SELECT id,workspace,kind,subject,event,session,source,occurred_at "
         "FROM memory_events WHERE event IN ('retrieved','expanded','selected','executed') "
-        "AND session != 'bundle-import' ORDER BY occurred_at ASC"
+        "AND session != 'bundle-import'" + (" AND workspace=?" if workspace is not None else "")
+        + " ORDER BY occurred_at ASC", (workspace,) if workspace is not None else ()
     ).fetchall()
 
     # Track seen anchor files and orientation within (session, minute_bucket) so paired Memo+Claim

@@ -1,18 +1,28 @@
+import io
+import json
+import hashlib
 import tempfile
+import time
 import unittest
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
+from local_learning_runtime.cli import main
 from local_learning_runtime.clients import hook
 from local_learning_runtime.core import RuntimeErrorBase, Store, file_digest
 from local_learning_runtime.discovery import register_alias
 from local_learning_runtime.inbox import register_live_session, set_session_display_title
-from local_learning_runtime.learning import authorize, forget_workspace, search
-from local_learning_runtime.menubar import (_clean_task_title, humanize_knowledge_title,
-                                            menubar_hits_detail, menubar_item_detail,
+from local_learning_runtime.investigation import mark_time, record_time, time_report, time_summary
+from local_learning_runtime.learning import authorize, forget_workspace, ingest, search
+from local_learning_runtime.lifecycle import record as record_usage
+from local_learning_runtime.menubar import (_clean_task_title, _task_guide, humanize_knowledge_title,
+                                            menubar_hits_detail, menubar_item_detail, menubar_list,
                                             menubar_snapshot, open_live_portal,
                                             probe_menubar_running)
-from local_learning_runtime.memos import propose_memo
-from local_learning_runtime.solutions import propose_solution
+from local_learning_runtime.memos import get_memo, invalidate_memo, propose_memo
+from local_learning_runtime.solutions import execute_solution, invalidate_solution, propose_solution
 from local_learning_runtime.tokens import record_token_baseline
 
 
@@ -120,8 +130,155 @@ class MenuBarDashboardTests(unittest.TestCase):
         self.assertFalse(probed["running"])
         self.assertIsNone(probed["pid"])
 
-    def test_menubar_item_detail_returns_complete_memo_claim_and_solution_without_hit_inflation(self):
-        # Seed a verified Claim and a Solution in demo/android as well.
+    def test_session_shows_candidate_and_userbot_recalls_without_claiming_verified_savings(self):
+        session, workspace = "legacy-session", "demo/android"
+        event = {
+            "schema": "llr.milestone.v1", "workspace": workspace, "session": "original-session",
+            "task": "build-task", "milestone": "build-case", "title": "APK installation recovery",
+            "kind": "user_evidence", "outcome": "PARTIAL", "conditions": {},
+            "operations": [], "observation": {"summary": "Restore the missing build inputs."},
+            "checks": [], "anchors": [], "uncertainties": ["Historical evidence only"],
+        }
+        candidate = ingest(self.store, event)["event_id"]
+        for _ in range(2):
+            found = search(self.store, self.android_repo, "APK installation recovery", session)
+            self.assertIn(candidate, [item["id"] for item in found["matches"]])
+        register_live_session(self.store, session, "copilot", str(self.android_repo),
+                              "Create the Android feature PR", state="active")
+
+        user_home = self.root / "user"
+        userbot = user_home / ".userbot"
+        revision = "a" * 24
+        nodes = {
+            workspace + ":section:" + str(i): {
+                "id": workspace + ":section:" + str(i), "workspace_id": workspace,
+                "title": "APK build recovery step " + str(i), "body": "Historical repair instructions",
+                "source": "case.md",
+            }
+            for i in range(5)
+        }
+        state_dir = userbot / "sessions"
+        state_dir.mkdir(parents=True)
+        view_dir = userbot / "views" / revision
+        view_dir.mkdir(parents=True)
+        key = hashlib.sha256(json.dumps(session).encode()).hexdigest()[:24]
+        state_path = state_dir / (key + ".json")
+        state_path.write_text(json.dumps({"revision": revision, "workspace_id": workspace,
+                                         "read": list(nodes)}))
+        (view_dir / "view.json").write_text(json.dumps({"nodes": nodes}))
+        writes_before = self.store.db.total_changes
+        with patch("local_learning_runtime.menubar.Path.home", return_value=user_home):
+            snap = menubar_snapshot(self.store)
+            items = snap["live_sessions"][0]["knowledge_used"]
+            self.assertEqual(len(items), 6)
+            self.assertEqual(sum(item["subject"] == candidate for item in items), 1)
+            self.assertEqual({item["kind"] for item in items}, {"candidate", "legacy"})
+            self.assertTrue(all("saved_tokens" not in item for item in items))
+            for item in items:
+                detail = menubar_item_detail(self.store, item["kind"], item["subject"], workspace)
+                self.assertEqual(detail["integrity_status"], "UNVERIFIED")
+                self.assertTrue(detail["reading"]["guide"][0]["body"])
+                self.assertEqual(detail["tokens"]["cumulative_saved_tokens"], 0)
+                self.assertEqual(detail["tokens"]["acquisition_tokens"], 0)
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(main(["--home", str(self.store.home), "menubar-item",
+                                       "--kind", "candidate", "--subject", candidate,
+                                       "--workspace", workspace]), 0)
+            self.assertEqual(json.loads(output.getvalue())["id"], candidate)
+            state_path.write_text(json.dumps({"revision": revision, "workspace_id": "demo/ios",
+                                             "read": list(nodes)}))
+            self.assertEqual(len(menubar_snapshot(self.store)["live_sessions"][0]["knowledge_used"]), 1)
+        self.assertEqual(snap["totals"]["today_hits"], 0)
+        self.assertEqual(snap["live_sessions"][0]["saved_tokens"], 0)
+        self.assertEqual(self.store.db.total_changes, writes_before)
+
+    def test_session_keeps_old_hits_after_newer_activity_in_other_sessions(self):
+        session = "older-live-session"
+        register_live_session(self.store, session, "copilot", str(self.android_repo),
+                              "Investigate the boot guard", state="active")
+        record_usage(self.store, "demo/android", "memo", "boot-once-guard", 1,
+                     "retrieved", session, "search:original")
+        for i in range(245):
+            record_usage(self.store, "demo/android", "memo", "boot-once-guard", 1,
+                         "retrieved", "other-session", "search:newer-" + str(i))
+        items = menubar_snapshot(self.store)["live_sessions"][0]["knowledge_used"]
+        self.assertEqual([item["subject"] for item in items], ["boot-once-guard"])
+
+    def test_userbot_read_missing_revision_reports_error_instead_of_hiding_hits(self):
+        session = "missing-userbot-view"
+        register_live_session(self.store, session, "copilot", str(self.android_repo), state="active")
+        user_home = self.root / "user"
+        state_dir = user_home / ".userbot" / "sessions"
+        state_dir.mkdir(parents=True)
+        key = hashlib.sha256(json.dumps(session).encode()).hexdigest()[:24]
+        (state_dir / (key + ".json")).write_text(json.dumps({
+            "revision": "b" * 24, "workspace_id": "demo/android", "read": ["missing-node"]}))
+        with patch("local_learning_runtime.menubar.Path.home", return_value=user_home):
+            with self.assertRaisesRegex(RuntimeErrorBase, "Userbot read revision is unavailable"):
+                menubar_snapshot(self.store)
+
+    def test_home_requires_independent_active_sessions_within_30_days_on_the_current_version(self):
+        ws, subject = "demo/android", "boot-once-guard"
+        title = "应用重复启动：先刷新配置"
+        spec = get_memo(self.store, ws, subject)["spec"]
+        propose_memo(self.store, dict(spec, title=title), 1, True)
+        clock = datetime.now(timezone.utc).replace(microsecond=0)
+
+        def receipt(session, source, event="retrieved", days=0, version=2):
+            record_usage(self.store, ws, "memo", subject, version, event, session, source,
+                         occurred_at=(clock - timedelta(days=days)).isoformat())
+
+        with patch("local_learning_runtime.menubar.datetime", wraps=datetime) as local_clock:
+            local_clock.now.return_value = clock
+            for idx in range(8):
+                receipt("first-session", f"search:query-{idx}")
+            receipt("second-session", "context:explicit-detail", "expanded")
+            receipt("passive-start", "session_index:pointer")
+            receipt("passive-context", "context:suggested")
+            receipt("bundle-import", "search:import")
+            receipt("outside-window", "search:old", days=31)
+            receipt("future", "search:future", days=-1)
+            receipt("old-version", "search:old-version", version=1)
+            self.assertEqual(menubar_snapshot(self.store)["frequent_knowledge"], [])
+            receipt("third-session", "search:boundary", days=30)
+            before = self.store.db.total_changes
+            snap = menubar_snapshot(self.store)
+            self.assertEqual(snap["frequent_knowledge"], [{
+                "kind": "memo", "workspace": ws, "subject": subject, "title": title, "sessions_count": 3}])
+            self.assertIn("gas_gauge", snap)
+            self.assertEqual(self.store.db.total_changes, before)
+            invalidate_memo(self.store, ws, subject, 2, "stale", "Needs review", True)
+            self.assertEqual(menubar_snapshot(self.store)["frequent_knowledge"], [])
+
+    def test_home_filters_titles_before_ranking_but_all_knowledge_keeps_every_record(self):
+        ws = "demo/android"
+        spec = get_memo(self.store, ws, "boot-once-guard")["spec"]
+        for subject, title, count in [
+                ("raw", "Check RAW_INTERNAL_STATE_42", 9),
+                ("opaque", "build-trace-88fc09e54f101104", 8),
+                ("generic", "Fix the issue", 7),
+                ("frequent", "App restart: refresh the cached settings", 6),
+                ("alpha", "Check available disk space", 4),
+                ("beta", "Compare saved settings", 4),
+                ("fourth", "Reset the application cache", 3),
+                ("rare", "Refresh the app configuration", 2)]:
+            propose_memo(self.store, dict(spec, id=subject, title=title), 0, True)
+            for index in range(count):
+                record_usage(self.store, ws, "memo", subject, 1, "retrieved", f"session-{index}", "search:query")
+        # A same-ID memo in another workspace must not borrow this item's sessions.
+        (self.ios_repo / "Initializer.kt").write_bytes(self.anchor_file.read_bytes())
+        propose_memo(self.store, dict(spec, id="rare", workspace="demo/ios", title="Refresh the app configuration"), 0, True)
+        record_usage(self.store, "demo/ios", "memo", "rare", 1, "retrieved", "ios-session", "search:query")
+        home = menubar_snapshot(self.store)["frequent_knowledge"]
+        self.assertEqual([(i["subject"], i["sessions_count"]) for i in home],
+                         [("frequent", 6), ("alpha", 4), ("beta", 4)])
+        self.assertEqual(menubar_snapshot(self.store)["frequent_knowledge"], home)
+        all_items = menubar_list(self.store, "memo")["items"]
+        self.assertTrue({"raw", "opaque", "generic", "rare", "fourth"} <= {i["subject"] for i in all_items})
+        self.assertEqual(sum(i["subject"] == "rare" for i in all_items), 2)
+
+    def _publish_claim_and_propose_solution(self):
         conds = {"platform": "android", "artifact_sha256": file_digest(self.anchor_file)}
         ev = self.store.observe(
             "ev-init-1", "demo/android", conds,
@@ -178,6 +335,144 @@ class MenuBarDashboardTests(unittest.TestCase):
             "boundaries": ["Only checks file digest"],
         }, expected_version=0, approve=True)
 
+    def test_menubar_list_matches_counts_and_opens_details_without_hits_or_execution(self):
+        self._publish_claim_and_propose_solution()
+        self.assertEqual(menubar_list(self.store, "solution")["items"], [])
+        execute_solution(self.store, "demo/android", "check-init-baseline", "test", "trial",
+                         {}, {}, verify_candidate=True, approve=True)
+        writes_before = self.store.db.total_changes
+        totals = menubar_snapshot(self.store)["totals"]
+        for kind, title in (("memo", "Initializer one-shot boot guard"),
+                            ("claim", "Warm intent config refresh claim"),
+                            ("solution", "Verify Initializer.kt baseline digest")):
+            with self.subTest(kind=kind):
+                result = menubar_list(self.store, kind)
+                self.assertEqual(result["kind"], kind)
+                self.assertEqual(len(result["items"]), totals[kind + "s"])
+                item, = result["items"]
+                self.assertEqual(item["title"], title)
+                detail = menubar_item_detail(self.store, kind, item["subject"], workspace=item["workspace"])
+                self.assertEqual(detail["title"], title)
+                self.assertTrue(detail["sections"])
+        self.assertEqual(self.store.db.total_changes, writes_before)
+
+        self.store.invalidate("warm-intent-claim", "Retired", "stale", 1, self.store.revision(), True)
+        invalidate_solution(self.store, "demo/android", "check-init-baseline", 1, "superseded", True)
+        self.assertEqual(menubar_list(self.store, "claim")["items"], [])
+        self.assertEqual(menubar_list(self.store, "solution")["items"], [])
+
+    def test_home_shows_verified_task_after_real_calls_not_training_or_just_being_registered(self):
+        self._publish_claim_and_propose_solution()
+        ws, subject = "demo/android", "check-init-baseline"
+        for idx in range(3):
+            execute_solution(self.store, ws, subject, f"validation-{idx}", "trial", {}, {},
+                             verify_candidate=True, approve=True)
+            record_usage(self.store, ws, "claim", "warm-intent-claim", 1, "retrieved", f"lookup-{idx}", "search:claim")
+        self.assertEqual(menubar_snapshot(self.store)["frequent_knowledge"], [])
+        for idx in range(3):
+            execute_solution(self.store, ws, subject, f"real-{idx}", "run", {}, {})
+        item, = menubar_snapshot(self.store)["frequent_knowledge"]
+        self.assertEqual((item["kind"], item["subject"], item["sessions_count"]), ("solution", subject, 3))
+        self.assertEqual(item["title"], menubar_list(self.store, "solution")["items"][0]["display_title"])
+        self.assertEqual(len(menubar_list(self.store, "claim")["items"]), 1)
+
+    def test_menubar_list_keeps_workspace_scoped_ids_distinct_and_bypasses_the_host(self):
+        subject = "boot-once-guard"
+        spec = get_memo(self.store, "demo/android", subject)["spec"]
+        (self.ios_repo / "Initializer.kt").write_bytes(self.anchor_file.read_bytes())
+        propose_memo(self.store, dict(spec, workspace="demo/ios", title="App re-entry: refresh the boot config"),
+                     expected_version=0, approve=True, acquisition_tokens=4200)
+        record_token_baseline(self.store, "demo/android", "memo", subject, 2100)
+        search(self.store, self.android_repo, "Initializer boot guard", "test-catalog")
+        out = io.StringIO()
+        with patch("local_learning_runtime.host.call", side_effect=AssertionError("Catalog must be local")), \
+                redirect_stdout(out):
+            self.assertEqual(main(["--home", str(self.store.home), "menubar-list", "--kind", "memo"]), 0)
+        items = json.loads(out.getvalue())["items"]
+        self.assertEqual([(i["workspace"], i["subject"]) for i in items],
+                         [("demo/ios", subject), ("demo/android", subject)])
+        self.assertEqual(menubar_snapshot(self.store)["totals"]["memos"], len(items))
+        for item, cost in zip(items, [4200, 2100]):
+            detail = menubar_item_detail(self.store, "memo", subject, workspace=item["workspace"])
+            self.assertEqual(detail["title"], item["title"])
+            self.assertEqual(detail["tokens"]["acquisition_tokens"], cost)
+            self.assertEqual(detail["usage"]["hit_count"] > 0, item["workspace"] == "demo/android")
+        invalidate_memo(self.store, "demo/android", subject, 1, "stale", "Retired", True)
+        self.assertEqual(menubar_list(self.store, "memo")["items"], items[:1])
+
+    def test_investigation_ledger_excludes_pauses_parallel_time_and_unconfirmed_hits(self):
+        ws, subject = "demo/android", "boot-once-guard"
+
+        def mark(episode, seconds, lane, start):
+            with patch("local_learning_runtime.investigation._clock_ms", return_value=seconds * 1000):
+                mark_time(self.store, ws, episode, lane, start)
+
+        def settle(role, episode, seconds, estimate=None, endpoint="diagnosis", case=None):
+            with patch("local_learning_runtime.investigation._clock_ms", return_value=seconds * 1000):
+                return record_time(self.store, ws, episode, role, "memo", subject, 1, endpoint,
+                                   case or {}, estimate, True)
+
+        mark("original", 10, "agent-a", True)
+        mark("original", 490, "agent-b", True)
+        mark("original", 730, "agent-a", False)
+        mark("original", 910, "agent-b", False)
+        mark("original", 4510, "agent-a", True)
+        self.assertEqual(settle("baseline", "original", 5050)["active_ms"], 1440000)
+
+        mark("repeat", 6010, "agent-a", True)
+        search(self.store, self.android_repo, "Initializer boot guard", "session-a")
+        self.assertEqual(time_report(self.store)["records"], [])
+        self.assertIsNone(time_summary(self.store)["timed_net_ms"])
+        self.assertEqual(settle("reuse", "repeat", 6370)["net_ms"], 1080000)  # 24m - 6m
+        self.assertEqual(settle("reuse", "repeat", 9000)["status"], "NOOP")
+        with self.assertRaises(RuntimeErrorBase):
+            settle("reuse", "repeat", 9000, endpoint="resolution")
+        with self.assertRaises(RuntimeErrorBase):
+            record_time(self.store, ws, "repeat", "reuse", "claim", "another-item", 1, "diagnosis", {}, None, True)
+        self.assertEqual(settle("reuse", "slower", 9999, estimate=26*60)["net_ms"], -120000)
+        self.assertIsNone(settle("reuse", "different-endpoint", 9999, 60, "resolution")["net_ms"])
+        self.assertIsNone(settle("reuse", "different-case", 9999, 60, case={"cold": True})["net_ms"])
+        self.assertIsNone(settle("reuse", "no-current-clock", 9999)["net_ms"])
+        with self.assertRaises(RuntimeErrorBase):
+            settle("baseline", "new-baseline", 9999, 9000)
+        self.assertEqual(menubar_snapshot(self.store)["investigation_time"], {
+            "compared": 2, "unknown": 3, "timed_net_ms": 1080000, "estimated_net_ms": -120000})
+        detail = menubar_item_detail(self.store, "memo", subject, ws)["investigation_time"]
+        self.assertEqual({r["episode"] for r in detail["records"]},
+                         {"original", "repeat", "slower", "different-endpoint", "different-case", "no-current-clock"})
+        forget_workspace(self.store, ws, True)
+        self.assertEqual(time_report(self.store)["records"], [])
+        self.assertFalse(self.store.db.execute("SELECT 1 FROM investigation_spans").fetchone())
+
+    def test_investigation_contract_requires_local_production_success_and_same_item_version(self):
+        self._publish_claim_and_propose_solution()
+        ws, sid = "demo/android", "check-init-baseline"
+        training = execute_solution(self.store, ws, sid, "trainer", "trial", {}, {}, True, True)
+        record_time(self.store, ws, "first", "baseline", "solution", sid, 1, "resolution", {}, 600, True)
+        with self.assertRaises(RuntimeErrorBase):
+            record_time(self.store, ws, "not-reuse", "reuse", "solution", sid, 1, "resolution", {},
+                        None, True, training["run_id"])
+        with patch("local_learning_runtime.investigation._clock_ms", return_value=int(time.time()*1000)-60000):
+            mark_time(self.store, ws, "issue-1", "main", True)
+        result = execute_solution(self.store, ws, sid, "session", "run-1", {}, {}, time_episode="issue-1")
+        receipt = result["investigation_time"]
+        self.assertEqual(receipt["basis"], "timed")
+        self.assertGreaterEqual(receipt["active_ms"], 59000)
+        self.assertEqual(receipt["net_ms"], 600000 - receipt["active_ms"])
+        self.assertEqual(execute_solution(self.store, ws, sid, "session", "run-1", {}, {},
+                                          time_episode="issue-1")["investigation_time"]["status"], "NOOP")
+        with self.assertRaises(RuntimeErrorBase):
+            record_time(self.store, ws, "another-issue", "reuse", "solution", sid, 1, "resolution", {},
+                        20, True, result["run_id"])
+        with self.assertRaises(RuntimeErrorBase):
+            record_time(self.store, ws, "wrong-version", "reuse", "solution", sid, 2, "resolution", {}, 60, True)
+        self.anchor_file.write_text("changed", encoding="utf-8")
+        failed = execute_solution(self.store, ws, sid, "session", "run-2", {}, {}, time_episode="failed")
+        self.assertNotEqual(failed["status"], "LOCAL_SOLVED")
+        self.assertEqual(len(time_report(self.store)["records"]), 1)
+
+    def test_menubar_item_detail_returns_complete_memo_claim_and_solution_without_hit_inflation(self):
+        self._publish_claim_and_propose_solution()
         hits_before = menubar_snapshot(self.store)["totals"]["today_hits"]
 
         # Append an unrelated comment to Initializer.kt to trigger SOFT_DRIFT while keeping symbols.
@@ -195,12 +490,21 @@ class MenuBarDashboardTests(unittest.TestCase):
         self.assertIn("is a no-op on subsequent calls", memo_detail["sections"][2]["body"])
         self.assertEqual(memo_detail["anchors"][0]["full_path"], str(self.anchor_file.resolve()))
         self.assertIn("Initializer", memo_detail["anchors"][0]["symbols"])
-        self.assertIn("# [避坑 Memo] Initializer one-shot boot guard", memo_detail["copy_markdown"])
+        self.assertIn("# [经验] Initializer one-shot boot guard", memo_detail["copy_markdown"])
+        reading = memo_detail["reading"]
+        self.assertEqual([section["body"] for section in reading["guide"]],
+                         [section["body"] for section in memo_detail["sections"][:3]])
+        self.assertIn("不会自动执行", reading["note"])
+        self.assertIn("Verified Initializer.boot", reading["supporting"][0]["body"])
+        self.assertEqual([c["subject"] for c in reading["related_claims"]], ["warm-intent-claim"])
+        self.assertLess(memo_detail["copy_markdown"].index("下一步怎么做"), memo_detail["copy_markdown"].index("Token 账本"))
 
         claim_detail = menubar_item_detail(self.store, "claim", "warm-intent-claim")
         self.assertEqual(claim_detail["integrity_status"], "SOFT_DRIFT")
         self.assertIn("Warm intent re-entry must refresh", claim_detail["sections"][0]["body"])
         self.assertIn("warm_reset", claim_detail["sections"][2]["body"])
+        self.assertEqual(claim_detail["reading"]["guide"][0]["body"], claim_detail["sections"][0]["body"])
+        self.assertIn("warm_reset", claim_detail["reading"]["supporting"][1]["body"])
 
         sol_detail = menubar_item_detail(
             self.store, "solution", "check-init-baseline", workspace="demo/android"
@@ -208,9 +512,57 @@ class MenuBarDashboardTests(unittest.TestCase):
         self.assertEqual(sol_detail["kind"], "solution")
         self.assertIn("Verify Initializer.kt baseline digest", sol_detail["title"])
         self.assertIn("Only checks file digest", sol_detail["sections"][3]["body"])
+        guide = {section["label"]: section["body"] for section in sol_detail["reading"]["guide"]}
+        self.assertIn("Initializer.kt", guide["机器会做什么"])
+        self.assertIn("不修改工作区文件", guide["会不会改文件"])
+        self.assertIn("内容一致", guide["怎样算完成"])
+        self.assertIn("Only checks file digest", guide["不保证什么"])
+        self.assertEqual(sol_detail["reading"]["ask"], "check Initializer baseline")
+        self.assertEqual(sol_detail["integrity_status"], "BLOCKED")  # Still a candidate, not an offer to run.
 
         hits_after = menubar_snapshot(self.store)["totals"]["today_hits"]
         self.assertEqual(hits_before, hits_after)
+
+    def test_similar_titles_files_and_other_workspaces_are_not_supporting_evidence(self):
+        self._publish_claim_and_propose_solution()
+        original = get_memo(self.store, "demo/android", "boot-once-guard")["spec"]
+        claim_title = "Warm intent config refresh claim"
+        isolated = dict(original, id="independent-rule", title=claim_title)
+        anchor, = original["verification"]["anchors"]
+        isolated["verification"] = dict(original["verification"], anchors=[dict(anchor, symbols=["true"])])
+        propose_memo(self.store, isolated, 0, True)
+        (self.ios_repo / "Initializer.kt").write_bytes(self.anchor_file.read_bytes())
+        propose_memo(self.store, dict(original, workspace="demo/ios"), 0, True)
+        for workspace, subject in (("demo/android", "independent-rule"), ("demo/ios", "boot-once-guard")):
+            reading = menubar_item_detail(self.store, "memo", subject, workspace)["reading"]
+            self.assertEqual(reading["related_claims"], [])
+        self.anchor_file.write_text("// New revision\n" + self.anchor_file.read_text())
+        newer = dict(original, verification=dict(original["verification"],
+                     anchors=[dict(anchor, sha256=file_digest(self.anchor_file))]))
+        propose_memo(self.store, newer, 1, True)
+        reading = menubar_item_detail(self.store, "memo", original["id"], "demo/android")["reading"]
+        self.assertEqual(reading["related_claims"], [])
+        self.assertEqual([item["subject"] for item in menubar_list(self.store, "claim")["items"]], ["warm-intent-claim"])
+
+    def test_numbered_rule_shows_first_action_without_losing_remaining_steps(self):
+        memo = get_memo(self.store, "demo/android", "boot-once-guard")["spec"]
+        actions = ["Check current state", "Refresh configuration", "Verify the result"]
+        rule = f"1) {actions[0]}; 2) {actions[1]}；3) {actions[2]}"
+        propose_memo(self.store, dict(memo, rule=rule), 1, True)
+        detail = menubar_item_detail(self.store, "memo", memo["id"], "demo/android")
+        self.assertEqual(detail["reading"]["guide"][1]["body"], actions[0])
+        self.assertEqual(detail["reading"]["steps"], actions)
+        self.assertIn("3. " + actions[-1], detail["copy_markdown"])
+        self.assertEqual(detail["sections"][1]["body"], rule)
+
+    def test_contract_preview_accounts_for_conditional_validators(self):
+        self._publish_claim_and_propose_solution()
+        spec = json.loads(self.store.db.execute("SELECT body FROM solutions WHERE id='check-init-baseline'").fetchone()[0])
+        spec["steps"].append({"op": "branch", "id": "which", "step": "s1", "pointer": "/bytes", "expected": 0,
+                              "then": [], "else": [{"op": "run_validator", "id": "run", "runner": "rebuild"}]})
+        guide = {sec["label"]: sec["body"] for sec in _task_guide(spec)}
+        self.assertIn("可能调用外部验证器", guide["会不会改文件"])
+        self.assertNotIn("不修改工作区文件", guide["会不会改文件"])
 
     def test_menubar_hits_detail_aggregates_24h_channels_top_items_and_queries(self):
         # 1) Session index L0 hook injection hit

@@ -281,6 +281,66 @@ class DreamAndMemoTests(unittest.TestCase):
         self.assertEqual(throttled["version"], 2)
         self.assertEqual(throttled["reuse"], "SOFT_DRIFT")
 
+    def test_workspace_scoped_dream_collector_runs_only_for_bound_workspace(self):
+        from local_learning_runtime.dream import (list_dream_collectors,
+                                                  register_dream_collector,
+                                                  remove_dream_collector)
+
+        other_repo = self.root / "other"
+        other_repo.mkdir(parents=True)
+        self.store.register("other/generic", other_repo, "generic")
+        authorize(self.store, ["other/generic"], True)
+
+        collector_script = self.root / "custom_collector.py"
+        marker_file = self.root / "collector_invocations.txt"
+        collector_script.write_text(
+            "import json, os, sys\n"
+            f"open({str(marker_file)!r}, 'a', encoding='utf-8').write(os.environ['LLR_WORKSPACE'] + '\\n')\n"
+            "print(json.dumps({'scanned_prs': 4, 'new_findings_count': 2, 'hotspots_count': 1}))\n",
+            encoding="utf-8",
+        )
+
+        reg = register_dream_collector(
+            self.store, "sample/android", "pr-harvest",
+            [sys.executable, str(collector_script)], timeout_seconds=30, approve=True,
+        )
+        self.assertEqual(reg["status"], "COLLECTOR_REGISTERED")
+        self.assertEqual(len(list_dream_collectors(self.store, "sample/android")["collectors"]), 1)
+        self.assertEqual(list_dream_collectors(self.store, "other/generic")["collectors"], [])
+
+        # 1. Dry-run never executes external collector.
+        dry = dream_pass(self.store, "sample/android", apply=False)
+        self.assertEqual(dry["collector_runs"], [{"name": "pr-harvest", "status": "DRY_RUN_SKIPPED"}])
+        self.assertFalse(marker_file.exists())
+
+        # 2. Unrelated workspace never runs sample/android's collector even on apply=True.
+        other_applied = dream_pass(self.store, "other/generic", apply=True, approve=True)
+        self.assertEqual(other_applied["collector_runs"], [])
+        self.assertFalse(marker_file.exists())
+
+        # 3. Bound workspace executes collector on apply=True and records bounded metrics.
+        bound_applied = dream_pass(self.store, "sample/android", apply=True, approve=True)
+        self.assertEqual(bound_applied["collector_runs"], [{
+            "name": "pr-harvest",
+            "status": "OK",
+            "model_calls": 0,
+            "scanned_prs": 4,
+            "new_findings_count": 2,
+            "hotspots_count": 1,
+        }])
+        self.assertEqual(marker_file.read_text(encoding="utf-8").splitlines(), ["sample/android"])
+
+        # 4. Non-fatal if collector fails, and forget_workspace purges workspace collectors.
+        collector_script.write_text("import sys; sys.stderr.write('offline'); sys.exit(2)\n", encoding="utf-8")
+        failed = dream_pass(self.store, "sample/android", apply=True, approve=True)
+        self.assertEqual(failed["collector_runs"][0]["status"], "FAILED")
+        self.assertEqual(failed["collector_runs"][0]["exit_code"], 2)
+
+        forget_workspace(self.store, "sample/android", True)
+        self.assertEqual(list_dream_collectors(self.store, "sample/android")["collectors"], [])
+        self.assertEqual(remove_dream_collector(self.store, "other/generic", "none", True)["status"],
+                         "NOT_FOUND")
+
 
 if __name__ == "__main__":
     unittest.main()

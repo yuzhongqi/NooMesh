@@ -1,6 +1,7 @@
 """macOS Menu Bar status item & live local-knowledge dashboard manager."""
 
 import json
+import hashlib
 import os
 import plistlib
 import re
@@ -17,6 +18,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from .core import (RuntimeErrorBase, Store, canonical, file_digest, now,
                    require, require_private_location, verify_anchor, workspace_file)
 from .inbox import load_inbox_config
+from .investigation import time_report, time_summary
 from .knowledge import export_portal
 from .lifecycle import parsed
 from .notifier import default_machine_name, load_notifier_config
@@ -235,43 +237,150 @@ def _is_context_free_followup(title: str) -> bool:
     return any(low.startswith(p) for p in _FOLLOWUP_PREFIXES)
 
 
-def _knowledge_title_catalog(store: Store) -> Dict[Tuple[str, str], Dict[str, str]]:
-    lookup: Dict[Tuple[str, str], Dict[str, str]] = {}
-    for row in store.db.execute("SELECT id,body FROM claims"):
-        try:
-            body = json.loads(row["body"])
-            spec = body["spec"]
-            raw_t = spec.get("provenance", {}).get("title")
-            title = humanize_knowledge_title(raw_t, spec["statement"], row["id"])
-            lookup[("claim", row["id"])] = {
-                "title": title,
-                "workspace": spec["workspace"],
-                "lifecycle": body.get("lifecycle", "active"),
-            }
-        except (KeyError, ValueError):
+_CARD_LIFECYCLE = {"memo": "active", "claim": "active", "solution": "verified"}
+_TitleCatalog = Dict[Tuple[str, str, str], Dict[str, str]]
+_HOME_DAYS = 30
+_HOME_MIN_SESSIONS = 3
+_HOME_LIMIT = 3
+
+
+def _baseline_file(spec: Dict[str, Any]) -> Optional[str]:
+    steps, checks = spec.get("steps", []), spec.get("postconditions", [])
+    if len(steps) == len(checks) == 1:
+        step, check = steps[0], checks[0]
+        if (step.get("op") == "inspect_file" and isinstance(step.get("path"), str)
+                and check.get("step") == step["id"] and check.get("pointer") == "/sha256"
+                and isinstance(check.get("expected"), str) and re.fullmatch(r"[a-f0-9]{64}", check["expected"])):
+            return step["path"]
+    return None
+
+
+def _task_title(spec: Dict[str, Any], subject: str) -> str:
+    path = _baseline_file(spec)
+    if path:
+        return f"检查 {Path(path).name} 是否与已确认的版本一致"
+    return humanize_knowledge_title(spec.get("problem", {}).get("goal"), "", subject)
+
+
+def _readable_home_title(title: str, subject: str) -> bool:
+    if not 6 <= len(title) <= 80 or title.casefold() == subject.casefold():
+        return False
+    if re.search(r"[/\\{}<>\[\]`=]|::|--\w|\w_\w|\b[0-9a-f]{12,}\b", title, re.I):
+        return False
+    if re.fullmatch(r"(?:检查|确认|验证|排查|修复|处理|解决)(?:当前|这个|已知)?(?:问题|状态|任务|结果)"
+                    r"|(?:check|verify|fix|resolve)\s+(?:the |this |current )?(?:problem|issue|status|task|result)",
+                    title.rstrip("。.!！"), re.I):
+        return False
+
+    def phrase(text: str) -> bool:
+        return (len(re.findall(r"[\u3400-\u9fff]", text)) >= 3
+                or len(re.findall(r"\b[A-Za-z]{2,}\b", text)) >= 2)
+
+    parts = re.split(r"[:：]|\s[—–-]\s", title, maxsplit=1)
+    if len(parts) == 2:
+        return all(phrase(part) for part in parts)
+    return phrase(title) and bool(re.match(
+        r"^(?:检查|确认|验证|排查|修复|清理|恢复|避免|更新|重置|切换|重新|比较|对比|使用|关闭|打开|"
+        r"(?:check|verify|compare|fix|restore|reset|refresh|clear|avoid|use|switch|update|recover|when|if)\s)",
+        title, re.I))
+
+
+def _knowledge_title_catalog(store: Store, only_kind: Optional[str] = None) -> _TitleCatalog:
+    lookup: _TitleCatalog = {}
+    for kind, query in (
+        ("claim", "SELECT id,body FROM claims"),
+        ("memo", "SELECT workspace,id,lifecycle,body FROM memos"),
+        ("solution", "SELECT workspace,id,lifecycle,body FROM solutions"),
+    ):
+        if only_kind is not None and kind != only_kind:
             continue
-    for row in store.db.execute("SELECT workspace,id,lifecycle,body FROM memos"):
-        try:
-            spec = json.loads(row["body"])
-            lookup[("memo", row["id"])] = {
-                "title": humanize_knowledge_title(spec.get("title"), "", row["id"]),
-                "workspace": row["workspace"],
-                "lifecycle": row["lifecycle"],
-                "memo_kind": spec.get("kind", "rule"),
-            }
-        except ValueError:
-            continue
-    for row in store.db.execute("SELECT workspace,id,lifecycle,body FROM solutions"):
-        try:
-            spec = json.loads(row["body"])
-            lookup[("solution", row["id"])] = {
-                "title": humanize_knowledge_title(spec.get("problem", {}).get("goal"), "", row["id"]),
-                "workspace": row["workspace"],
-                "lifecycle": row["lifecycle"],
-            }
-        except ValueError:
-            continue
+        for row in store.db.execute(query):
+            try:
+                body = json.loads(row["body"])
+                if kind == "claim":
+                    spec = body["spec"]
+                    workspace = spec["workspace"]
+                    lifecycle = body.get("lifecycle", "active")
+                    prov = spec.get("provenance", {})
+                    title = humanize_knowledge_title(
+                        prov.get("title"), spec["statement"], row["id"]
+                    )
+                else:
+                    workspace = row["workspace"]
+                    lifecycle = row["lifecycle"]
+                    raw = body.get("title") if kind == "memo" else body.get("problem", {}).get("goal")
+                    title = humanize_knowledge_title(raw, "", row["id"])
+                meta = {"title": title, "lifecycle": lifecycle}
+                if kind == "solution":
+                    meta["display_title"] = _task_title(body, row["id"])
+                if only_kind is not None:
+                    if kind == "solution":
+                        preview = "可以这样说：" + body["problem"]["patterns"][0]
+                    elif kind == "memo":
+                        preview = body["when"]
+                    else:
+                        preview = prov.get("task") or spec["statement"]
+                    meta["preview"] = " ".join(str(preview).split())[:240]
+                lookup[(kind, workspace, row["id"])] = meta
+            except (KeyError, ValueError):
+                continue
     return lookup
+
+
+def _card_entries(lookup: _TitleCatalog, kind: str) -> Iterable[Tuple[str, str, Dict[str, str]]]:
+    for (item_kind, workspace, subject), meta in lookup.items():
+        if item_kind == kind and meta["lifecycle"] == _CARD_LIFECYCLE[kind]:
+            yield workspace, subject, meta
+
+
+def menubar_list(store: Store, kind: str) -> Dict[str, Any]:
+    require(kind in _CARD_LIFECYCLE, "Unknown knowledge item kind")
+    entries = _card_entries(_knowledge_title_catalog(store, only_kind=kind), kind)
+    items = [{"workspace": ws, "subject": subject, "title": meta["title"],
+              "display_title": meta.get("display_title", meta["title"]), "preview": meta["preview"]}
+             for ws, subject, meta in entries]
+    items.sort(key=lambda item: (item["display_title"].casefold(), item["workspace"], item["subject"]))
+    return {"schema": "llr.menubar_list.v1", "kind": kind, "items": items}
+
+
+def _frequent_knowledge(store: Store, lookup: _TitleCatalog, clock: datetime) -> List[Dict[str, Any]]:
+    # Join the current version before counting: a popular retired version cannot promote its replacement.
+    rows = store.db.execute("""
+        WITH current_items(kind,workspace,subject,version) AS (
+            SELECT 'memo',workspace,id,version FROM memos WHERE lifecycle=?
+            UNION ALL
+            SELECT 'solution',workspace,id,version FROM solutions WHERE lifecycle=?
+        )
+        SELECT e.workspace,e.kind,e.subject,e.session,r.body AS run_body
+        FROM current_items i JOIN memory_events e USING (workspace,kind,subject,version)
+        LEFT JOIN solution_runs r ON e.event='executed' AND e.kind='solution' AND r.id=e.source
+            AND r.workspace=e.workspace AND r.solution=e.subject AND r.version=e.version AND r.session=e.session
+        WHERE julianday(e.occurred_at) BETWEEN julianday(?) AND julianday(?)
+          AND e.session NOT IN ('','bundle-import','dream-pass','author','training','ab-seed-train')
+          AND ((e.event='retrieved' AND (e.source LIKE 'search:%' OR e.source LIKE 'recall:%'))
+            OR (e.event='expanded' AND e.source LIKE 'context:%')
+            OR (e.event='executed' AND r.state IN ('LOCAL_SOLVED','FAILED')))
+    """, (_CARD_LIFECYCLE["memo"], _CARD_LIFECYCLE["solution"],
+          (clock - timedelta(days=_HOME_DAYS)).isoformat(), clock.isoformat()))
+    sessions: Dict[Tuple[str, str, str], set] = {}
+    for row in rows:
+        if row["run_body"] is not None and json.loads(row["run_body"]).get("verification_trial") is not False:
+            continue
+        key = (row["kind"], row["workspace"], row["subject"])
+        sessions.setdefault(key, set()).add(row["session"])
+
+    items = []
+    for key, used_in in sessions.items():
+        if len(used_in) < _HOME_MIN_SESSIONS or key not in lookup:
+            continue
+        kind, workspace, subject = key
+        meta = lookup[key]
+        title = meta.get("display_title", meta["title"])
+        if _readable_home_title(title, subject):
+            items.append({"kind": kind, "workspace": workspace, "subject": subject,
+                          "title": title, "sessions_count": len(used_in)})
+    items.sort(key=lambda i: (-i["sessions_count"], i["title"].casefold(), i["workspace"], i["kind"], i["subject"]))
+    return items[:_HOME_LIMIT]
 
 
 def _select_primary_workspace(store: Store) -> Optional[str]:
@@ -291,6 +400,62 @@ def _select_primary_workspace(store: Store) -> Optional[str]:
             return row["id"]
     first = store.db.execute("SELECT id FROM workspaces ORDER BY id LIMIT 1").fetchone()
     return first["id"] if first else None
+
+
+def _userbot_view(revision: str, views: Dict[str, Any]) -> Dict[str, Any]:
+    require(isinstance(revision, str) and re.fullmatch(r"[a-f0-9]{24}", revision) is not None,
+            "Invalid Userbot read revision")
+    if revision not in views:
+        path = Path.home() / ".userbot" / "views" / revision / "view.json"
+        require(path.is_file(), "Userbot read revision is unavailable: " + revision)
+        views[revision] = json.loads(path.read_text(encoding="utf-8"))
+    return views[revision]
+
+
+def _recalled_session_knowledge(store: Store, session: str, workspace: str,
+                                clock: datetime, userbot_views: Dict[str, Any]) -> List[Dict[str, Any]]:
+    items = {}
+    for row in store.db.execute(
+        "SELECT body,created_at FROM client_receipts WHERE client='retrieval' AND session=? AND workspace=? "
+        "ORDER BY created_at DESC", (session, workspace),
+    ):
+        receipt = json.loads(row["body"])
+        for subject in receipt.get("knowledge_ids", []):
+            if ("candidate", subject) in items:
+                continue
+            candidate = store.db.execute(
+                "SELECT m.body,m.state,m.reason FROM milestones m JOIN task_runs t ON t.id=m.task_run "
+                "WHERE m.id=? AND t.workspace=?", (subject, workspace),
+            ).fetchone()
+            if candidate is None:
+                continue
+            body = json.loads(candidate["body"])
+            items[("candidate", subject)] = {
+                "kind": "candidate", "subject": subject, "workspace": workspace,
+                "title": humanize_knowledge_title(body["title"]),
+                "event": "retrieved", "time_ago": relative_time_zh(row["created_at"], clock),
+                "source": "NooMesh · 待验证",
+            }
+
+    session_key = hashlib.sha256(json.dumps(session, ensure_ascii=False).encode()).hexdigest()[:24]
+    state_path = Path.home() / ".userbot" / "sessions" / (session_key + ".json")
+    if state_path.is_file():
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        if state.get("workspace_id") == workspace and state.get("read"):
+            revision = state["revision"]
+            view = _userbot_view(revision, userbot_views)
+            for node_id in state["read"]:
+                node = view["nodes"].get(node_id)
+                require(node is not None, "Userbot read node is unavailable: " + node_id)
+                require(node["workspace_id"] == workspace, "Userbot read node belongs to another workspace")
+                subject = revision + ":" + node_id
+                items[("legacy", subject)] = {
+                    "kind": "legacy", "subject": subject, "workspace": workspace,
+                    "title": humanize_knowledge_title(node["title"]),
+                    "event": "retrieved", "time_ago": "",
+                    "source": "Userbot · 历史经验",
+                }
+    return list(items.values())
 
 
 def menubar_snapshot(store: Store) -> Dict[str, Any]:
@@ -316,18 +481,7 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
     sess_saved_map = tok_eval["session_saved_totals"]
     sess_item_saved = tok_eval["session_item_saved"]
 
-    active_claims = sum(
-        1 for (kind, _), meta in lookup.items()
-        if kind == "claim" and meta.get("lifecycle") == "active"
-    )
-    active_memos = sum(
-        1 for (kind, _), meta in lookup.items()
-        if kind == "memo" and meta.get("lifecycle") == "active"
-    )
-    verified_solutions = sum(
-        1 for (kind, _), meta in lookup.items()
-        if kind == "solution" and meta.get("lifecycle") == "verified"
-    )
+    card_counts = {kind: sum(1 for _ in _card_entries(lookup, kind)) for kind in _CARD_LIFECYCLE}
     custom_themes = store.db.execute("SELECT count(*) FROM themes").fetchone()[0]
     hit_events = ("retrieved", "expanded", "selected", "executed")
     today_hits = store.db.execute(
@@ -372,23 +526,32 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
             except ValueError:
                 pass
 
+    hb_cutoff_iso = (clock - timedelta(seconds=90)).isoformat()
+    live_rows = store.db.execute(
+        "SELECT * FROM live_sessions WHERE heartbeat_at >= ? "
+        "ORDER BY CASE WHEN state='active' THEN 0 ELSE 1 END, updated_at DESC, session ASC LIMIT 20",
+        (hb_cutoff_iso,),
+    ).fetchall()
+    live_ids = [row["session"] for row in live_rows]
+
     # Map session -> distinct used knowledge items (merge paired Memo + Claim of the same rule)
     session_knowledge: Dict[str, List[Dict[str, Any]]] = {}
     seen_session_pairs: Dict[str, set] = {}
     for row in store.db.execute(
         "SELECT id,session,workspace,kind,subject,event,occurred_at FROM memory_events "
         "WHERE event IN ('retrieved','expanded','selected','executed') "
-        "ORDER BY occurred_at DESC, id ASC LIMIT 240"
+        "AND session IN (" + ",".join("?" for _ in live_ids) + ") "
+        "ORDER BY occurred_at DESC, id ASC", live_ids,
     ):
         sid = row["session"]
         pair_Set = seen_session_pairs.setdefault(sid, set())
-        exact_pair = (row["kind"], row["subject"])
+        exact_pair = (row["kind"], row["workspace"], row["subject"])
         if exact_pair in pair_Set:
             continue
         pair_Set.add(exact_pair)
 
         items = session_knowledge.setdefault(sid, [])
-        meta = lookup.get(exact_pair, {})
+        meta = lookup.get((row["kind"], row["workspace"], row["subject"]), {})
         item_title = meta.get("title", row["subject"])[:160]
         prof = tok_profiles.get(exact_pair) or fallback_profile(
             row["kind"], row["subject"], row["workspace"]
@@ -404,8 +567,9 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
         existing_match = next(
             (
                 x for x in items
-                if (x["subject"][:-6] if x["subject"].endswith("-claim") else x["subject"]) == stem
-                or x["title"] == item_title
+                if x["workspace"] == row["workspace"] and (
+                    (x["subject"][:-6] if x["subject"].endswith("-claim") else x["subject"]) == stem
+                    or x["title"] == item_title)
             ),
             None,
         )
@@ -419,12 +583,10 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
                 existing_match["title"] = item_title
             continue
 
-        if len(items) >= 4:
-            continue
         items.append({
             "kind": row["kind"],
             "subject": row["subject"],
-            "workspace": row["workspace"] or meta.get("workspace", ""),
+            "workspace": row["workspace"],
             "title": item_title,
             "event": row["event"],
             "time_ago": relative_time_zh(row["occurred_at"], clock),
@@ -436,16 +598,11 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
 
     # Live open sessions: filter heartbeat freshness BEFORE sorting/limiting, and sort deterministically
     # by active state -> last real interaction (updated_at) -> session ID (never by jittery heartbeat_at!).
-    hb_cutoff_iso = (clock - timedelta(seconds=90)).isoformat()
-    live_rows = store.db.execute(
-        "SELECT * FROM live_sessions WHERE heartbeat_at >= ? "
-        "ORDER BY CASE WHEN state='active' THEN 0 ELSE 1 END, updated_at DESC, session ASC LIMIT 20",
-        (hb_cutoff_iso,),
-    ).fetchall()
     ide_titles = _ide_session_titles([r["session"] for r in live_rows])
 
     sessions_out: List[Dict[str, Any]] = []
     seen_sessions = set()
+    userbot_views: Dict[str, Any] = {}
     for row in live_rows:
         hb = parsed(row["heartbeat_at"])
         if not hb or (clock - hb).total_seconds() > 90:
@@ -469,6 +626,10 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
         client_label = "Codex" if "codex" in client_raw else "VS Code"
         ws_label = row["workspace"] or ("/".join(Path(row["cwd"]).parts[-2:]) if row["cwd"] else "未绑定目录")
         sess_saved = int(sess_saved_map.get(sid, 0))
+        knowledge_used = list(session_knowledge.get(sid, []))
+        if row["workspace"]:
+            knowledge_used.extend(_recalled_session_knowledge(
+                store, sid, row["workspace"], clock, userbot_views))
         sessions_out.append({
             "session": sid,
             "session_short": "#" + sid[:8],
@@ -477,7 +638,7 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
             "title": title,
             "state": "active" if row["state"] == "active" else "idle",
             "last_query": session_queries.get(sid, ""),
-            "knowledge_used": session_knowledge.get(sid, []),
+            "knowledge_used": knowledge_used,
             "saved_tokens": sess_saved,
             "saved_formatted": format_tokens(sess_saved),
             "updated_ago": relative_time_zh(row["updated_at"], clock),
@@ -513,7 +674,7 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
         if dedup_key in seen_feed_keys:
             continue
         seen_feed_keys.add(dedup_key)
-        meta = lookup.get((row["kind"], row["subject"]), {})
+        meta = lookup.get((row["kind"], row["workspace"], row["subject"]), {})
         action_zh, ev_type = event_labels.get(row["event"], (row["event"], "hit"))
         sid = row["session"]
         task_label = (
@@ -576,14 +737,16 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
         "totals": {
             "today_hits": today_hits,
             "total_hits": total_hits,
-            "memos": active_memos,
-            "claims": active_claims,
-            "solutions": verified_solutions,
+            "memos": card_counts["memo"],
+            "claims": card_counts["claim"],
+            "solutions": card_counts["solution"],
             "themes": custom_themes,
             "open_sessions": len(sessions_out),
             "active_sessions": active_running_count,
         },
         "gas_gauge": tok_eval["gas_gauge"],
+        "investigation_time": time_summary(store),
+        "frequent_knowledge": _frequent_knowledge(store, lookup, clock),
         "live_sessions": sessions_out,
         "recent_activity": activity_feed,
     }
@@ -638,15 +801,88 @@ def _format_kv_lines(mapping: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _same_source_claims(store: Store, workspace: str, anchors: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    # A shared filename or title is not evidence. These records are for comparison, not proof of the memo.
+    def locations(source_anchors):
+        return {(a["path"], a["sha256"], symbol) for a in source_anchors for symbol in a.get("symbols", [])}
+
+    locations_used = locations(anchors)
+    if not locations_used:
+        return []
+    related = []
+    for row in store.db.execute("SELECT id,body FROM claims"):
+        claim = json.loads(row["body"])
+        spec = claim["spec"]
+        if (spec["workspace"] == workspace and claim.get("lifecycle") == "active"
+                and locations_used.intersection(locations(spec.get("anchors", [])))):
+            related.append({"subject": row["id"], "workspace": workspace, "title": humanize_knowledge_title(
+                spec.get("provenance", {}).get("title"), spec["statement"], row["id"])})
+    return sorted(related, key=lambda item: (item["title"].casefold(), item["subject"]))
+
+
+def _numbered_steps(rule: str) -> List[str]:
+    # Only split an explicitly numbered sequence. Ordinary prose and command arguments stay intact.
+    parts = re.split(r"(?:^|[；;\n]\s*)([1-9]\d?)[)）.]\s+", rule.strip())
+    steps = [text.strip() for text in parts[2::2]]
+    if (parts[0] or len(steps) < 2 or not all(steps)
+            or [int(number) for number in parts[1::2]] != list(range(1, len(steps) + 1))):
+        return []
+    return steps
+
+
+def _task_guide(spec: Dict[str, Any]) -> List[Dict[str, str]]:
+    from .solutions import all_steps
+    steps = all_steps(spec)
+    file = _baseline_file(spec)
+    ops = {step["op"] for step in steps}
+    if file:
+        action = f"读取 {file}，将当前文件内容与已确认的版本比对。"
+        outcome = "内容一致才算通过。文件缺失或内容不同，不会报告成功。"
+    else:
+        def explain(step):
+            op = step["op"]
+            if op == "inspect_file":
+                path = step["path"]
+                target = path if isinstance(path, str) else f"参数 {path['input']} 指定的文件"
+                return "读取并核对 " + target
+            if op == "run_validator":
+                return f"调用本机验证器 {step['runner']}"
+            return {"select": "从前一步提取结果", "branch": "按检查结果选择后续步骤"}[op]
+
+        action = "；".join(explain(step) for step in spec["steps"]) + "。"
+        checks = spec["postconditions"]
+        first = checks[0]
+        expected = json.dumps(first["expected"], ensure_ascii=False)
+        if isinstance(first["expected"], str) and re.fullmatch(r"[a-f0-9]{64}", first["expected"]):
+            expected = "登记的内容指纹"
+        if len(expected) > 80:
+            expected = "流程中登记的值"
+        field = {"/sha256": "文件内容指纹", "/bytes": "文件字节数", "/verdict": "验证结果",
+                 "": "完整结果"}.get(first["pointer"], first["pointer"])
+        outcome = f"「{first['step']}」返回的{field}必须等于 {expected}。"
+        if len(checks) > 1:
+            outcome += f" 共 {len(checks)} 项检查，必须全部通过。"
+    effects = ("只读取工作区数据，不修改工作区文件。" if ops <= {"inspect_file", "select", "branch"}
+               else "此流程可能调用外部验证器，不能保证不改动文件或设备。")
+    return [
+        {"label": "机器会做什么", "icon": "gearshape", "body": action},
+        {"label": "会不会改文件", "icon": "doc", "body": effects},
+        {"label": "怎样算完成", "icon": "checkmark.seal", "body": outcome},
+        {"label": "不保证什么", "icon": "scope", "body": "\n".join(map(str, spec["boundaries"]))},
+    ]
+
+
 def menubar_item_detail(store: Store, kind: str, subject: str,
                         workspace: Optional[str] = None) -> Dict[str, Any]:
-    require(kind in ("memo", "claim", "solution"), "Unknown knowledge item kind")
+    require(kind in ("memo", "claim", "solution", "candidate", "legacy"), "Unknown knowledge item kind")
     require(isinstance(subject, str) and 0 < len(subject.strip()) <= 200, "Invalid knowledge subject")
     clock = datetime.now(timezone.utc)
     kind_badges = {
         "memo": "避坑 Memo",
         "claim": "实证 Claim",
         "solution": "P/R/Q 契约",
+        "candidate": "待验证经验",
+        "legacy": "历史经验",
     }
 
     sections: List[Dict[str, str]] = []
@@ -659,6 +895,9 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
     updated_at_iso = ""
     title = subject
     resolved_ws = workspace or ""
+    ask = None
+    steps: List[str] = []
+    related_claims: List[Dict[str, str]] = []
 
     if kind == "memo":
         from .memos import verify_memo_live
@@ -691,18 +930,27 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
             integrity_status = "BLOCKED"
             integrity_label = "已阻断 · " + str(exc)[:72]
 
-        ver_obj = spec.get("verification", {})
+        ver_obj = spec["verification"]
+        method_label = {"source_symbol_contract": "源码核对", "test_case": "测试记录",
+                        "incident_fix": "问题修复记录"}.get(ver_obj["method"], ver_obj["method"])
         sections = [
-            {"label": "触发场景 (When)", "icon": "scope", "body": str(spec.get("when", ""))},
-            {"label": "核心规则与做法 (Rule)", "icon": "checkmark.shield", "body": str(spec.get("rule", ""))},
-            {"label": "常见踩坑与后果 (Trap)", "icon": "exclamationmark.triangle", "body": str(spec.get("trap", ""))},
+            {"label": "什么时候用", "icon": "scope", "body": str(spec["when"])},
+            {"label": "下一步怎么做", "icon": "checkmark.shield", "body": str(spec["rule"])},
+            {"label": "要避免什么", "icon": "exclamationmark.triangle", "body": str(spec["trap"])},
             {
-                "label": f"验证依据 ({ver_obj.get('method', 'source_symbol_contract')})",
+                "label": method_label,
                 "icon": "checkmark.seal",
                 "body": str(ver_obj.get("summary", "")),
             },
         ]
         anchors_out = _resolve_anchor_details(store, resolved_ws, ver_obj.get("anchors", []))
+        related_claims = _same_source_claims(store, resolved_ws, ver_obj.get("anchors", []))
+        guide, supporting = sections[:3], sections[3:]
+        steps = _numbered_steps(spec["rule"])
+        if steps:
+            guide[1] = dict(guide[1], label="先做哪一步", body=steps[0])
+        note = "仅提供指引，不会自动执行或修复。"
+        display_title = title
 
     elif kind == "claim":
         row = store.db.execute("SELECT id,body FROM claims WHERE id=?", (subject,)).fetchone()
@@ -710,6 +958,7 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
         claim_obj = json.loads(row["body"])
         spec = claim_obj["spec"]
         resolved_ws = str(spec["workspace"])
+        require(not workspace or workspace == resolved_ws, "Claim does not belong to this workspace")
         version = int(claim_obj.get("version", 1))
         lifecycle = str(claim_obj.get("lifecycle", "active"))
         prov = spec.get("provenance", {})
@@ -775,7 +1024,7 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
             prov_lines.append(f"• 边界说明: {ver_meaning}")
 
         sections = [
-            {"label": "完整经验结论 (Statement)", "icon": "doc.text", "body": str(spec["statement"])},
+            {"label": "当时验证了什么", "icon": "doc.text", "body": str(spec["statement"])},
             {"label": "适用条件边界 (Conditions)", "icon": "slider.horizontal.3",
              "body": _format_kv_lines(spec.get("conditions", {}))},
             {"label": "本地断言与证据 (Predicates & Evidence)", "icon": "checkmark.rectangle.stack",
@@ -788,6 +1037,46 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
                 "body": "\n".join(prov_lines),
             })
         anchors_out = _resolve_anchor_details(store, resolved_ws, spec.get("anchors", []))
+        guide, supporting = sections[:1], sections[1:]
+        note = "这是在记录条件下得到的结论；在其他版本或环境使用前，需要重新核对。"
+        display_title = title
+
+    elif kind in ("candidate", "legacy"):
+        if kind == "candidate":
+            row = store.db.execute(
+                "SELECT m.body,m.state,m.reason,m.updated_at,t.workspace FROM milestones m "
+                "JOIN task_runs t ON t.id=m.task_run WHERE m.id=?", (subject,),
+            ).fetchone()
+            require(row is not None, "Recalled candidate not found: " + subject)
+            resolved_ws = row["workspace"]
+            body = json.loads(row["body"])
+            title = humanize_knowledge_title(body["title"])
+            updated_at_iso = row["updated_at"]
+            text = json.dumps(body["observation"], ensure_ascii=False, indent=2)
+            supporting = [
+                {"label": "验证状态", "icon": "exclamationmark.triangle", "body": row["reason"]},
+                {"label": "记录条件", "icon": "slider.horizontal.3",
+                 "body": _format_kv_lines(body["conditions"])},
+            ]
+            lifecycle = row["state"]
+        else:
+            revision, separator, node_id = subject.partition(":")
+            require(bool(separator), "Invalid historical knowledge subject")
+            node = _userbot_view(revision, {})["nodes"].get(node_id)
+            require(node is not None, "Userbot read node is unavailable: " + node_id)
+            resolved_ws = node["workspace_id"]
+            title = humanize_knowledge_title(node["title"])
+            text = node.get("body") or node.get("summary", "")
+            supporting = [{"label": "历史来源", "icon": "clock.arrow.circlepath",
+                           "body": str(node.get("source", ""))}]
+            lifecycle = "UNVERIFIED_LEGACY"
+        require(not workspace or workspace == resolved_ws, "Recalled knowledge belongs to another workspace")
+        integrity_status = "UNVERIFIED"
+        integrity_label = "已召回 · 尚未验证当前适用性"
+        note = "本会话已召回这条历史经验；召回不代表当前环境验证通过，也不计作已证实的节省。"
+        display_title = title
+        guide = [{"label": "召回的经验", "icon": "book", "body": text}]
+        sections = guide + supporting
 
     else:  # solution
         from .solutions import check_preconditions, get_solution
@@ -820,12 +1109,14 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
             if any(r["verdict"] == "FAIL" for r in pre_res):
                 integrity_status = "BLOCKED"
                 integrity_label = "前置条件或基线指纹不匹配"
+            elif any(r["verdict"] == "UNKNOWN" for r in pre_res):
+                integrity_status = "NEEDS_INPUT"
+                integrity_label = "需先确认运行条件"
             else:
-                integrity_status = "PASS"
-                integrity_label = "已验证契约 · 零模型可执行"
+                integrity_label = "已验证流程 · 执行前仍会复核"
         else:
-            integrity_status = "PASS"
-            integrity_label = "已验证契约 · 按已审批参数枚举执行"
+            integrity_status = "NEEDS_INPUT"
+            integrity_label = "需先选择已验证的参数组合"
 
         pattern_lines = [f"目标: {prob.get('goal', '')}"]
         if prob.get("patterns"):
@@ -875,19 +1166,25 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
              "body": "\n".join(post_lines) if post_lines else "（无后置断言）"},
         ]
         anchors_out = _resolve_anchor_details(store, resolved_ws, sol_anchors)
+        guide, supporting = _task_guide(spec), sections
+        ask = prob["patterns"][0]
+        note = "这里只预览，不会执行。交给 Agent 后仍会检查当前条件。"
+        if spec["parameters"]:
+            note += "指令里的 {参数} 需要换成已验证的实际值。"
+        display_title = _task_title(spec, subject)
 
     # Usage statistics & Token Economics from memory_events (pure read)
     hit_row = store.db.execute(
         "SELECT count(*), max(occurred_at) FROM memory_events "
-        "WHERE kind=? AND subject=? AND event IN ('retrieved','expanded','selected','executed')",
-        (kind, subject),
+        "WHERE workspace=? AND kind=? AND subject=? AND event IN ('retrieved','expanded','selected','executed')",
+        (resolved_ws, kind, subject),
     ).fetchone()
     hit_count = int(hit_row[0] or 0)
     last_hit_at = hit_row[1]
 
-    tok_profiles = build_token_profiles(store)
+    tok_profiles = build_token_profiles(store, workspace=resolved_ws)
     day_ago_iso = (clock - timedelta(hours=24)).isoformat()
-    tok_eval = evaluate_hit_events(store, tok_profiles, day_ago_iso)
+    tok_eval = evaluate_hit_events(store, tok_profiles, day_ago_iso, workspace=resolved_ws)
     prof = tok_profiles.get((kind, subject)) or fallback_profile(kind, subject, resolved_ws)
     cum_saved = int(tok_eval["item_saved_totals"].get((kind, subject), 0))
     tokens_summary = {
@@ -902,10 +1199,33 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
         "basis_label": str(prof["basis_label"]),
     }
 
-    md_parts = [
-        f"# [{kind_badges.get(kind, kind)}] {title}",
-        f"- ID: `{subject}`",
-        f"- Workspace: `{resolved_ws}` · Version: `v{version}` · 状态: `{integrity_label}`",
+    if kind in ("candidate", "legacy"):
+        tokens_summary = {key: 0 if isinstance(value, int) else "0"
+                          for key, value in tokens_summary.items()}
+        tokens_summary.update(basis="unverified", basis_label="历史召回 · 未计节省")
+    time_ledger = time_report(store, (resolved_ws, kind, subject, version))
+    reader_badge = {"memo": "经验", "solution": "机器任务", "claim": "验证记录",
+                    "candidate": "待验证经验", "legacy": "历史经验"}[kind]
+    md_parts = [f"# [{reader_badge}] {display_title}", note, f"当前状态：{integrity_label}"]
+    for sec in guide:
+        md_parts.append(f"\n## {sec['label']}\n{sec['body']}")
+    if steps:
+        md_parts.append("\n## 完整做法\n" + "\n".join(f"{i}. {text}" for i, text in enumerate(steps, 1)))
+    if ask:
+        md_parts.append(f"\n## 怎样交给 Agent\n{ask}")
+    for sec in supporting:
+        md_parts.append(f"\n## {sec['label']}\n{sec['body']}")
+    if anchors_out:
+        md_parts.append("\n## 验证依据 · 源码位置")
+        for a in anchors_out:
+            sym_txt = f" (symbols: {', '.join(a['symbols'])})" if a["symbols"] else ""
+            md_parts.append(f"- `{a['path']}` [{a['status_label']}]{sym_txt}")
+    if related_claims:
+        md_parts.append("\n## 同源实证（供对照，不代表验证了本条规则）")
+        md_parts.extend(f"- {item['title']} (`{item['subject']}`)" for item in related_claims)
+    md_parts.extend([
+        f"\n## 记录信息\n- ID: `{subject}`",
+        f"- Workspace: `{resolved_ws}` · Version: `v{version}`",
         (
             f"- Token 账本 ({tokens_summary['basis_label']}): "
             f"首次获取耗 `~{tokens_summary['acquisition_formatted']}` · "
@@ -913,15 +1233,19 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
             f"单次净省 `~{tokens_summary['saved_per_hit_formatted']}` · "
             f"累计复用已省 `~{tokens_summary['cumulative_saved_formatted']}`"
         ),
-    ]
-    for sec in sections:
-        md_parts.append(f"\n## {sec['label']}\n{sec['body']}")
-    if anchors_out:
-        md_parts.append("\n## 绑定源码锚点")
-        for a in anchors_out:
-            sym_txt = f" (symbols: {', '.join(a['symbols'])})" if a["symbols"] else ""
-            md_parts.append(f"- `{a['path']}` [{a['status_label']}]{sym_txt}")
-
+    ])
+    md_parts.append("\n## 排查时间")
+    if not any(row["role"] == "baseline" for row in time_ledger["records"]):
+        md_parts.append("- 首次耗时未知")
+    for row in time_ledger["records"]:
+        elapsed = f"{row['active_ms'] / 1000:g} 秒" if row["active_ms"] is not None else "未知"
+        basis = {"timed": "计时", "estimated": "估算", "unknown": "未知"}[row["basis"]]
+        if row["role"] == "baseline":
+            source = "导入基线" if row["proof"] == "bundle" else row["episode"]
+            md_parts.append(f"- 首次：{elapsed}（{basis}）· {row['endpoint']} · {source}")
+        else:
+            net = f"{row['net_ms'] / 1000:+g} 秒" if row["net_ms"] is not None else "暂不可比"
+            md_parts.append(f"- {row['episode']}：本次 {elapsed}（{basis}），预计净节省 {net}")
     return {
         "schema": "llr.menubar_item.v1",
         "kind": kind,
@@ -929,12 +1253,15 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
         "id": subject,
         "workspace": resolved_ws,
         "title": title,
+        "reading": {"title": display_title, "note": note, "steps": steps, "guide": guide, "supporting": supporting,
+                    "ask": ask, "related_claims": related_claims},
         "version": version,
         "lifecycle": lifecycle,
         "integrity_status": integrity_status,
         "integrity_label": integrity_label,
         "tags": tags,
         "tokens": tokens_summary,
+        "investigation_time": time_ledger,
         "sections": sections,
         "anchors": anchors_out,
         "usage": {
@@ -1078,7 +1405,7 @@ def menubar_hits_detail(store: Store, hours: int = 24) -> Dict[str, Any]:
         kind = row["kind"]
         subj = row["subject"]
         sid = row["session"]
-        ws = row["workspace"]
+        resolved_ws = row["workspace"]
         occ = row["occurred_at"]
         by_kind[kind] = by_kind.get(kind, 0) + 1
         if sid:
@@ -1088,9 +1415,8 @@ def menubar_hits_detail(store: Store, hours: int = 24) -> Dict[str, Any]:
         ch_entry = channel_counts.setdefault(ch_key, {"key": ch_key, "label": ch_label, "count": 0})
         ch_entry["count"] += 1
 
-        meta = lookup.get((kind, subj), {})
+        meta = lookup.get((kind, resolved_ws, subj), {})
         resolved_title = meta.get("title", subj)[:200]
-        resolved_ws = ws or meta.get("workspace", "")
         prof = tok_profiles.get((kind, subj)) or fallback_profile(kind, subj, resolved_ws)
         ev_tok = ev_savings.get(row["id"], {})
         saved_val = int(ev_tok.get("saved_tokens", prof["saved_per_hit"]))
@@ -1175,8 +1501,8 @@ def menubar_hits_detail(store: Store, hours: int = 24) -> Dict[str, Any]:
             sid = row["session"]
             occ = row["occurred_at"]
             ch_key, ch_label = _channel_meta(row["event"], row["source"])
-            meta = lookup.get((kind, subj), {})
-            resolved_ws = row["workspace"] or meta.get("workspace", "")
+            resolved_ws = row["workspace"]
+            meta = lookup.get((kind, resolved_ws, subj), {})
             prof = tok_profiles.get((kind, subj)) or fallback_profile(kind, subj, resolved_ws)
             ev_tok = ev_savings.get(row["id"], {})
             saved_val = int(ev_tok.get("saved_tokens", prof["saved_per_hit"]))

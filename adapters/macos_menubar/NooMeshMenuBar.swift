@@ -42,7 +42,7 @@ struct GasGaugeSnapshot: Decodable, Equatable {
 }
 
 struct SessionKnowledgeItem: Decodable, Identifiable, Equatable {
-    var id: String { "\(kind):\(subject)" }
+    var id: String { "\(workspace ?? ""):\(kind):\(subject)" }
     let kind: String
     let subject: String
     let workspace: String?
@@ -53,6 +53,7 @@ struct SessionKnowledgeItem: Decodable, Identifiable, Equatable {
     let saved_formatted: String?
     let acquisition_tokens: Int?
     let acquisition_formatted: String?
+    let source: String?
 }
 
 struct LiveSessionItem: Decodable, Identifiable, Equatable {
@@ -88,6 +89,13 @@ struct ActivityFeedItem: Decodable, Identifiable, Equatable {
     let token_badge: String?
 }
 
+struct FrequentKnowledgeItem: Decodable, Identifiable, Equatable {
+    let kind: KnowledgeCategory
+    let workspace, subject, title: String
+    let sessions_count: Int
+    var id: [String] { [kind.rawValue, workspace, subject] }
+}
+
 struct MenuBarSnapshot: Decodable, Equatable {
     let schema: String
     let updated_at: String
@@ -98,6 +106,8 @@ struct MenuBarSnapshot: Decodable, Equatable {
     let host: HostStatusSnapshot
     let totals: TotalsSnapshot
     let gas_gauge: GasGaugeSnapshot
+    let investigation_time: InvestigationSummary?
+    let frequent_knowledge: [FrequentKnowledgeItem]
     var live_sessions: [LiveSessionItem]
     let recent_activity: [ActivityFeedItem]
 
@@ -110,6 +120,8 @@ struct MenuBarSnapshot: Decodable, Equatable {
             && host == other.host
             && totals == other.totals
             && gas_gauge == other.gas_gauge
+            && investigation_time == other.investigation_time
+            && frequent_knowledge == other.frequent_knowledge
             && live_sessions == other.live_sessions
             && recent_activity == other.recent_activity
     }
@@ -157,16 +169,31 @@ struct KnowledgeItemDetail: Decodable {
     let id: String
     let workspace: String
     let title: String
+    let reading: KnowledgeReadingGuide
     let version: Int
     let lifecycle: String
     let integrity_status: String
     let integrity_label: String
     let tags: [String]
     let tokens: KnowledgeTokenSummary
+    let investigation_time: InvestigationReport?
     let sections: [KnowledgeDetailSection]
     let anchors: [KnowledgeAnchorDetail]
     let usage: KnowledgeUsageSummary
     let copy_markdown: String
+}
+
+struct RelatedEvidence: Decodable, Identifiable {
+    let subject, workspace, title: String
+    var id: String { subject }
+}
+
+struct KnowledgeReadingGuide: Decodable {
+    let title, note: String
+    let steps: [String]
+    let guide, supporting: [KnowledgeDetailSection]
+    let ask: String?
+    let related_claims: [RelatedEvidence]
 }
 
 struct SelectedKnowledgeRef: Equatable {
@@ -178,6 +205,104 @@ struct SelectedKnowledgeRef: Equatable {
     var cacheKey: String {
         "\(kind):\(workspace ?? ""):\(subject)"
     }
+}
+
+enum KnowledgeCategory: String, Decodable {
+    case memo, claim, solution
+
+    var title: String {
+        switch self {
+        case .memo: return "可复用的经验"
+        case .claim: return "证据库"
+        case .solution: return "可交给机器的任务"
+        }
+    }
+
+    var introduction: String {
+        switch self {
+        case .memo: return "先看什么时候适用，再看下一步怎么做。"
+        case .claim: return "每条都是一次有条件的验证。相同标题也可能来自不同任务。"
+        case .solution: return "这些流程已有验证记录。点开查看机器会做什么，不会执行。"
+        }
+    }
+}
+
+struct KnowledgeCatalog: Decodable {
+    struct Item: Decodable, Identifiable {
+        let workspace: String
+        let subject: String
+        let title: String
+        let display_title, preview: String
+        var id: [String] { [workspace, subject] }
+    }
+
+    let kind: KnowledgeCategory
+    let items: [Item]
+}
+
+enum DashboardList: Equatable {
+    case overview, hits, time, catalog(KnowledgeCategory)
+
+    var backTitle: String {
+        switch self {
+        case .overview: return "返回首页"
+        case .hits: return "返回 24h 明细"
+        case .time: return "返回时间明细"
+        case .catalog(let kind): return "返回\(kind.title)"
+        }
+    }
+}
+
+private func durationText(_ ms: Int?) -> String {
+    guard let ms = ms else { return "未知" }
+    let seconds = abs(ms) / 1000
+    if seconds >= 3600 { return "\(seconds / 3600) 小时 \(seconds % 3600 / 60) 分" }
+    if seconds >= 60 { return "\(seconds / 60) 分 \(seconds % 60) 秒" }
+    return seconds == 0 && ms != 0 ? "不到 1 秒" : "\(seconds) 秒"
+}
+
+private func comparisonText(_ ms: Int?) -> String {
+    guard let ms = ms else { return "暂不可比" }
+    if ms == 0 { return "持平" }
+    return (ms > 0 ? "少花 " : "多花 ") + durationText(ms)
+}
+
+struct InvestigationSummary: Decodable, Equatable {
+    let compared: Int
+    let unknown: Int
+    let timed_net_ms: Int?
+    let estimated_net_ms: Int?
+
+    var net: Int? { compared == 0 ? nil : (timed_net_ms ?? 0) + (estimated_net_ms ?? 0) }
+}
+
+struct InvestigationReport: Decodable {
+    struct Record: Decodable, Identifiable {
+        let workspace, episode, role, kind, subject, title, endpoint, case_key, proof, recorded_at: String
+        let version: Int
+        let active_ms, baseline_ms, net_ms: Int?
+        let basis: String
+        let baseline_basis: String?
+        var id: [String] { [workspace, episode] }
+        var isBaseline: Bool { role == "baseline" }
+
+        private func timeLabel(_ ms: Int?, _ source: String?) -> String {
+            guard let ms = ms else { return "未知" }
+            return durationText(ms) + (source == "estimated" ? "（估算）" : "（计时）")
+        }
+
+        var comparison: String {
+            if isBaseline { return "首次耗时 " + timeLabel(active_ms, basis) }
+            return "首次 \(timeLabel(baseline_ms, baseline_basis)) → 本次 \(timeLabel(active_ms, basis))"
+        }
+        var evidence: String {
+            let goal = endpoint == "diagnosis" ? "确认根因" : "验证结果"
+            let source = proof == "bundle" ? "导入的基线" : proof == "user" ? "人工确认" : "本机契约验证"
+            return "\(goal) · \(source) · v\(version) · 条件 \(case_key.prefix(8))"
+        }
+    }
+
+    let records: [Record]
 }
 
 struct HitsByKind: Decodable {
@@ -355,7 +480,9 @@ final class DashboardViewModel: ObservableObject {
     @Published var selectedDetail: KnowledgeItemDetail? = nil
     @Published var isLoadingDetail: Bool = false
     @Published var detailError: String? = nil
-    @Published var showHitsBreakdown: Bool = false
+    @Published var listScreen: DashboardList = .overview
+    @Published var catalogRevision = 0
+    @Published private(set) var evidenceOrigin: SelectedKnowledgeRef?
     @Published var hitsSubTab: Int = 0
     @Published var hitsReport: HitsBreakdownReport? = nil
     @Published var isLoadingHits: Bool = false
@@ -433,7 +560,7 @@ final class DashboardViewModel: ObservableObject {
         guard !fetchInFlight else { return }
         fetchInFlight = true
         let localCLI = cli
-        let needHits = showHitsBreakdown
+        let needHits = listScreen == .hits
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let data = localCLI.executeJSON(["menubar-snapshot"])
             let decoded: MenuBarSnapshot?
@@ -599,7 +726,7 @@ final class DashboardViewModel: ObservableObject {
                     if c.conflicts > 0 { parts.append("\(c.conflicts) 待裁决") }
                     if added == 0 && c.noop > 0 { parts = ["已是最新（\(c.noop) 条一致）"] }
                     self.showTemporaryToast("导入完成：" + parts.joined(separator: " · "))
-                    self.refreshNow(allowReorder: true)
+                    self.refreshDashboardAndList()
                 } else {
                     self.showTemporaryToast("导入失败：请确认本机已注册对应工作区")
                 }
@@ -652,8 +779,20 @@ final class DashboardViewModel: ObservableObject {
         }
     }
 
+    func inspectRelatedEvidence(_ item: RelatedEvidence) {
+        guard let parent = selectedRef, parent.kind == "memo" else { return }
+        evidenceOrigin = parent
+        openKnowledgeDetail(kind: "claim", subject: item.subject, workspace: item.workspace, fallbackTitle: item.title)
+    }
+
     func closeKnowledgeDetail() {
         guard selectedRef != nil else { return }
+        if let parent = evidenceOrigin {
+            evidenceOrigin = nil
+            openKnowledgeDetail(kind: parent.kind, subject: parent.subject, workspace: parent.workspace,
+                                fallbackTitle: parent.fallbackTitle)
+            return
+        }
         withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
             selectedRef = nil
         }
@@ -664,9 +803,7 @@ final class DashboardViewModel: ObservableObject {
         if hitsReport == nil {
             isLoadingHits = true
         }
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-            showHitsBreakdown = true
-        }
+        showList(.hits)
         let localCLI = cli
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let data = localCLI.executeJSON(["menubar-hits", "--hours", "24"])
@@ -688,11 +825,15 @@ final class DashboardViewModel: ObservableObject {
         }
     }
 
-    func closeHitsBreakdown() {
-        guard showHitsBreakdown else { return }
+    func showList(_ destination: DashboardList) {
         withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-            showHitsBreakdown = false
+            listScreen = destination
         }
+    }
+
+    func refreshDashboardAndList() {
+        catalogRevision += 1
+        refreshNow(allowReorder: true)
     }
 
     func copyHitsReportMarkdown() {
@@ -704,10 +845,11 @@ final class DashboardViewModel: ObservableObject {
     }
 
     func resetDetailWithoutAnimation() {
+        evidenceOrigin = nil
         selectedRef = nil
         detailError = nil
         isLoadingDetail = false
-        showHitsBreakdown = false
+        listScreen = .overview
         hitsError = nil
         isLoadingHits = false
     }
@@ -718,6 +860,13 @@ final class DashboardViewModel: ObservableObject {
         pb.clearContents()
         pb.setString(md, forType: .string)
         showTemporaryToast("已复制完整知识内容到剪贴板")
+    }
+
+    func copyTaskRequest(_ request: String) {
+        let board = NSPasteboard.general
+        board.clearContents()
+        board.setString(request, forType: .string)
+        showTemporaryToast("已复制，可以粘贴给 Agent；任务尚未执行")
     }
 
     func openSourceFile(_ fullPath: String) {
@@ -1196,61 +1345,50 @@ struct TokenGasGaugeCard: View {
     }
 }
 
-struct MetricCard: View {
+struct FrequentKnowledgeButton: View {
     @State private var isHovering = false
-    let title: String
-    let value: String
-    let subtitle: String
-    var action: (() -> Void)? = nil
+    let item: FrequentKnowledgeItem
+    let action: () -> Void
 
     private var cardContent: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 3) {
-                Text(title)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundColor(GlassPalette.secondaryLabel)
-                    .lineLimit(1)
-                if action != nil {
-                    Spacer(minLength: 2)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
-                }
-            }
-            Text(value)
-                .font(.system(size: 18.5, weight: .semibold, design: .rounded).monospacedDigit())
+        HStack(spacing: 6) {
+            Image(systemName: item.kind == .solution ? "gearshape" : "book")
+                .foregroundColor(GlassPalette.secondaryLabel)
+                .accessibilityHidden(true)
+            Text(item.title)
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundColor(GlassPalette.primaryLabel)
-            Text(subtitle)
-                .font(.system(size: 9.5))
-                .foregroundColor(GlassPalette.tertiaryLabel)
-                .lineLimit(1)
+                .multilineTextAlignment(.leading)
+                .lineLimit(2)
+            Spacer(minLength: 2)
+            Text("\(item.sessions_count) 个会话")
+                .font(.caption2)
+                .foregroundColor(GlassPalette.secondaryLabel)
+                .fixedSize()
+            Image(systemName: "chevron.right").font(.caption2).accessibilityHidden(true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 10)
         .padding(.vertical, 8.5)
         .liquidDroplet(
             cornerRadius: 14,
-            emphasized: action != nil && isHovering,
-            activeRim: action != nil && isHovering
+            emphasized: isHovering,
+            activeRim: isHovering
         )
-        .scaleEffect(action != nil && isHovering ? 1.02 : 1.0)
+        .scaleEffect(isHovering ? 1.02 : 1.0)
         .animation(.easeOut(duration: 0.14), value: isHovering)
         .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     var body: some View {
-        if let action = action {
-            Button(action: action) {
-                cardContent
-            }
-            .buttonStyle(.plain)
-            .onHover { hovering in
-                isHovering = hovering
-            }
-            .help("点击查看近 24 小时知识命中统计与逐条明细")
-        } else {
+        Button(action: action) {
             cardContent
         }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .help("\(item.title) · \(item.workspace)\n近 30 天有 \(item.sessions_count) 个不同会话主动调用")
+        .accessibilityLabel("\(item.title)，\(item.sessions_count) 个会话调用")
+        .accessibilityHint("查看详情，不会执行")
     }
 }
 
@@ -1333,11 +1471,15 @@ struct KnowledgeKindTag: View {
     private var meta: (String, String) {
         switch kind {
         case "memo":
-            return ("shield.lefthalf.filled", "Memo")
+            return ("book", "经验")
         case "solution":
-            return ("bolt.horizontal.fill", "契约")
+            return ("gearshape", "机器任务")
+        case "candidate":
+            return ("questionmark.circle", "待验证")
+        case "legacy":
+            return ("clock.arrow.circlepath", "历史经验")
         default:
-            return ("checkmark.seal", "Claim")
+            return ("checkmark.seal", "实证")
         }
     }
 
@@ -1377,12 +1519,19 @@ struct SessionKnowledgeRowButton: View {
             HStack(alignment: .top, spacing: 5.5) {
                 KnowledgeKindTag(kind: item.kind)
                     .padding(.top, 1)
-                Text(item.title)
-                    .font(.system(size: 11))
-                    .foregroundColor(GlassPalette.primaryLabel)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.title)
+                        .font(.system(size: 11))
+                        .foregroundColor(GlassPalette.primaryLabel)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let source = item.source {
+                        Text(source)
+                            .font(.system(size: 9.5))
+                            .foregroundColor(GlassPalette.tertiaryLabel)
+                    }
+                }
                 Spacer(minLength: 4)
                 HStack(spacing: 4.5) {
                     if let saved = item.saved_formatted {
@@ -1491,7 +1640,7 @@ struct SessionCardView: View {
                         Image(systemName: "sparkles")
                             .font(.system(size: 9.5, weight: .medium))
                             .foregroundColor(GlassPalette.secondaryLabel)
-                        Text("已调用本地知识 (\(item.knowledge_used.count))")
+                        Text("已命中历史经验 (\(item.knowledge_used.count))")
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundColor(GlassPalette.secondaryLabel)
                         Spacer()
@@ -1511,7 +1660,7 @@ struct SessionCardView: View {
                     }
                 }
             } else {
-                Text("本会话暂未触发本地知识检索")
+                Text("本会话暂无历史经验命中记录")
                     .font(.system(size: 10.5))
                     .foregroundColor(GlassPalette.tertiaryLabel)
             }
@@ -1611,10 +1760,12 @@ struct KnowledgeDetailView: View {
 
     private func integrityDotColor(_ status: String) -> Color {
         switch status {
-        case "PASS":
+        case "PASS", "EXACT":
             return GlassPalette.onlineDot
         case "SOFT_DRIFT":
             return Color(nsColor: .systemOrange)
+        case "NEEDS_INPUT":
+            return GlassPalette.tertiaryLabel
         default:
             return Color(nsColor: .systemRed)
         }
@@ -1624,7 +1775,7 @@ struct KnowledgeDetailView: View {
         VStack(spacing: 10) {
             HStack(spacing: 8) {
                 LiquidCapsuleButton(
-                    title: vm.showHitsBreakdown ? "返回 24h 明细" : "返回列表",
+                    title: vm.evidenceOrigin == nil ? vm.listScreen.backTitle : "返回这条经验",
                     systemImage: "chevron.left",
                     disabled: false,
                     action: { vm.closeKnowledgeDetail() }
@@ -1646,18 +1797,71 @@ struct KnowledgeDetailView: View {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 9) {
                         overviewCard(detail)
-                        tokenLedgerCard(detail.tokens)
-
-                        ForEach(detail.sections) { sec in
+                        ForEach(detail.reading.guide) { sec in
                             sectionCard(sec)
                         }
-
-                        if !detail.anchors.isEmpty {
-                            anchorsCard(detail.anchors)
+                        if !detail.reading.steps.isEmpty {
+                            DisclosureGroup("查看完整做法（\(detail.reading.steps.count) 步）") {
+                                ForEach(Array(detail.reading.steps.enumerated()), id: \.offset) { i, step in
+                                    Text("\(i + 1). \(step)")
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .font(.subheadline)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                        }
+                        if let request = detail.reading.ask {
+                            sectionCard(KnowledgeDetailSection(label: "可以这样请 Agent 做", icon: "text.bubble",
+                                                               body: request))
+                            Button("复制请求给 Agent") { vm.copyTaskRequest(request) }
+                                .help("只复制请求，不会发送或执行")
+                        }
+                        DisclosureGroup(detail.kind == "solution" ? "查看执行条件、步骤与校验" : "查看验证依据") {
+                            VStack(alignment: .leading, spacing: 7) {
+                                ForEach(detail.reading.supporting) { sec in sectionCard(sec) }
+                                if !detail.anchors.isEmpty { anchorsCard(detail.anchors) }
+                                if !detail.reading.related_claims.isEmpty {
+                                    DisclosureGroup("同源实证 · \(detail.reading.related_claims.count) 条") {
+                                        Text("来自同一版本的同一源码位置，供对照，不代表验证了本条规则。")
+                                            .font(.caption)
+                                            .foregroundColor(GlassPalette.secondaryLabel)
+                                        ForEach(detail.reading.related_claims) { item in
+                                            Button {
+                                                vm.inspectRelatedEvidence(item)
+                                            } label: {
+                                                Label(item.title, systemImage: "doc.text.magnifyingglass")
+                                                    .multilineTextAlignment(.leading)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(.top, 5)
+                        }
+                        DisclosureGroup("查看记录信息与使用统计") {
+                            VStack(alignment: .leading, spacing: 7) {
+                                Text("\(detail.workspace) · \(detail.id) · v\(detail.version)")
+                                    .font(.caption).textSelection(.enabled)
+                                if !detail.tags.isEmpty {
+                                    Text(detail.tags.joined(separator: " · ")).font(.caption)
+                                }
+                                Text("累计调用 \(detail.usage.hit_count) 次 · 最近 \(detail.usage.last_hit_ago)")
+                                    .font(.caption)
+                                tokenLedgerCard(detail.tokens)
+                                if let report = detail.investigation_time {
+                                    Label("排查时间", systemImage: "clock").font(.caption)
+                                    if !report.records.contains(where: \.isBaseline) {
+                                        Text("首次耗时未知 · 没有可比的首次记录").font(.caption)
+                                    }
+                                    ForEach(report.records) { row in InvestigationRecordView(row: row) }
+                                }
+                            }
+                            .padding(.top, 5)
                         }
                     }
                     .padding(.vertical, 2)
                 }
+                .id(vm.selectedRef?.cacheKey)
             } else if vm.isLoadingDetail {
                 Spacer()
                 ProgressView("正在读取完整知识经验…")
@@ -1680,16 +1884,13 @@ struct KnowledgeDetailView: View {
 
     private func overviewCard(_ detail: KnowledgeItemDetail) -> some View {
         VStack(alignment: .leading, spacing: 8) {
+            Text(detail.reading.title)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(GlassPalette.primaryLabel)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
             HStack(spacing: 6) {
                 KnowledgeKindTag(kind: detail.kind)
-                Text(detail.workspace)
-                    .font(.system(size: 10.5))
-                    .foregroundColor(GlassPalette.secondaryLabel)
-                    .lineLimit(1)
-                Text("v\(detail.version)")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundColor(GlassPalette.tertiaryLabel)
-                Spacer()
                 HStack(spacing: 4.5) {
                     Circle()
                         .fill(integrityDotColor(detail.integrity_status))
@@ -1697,49 +1898,13 @@ struct KnowledgeDetailView: View {
                     Text(detail.integrity_label)
                         .font(.system(size: 10))
                         .foregroundColor(GlassPalette.secondaryLabel)
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
-
-            Text(detail.title)
-                .font(.system(size: 13.5, weight: .semibold))
-                .foregroundColor(GlassPalette.primaryLabel)
+            Text(detail.reading.note)
+                .font(.caption)
+                .foregroundColor(GlassPalette.secondaryLabel)
                 .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-
-            HStack(spacing: 6) {
-                Text("ID: \(detail.id)")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundColor(GlassPalette.tertiaryLabel)
-                    .lineLimit(1)
-                    .textSelection(.enabled)
-                Spacer()
-                Text("累计调用 \(detail.usage.hit_count) 次 · 最近 \(detail.usage.last_hit_ago)")
-                    .font(.system(size: 10))
-                    .foregroundColor(GlassPalette.tertiaryLabel)
-            }
-
-            if !detail.tags.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 5) {
-                        ForEach(detail.tags, id: \.self) { tag in
-                            Text(tag)
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundColor(GlassPalette.secondaryLabel)
-                                .padding(.horizontal, 6.5)
-                                .padding(.vertical, 2)
-                                .background(
-                                    Capsule()
-                                        .fill(GlassPalette.microCapsuleFill(colorScheme))
-                                )
-                                .overlay(
-                                    Capsule()
-                                        .strokeBorder(GlassPalette.specularRimGradient(colorScheme), lineWidth: 0.5)
-                                )
-                        }
-                    }
-                }
-            }
         }
         .padding(12)
         .liquidDroplet(cornerRadius: 16, emphasized: true, activeRim: true, interactiveHover: false)
@@ -2153,7 +2318,7 @@ struct HitsBreakdownView: View {
                     title: "返回概览",
                     systemImage: "chevron.left",
                     disabled: false,
-                    action: { vm.closeHitsBreakdown() }
+                    action: { vm.showList(.overview) }
                 )
 
                 Spacer()
@@ -2319,36 +2484,285 @@ struct HitsBreakdownView: View {
     }
 }
 
+private struct InvestigationRecordView: View {
+    let row: InvestigationReport.Record
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if !row.isBaseline {
+                Text(row.net_ms == nil ? "暂不可比" : "预计" + comparisonText(row.net_ms)).fontWeight(.semibold)
+            }
+            Text(row.comparison)
+            Text(row.evidence).foregroundColor(GlassPalette.secondaryLabel)
+            if row.proof != "bundle" {
+                Text("任务：\(row.episode)").foregroundColor(GlassPalette.secondaryLabel)
+            }
+            if row.proof.hasPrefix("run:") {
+                Text("验证记录：\(row.proof.dropFirst(4).prefix(12))").foregroundColor(GlassPalette.secondaryLabel)
+            }
+        }
+        .font(.caption)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct InvestigationTimeView: View {
+    @ObservedObject var vm: DashboardViewModel
+    @State private var report: InvestigationReport?
+    @State private var failed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                LiquidCapsuleButton(title: "返回概览", systemImage: "chevron.left", disabled: false) {
+                    vm.showList(.overview)
+                }
+                Spacer()
+                Text("排查时间明细").font(.headline)
+            }
+            if let totals = vm.snapshot?.investigation_time {
+                Text("双方计时：\(comparisonText(totals.timed_net_ms)) · 含估算：\(comparisonText(totals.estimated_net_ms))")
+                    .font(.caption)
+            }
+            if let report = report {
+                if report.records.isEmpty {
+                    Text("尚无已确认的复用记录。\n仅检索或展开经验不计时。")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .multilineTextAlignment(.center)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 6) {
+                            ForEach(report.records) { row in
+                                Button {
+                                    vm.openKnowledgeDetail(kind: row.kind, subject: row.subject,
+                                                           workspace: row.workspace, fallbackTitle: row.title)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(row.title).font(.system(size: 12, weight: .semibold))
+                                        InvestigationRecordView(row: row)
+                                        Text(row.workspace).font(.caption)
+                                    }
+                                    .multilineTextAlignment(.leading)
+                                    .padding(9)
+                                    .liquidDroplet(cornerRadius: 12)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .help("查看该经验的当前版本")
+                            }
+                        }
+                    }
+                }
+            } else if failed {
+                Button("未能读取时间明细，点击重试") { vm.catalogRevision += 1 }
+            } else {
+                ProgressView("正在读取时间明细…")
+            }
+            Spacer(minLength: 0)
+        }
+        .task(id: vm.catalogRevision) {
+            let cli = vm.cli
+            let next = await Task.detached(priority: .userInitiated) { () -> InvestigationReport? in
+                guard let data = cli.executeJSON(["menubar-time"]) else { return nil }
+                return try? JSONDecoder().decode(InvestigationReport.self, from: data)
+            }.value
+            guard !Task.isCancelled else { return }
+            report = next
+            failed = next == nil
+        }
+    }
+}
+
+struct KnowledgeCatalogView: View {
+    @ObservedObject var vm: DashboardViewModel
+    let kind: KnowledgeCategory
+
+    private enum LoadState {
+        case loading, loaded([KnowledgeCatalog.Item]), failed
+    }
+
+    @State private var state: LoadState = .loading
+    @State private var query = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                LiquidCapsuleButton(title: "返回概览", systemImage: "chevron.left", disabled: false) {
+                    vm.showList(.overview)
+                }
+                Spacer()
+                Text("全部知识")
+                    .font(.headline)
+            }
+            Picker("知识类型", selection: Binding(get: { kind }, set: { vm.showList(.catalog($0)) })) {
+                Text("经验").tag(KnowledgeCategory.memo)
+                Text("已验证流程").tag(KnowledgeCategory.solution)
+                Text("证据").tag(KnowledgeCategory.claim)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            Text(kind.introduction)
+                .font(.caption)
+                .foregroundColor(GlassPalette.secondaryLabel)
+            switch state {
+            case .loading:
+                ProgressView("正在读取\(kind.title)…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .failed:
+                VStack(spacing: 8) {
+                    Text("未能读取\(kind.title)列表")
+                    Button("重试") { vm.catalogRevision += 1 }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .loaded(let items):
+                let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                let matches = needle.isEmpty ? items : items.filter {
+                    [$0.display_title, $0.preview, $0.title, $0.workspace, $0.subject].contains {
+                        $0.localizedStandardContains(needle)
+                    }
+                }
+                TextField("搜索问题、关键词或工作区", text: $query)
+                    .textFieldStyle(.roundedBorder)
+                Text(needle.isEmpty ? "全部工作区 · 共 \(items.count) 条" : "匹配 \(matches.count) / \(items.count) 条")
+                    .font(.caption)
+                    .foregroundColor(GlassPalette.secondaryLabel)
+                if matches.isEmpty {
+                    Text(items.isEmpty ? "暂无\(kind.title)" : "没有匹配的条目")
+                        .foregroundColor(GlassPalette.secondaryLabel)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 6) {
+                            if kind == .claim {
+                                ForEach(evidenceGroups(matches)) { group in
+                                    if group.items.count > 1 {
+                                        DisclosureGroup {
+                                            ForEach(group.items) { item in itemButton(item) }
+                                        } label: {
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text(group.title).font(.subheadline)
+                                                Text("\(group.workspace) · \(group.items.count) 条同标题记录")
+                                                    .font(.caption).foregroundColor(GlassPalette.secondaryLabel)
+                                            }
+                                        }
+                                        .padding(8)
+                                    } else if let item = group.items.first {
+                                        itemButton(item)
+                                    }
+                                }
+                            } else {
+                                ForEach(matches) { item in itemButton(item) }
+                            }
+                        }
+                    }
+                    .id(needle)
+                }
+            }
+        }
+        .task(id: vm.catalogRevision) {
+            state = .loading
+            let cli = vm.cli
+            let catalog = await Task.detached(priority: .userInitiated) { [kind] () -> KnowledgeCatalog? in
+                guard let data = cli.executeJSON(["menubar-list", "--kind", kind.rawValue]) else { return nil }
+                return try? JSONDecoder().decode(KnowledgeCatalog.self, from: data)
+            }.value
+            guard !Task.isCancelled else { return }
+            if let catalog = catalog, catalog.kind == kind {
+                state = .loaded(catalog.items)
+            } else {
+                state = .failed
+            }
+        }
+    }
+
+    private struct EvidenceGroup: Identifiable {
+        let workspace, title: String
+        let items: [KnowledgeCatalog.Item]
+        var id: [String] { [workspace, title] }
+    }
+
+    private func evidenceGroups(_ items: [KnowledgeCatalog.Item]) -> [EvidenceGroup] {
+        let grouped = Dictionary(grouping: items) { [$0.workspace, $0.display_title] }
+        return grouped.map { EvidenceGroup(workspace: $0.key[0], title: $0.key[1], items: $0.value) }
+            .sorted { ($0.title, $0.workspace) < ($1.title, $1.workspace) }
+    }
+
+    private func itemButton(_ item: KnowledgeCatalog.Item) -> some View {
+        Button {
+            vm.openKnowledgeDetail(kind: kind.rawValue, subject: item.subject,
+                                   workspace: item.workspace, fallbackTitle: item.display_title)
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.display_title).font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(GlassPalette.primaryLabel).lineLimit(2)
+                    if !item.preview.isEmpty && item.preview != item.display_title {
+                        Text(item.preview).font(.caption).lineLimit(2)
+                    }
+                    Text(kind == .claim ? "\(item.workspace) · \(item.subject)" : item.workspace)
+                        .font(.caption2).lineLimit(1)
+                }
+                .foregroundColor(GlassPalette.secondaryLabel)
+                .multilineTextAlignment(.leading)
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption).accessibilityHidden(true)
+            }
+            .padding(9)
+            .liquidDroplet(cornerRadius: 12)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(item.display_title)
+    }
+}
+
 struct DashboardPopoverView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var vm: DashboardViewModel
+    @State private var showsTimeStats = false
 
     var body: some View {
         VStack(spacing: 11) {
-            if vm.isShowingDetail {
-                KnowledgeDetailView(vm: vm)
-                    .transition(
-                        .asymmetric(
-                            insertion: .move(edge: .trailing).combined(with: .opacity),
-                            removal: .move(edge: .trailing).combined(with: .opacity)
-                        )
-                    )
-            } else if vm.showHitsBreakdown {
-                HitsBreakdownView(vm: vm)
-                    .transition(
-                        .asymmetric(
-                            insertion: .move(edge: .trailing).combined(with: .opacity),
-                            removal: .move(edge: .trailing).combined(with: .opacity)
-                        )
-                    )
-            } else {
+            ZStack {
+                // Keep the originating list mounted so Back preserves its search and scroll position.
+                listContent
+                    .opacity(vm.isShowingDetail ? 0 : 1)
+                    .disabled(vm.isShowingDetail)
+                    .allowsHitTesting(!vm.isShowingDetail)
+                    .accessibilityHidden(vm.isShowingDetail)
+                if vm.isShowingDetail {
+                    KnowledgeDetailView(vm: vm)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+            }
+            footerSection
+        }
+        .padding(15)
+        .frame(width: 426, height: 612)
+        .background(Color.clear)
+    }
+
+    @ViewBuilder private var listContent: some View {
+        switch vm.listScreen {
+        case .hits:
+            HitsBreakdownView(vm: vm)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+        case .time:
+            InvestigationTimeView(vm: vm)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+        case .catalog(let kind):
+            KnowledgeCatalogView(vm: vm, kind: kind)
+                .id(kind)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+        case .overview:
+            VStack(spacing: 11) {
                 headerSection
                 if let snap = vm.snapshot {
-                    TokenGasGaugeCard(
-                        gauge: snap.gas_gauge,
-                        action: { vm.openHitsBreakdown() }
-                    )
-                    metricsSection(snap)
+                    frequentKnowledgeSection(snap)
+                    TokenGasGaugeCard(gauge: snap.gas_gauge, action: { vm.openHitsBreakdown() })
+                    if let time = snap.investigation_time {
+                        timeStatsSection(time)
+                    }
                     LiquidSegmentedBar(
                         selection: $vm.selectedTab,
                         leftTitle: "当前会话任务 (\(snap.live_sessions.count))",
@@ -2412,12 +2826,7 @@ struct DashboardPopoverView: View {
                     Spacer()
                 }
             }
-
-            footerSection
         }
-        .padding(15)
-        .frame(width: 426, height: 612)
-        .background(Color.clear)
     }
 
     private var headerSection: some View {
@@ -2499,29 +2908,50 @@ struct DashboardPopoverView: View {
         }
     }
 
-    private func metricsSection(_ snap: MenuBarSnapshot) -> some View {
-        HStack(spacing: 7.5) {
-            MetricCard(
-                title: "24h 命中",
-                value: "\(snap.totals.today_hits)",
-                subtitle: "累计 \(snap.totals.total_hits) 次",
-                action: { vm.openHitsBreakdown() }
-            )
-            MetricCard(
-                title: "避坑 Memo",
-                value: "\(snap.totals.memos)",
-                subtitle: "强约束规则"
-            )
-            MetricCard(
-                title: "实证 Claim",
-                value: "\(snap.totals.claims)",
-                subtitle: "带锚点证据"
-            )
-            MetricCard(
-                title: "零模型契约",
-                value: "\(snap.totals.solutions)",
-                subtitle: "P/R/Q 直出"
-            )
+    private func frequentKnowledgeSection(_ snap: MenuBarSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                if !snap.frequent_knowledge.isEmpty {
+                    Text("常用经验").font(.subheadline.weight(.semibold))
+                }
+                Button { vm.showList(.catalog(.memo)) } label: {
+                    Label("全部知识", systemImage: "books.vertical")
+                }
+                .help("浏览全部经验、流程和证据。首页只展示标题清楚、近 30 天至少被 3 个不同会话主动调用的条目。")
+                Spacer()
+                Button("24h 命中 \(snap.totals.today_hits) · 累计 \(snap.totals.total_hits) 次") { vm.openHitsBreakdown() }
+            }
+            .buttonStyle(.link)
+            .font(.caption)
+            ForEach(snap.frequent_knowledge) { item in
+                FrequentKnowledgeButton(item: item) {
+                    vm.openKnowledgeDetail(kind: item.kind.rawValue, subject: item.subject,
+                                           workspace: item.workspace, fallbackTitle: item.title)
+                }
+            }
+        }
+    }
+
+    private func timeStatsSection(_ time: InvestigationSummary) -> some View {
+        DisclosureGroup(isExpanded: $showsTimeStats) {
+            Button { vm.showList(.time) } label: {
+                HStack {
+                    Label("排查时间", systemImage: "clock")
+                    Text(time.net == nil ? "暂无可比记录" : "预计" + comparisonText(time.net)).fontWeight(.semibold)
+                    Spacer()
+                    Text("\(time.compared) 次可比 · \(time.unknown) 次未知")
+                    Image(systemName: "chevron.right")
+                }
+                .font(.caption)
+                .padding(8)
+                .liquidDroplet(cornerRadius: 12)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("按任务查看首次与本次耗时；节省为对比估算")
+        } label: {
+            Label("排查时间统计", systemImage: "clock")
+                .font(.caption)
         }
     }
 
@@ -2582,7 +3012,7 @@ struct DashboardPopoverView: View {
 
                 Spacer(minLength: 2)
 
-                Button(action: { vm.refreshNow(allowReorder: true) }) {
+                Button(action: { vm.refreshDashboardAndList() }) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(GlassPalette.secondaryLabel)
@@ -2784,8 +3214,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     guard let self = self else { return }
                     if self.viewModel.isShowingDetail {
                         self.viewModel.closeKnowledgeDetail()
-                    } else if self.viewModel.showHitsBreakdown {
-                        self.viewModel.closeHitsBreakdown()
+                    } else if self.viewModel.listScreen != .overview {
+                        self.viewModel.showList(.overview)
                     } else {
                         self.closePanel()
                     }

@@ -333,6 +333,24 @@ class Store:
                 detail TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY(workspace, kind, subject));
+            CREATE TABLE IF NOT EXISTS investigation_spans (
+                workspace TEXT NOT NULL REFERENCES workspaces(id), episode TEXT NOT NULL, lane TEXT NOT NULL,
+                started_ms INTEGER NOT NULL, ended_ms INTEGER,
+                CHECK(ended_ms IS NULL OR ended_ms >= started_ms));
+            CREATE UNIQUE INDEX IF NOT EXISTS investigation_open_lane ON investigation_spans
+                (workspace,episode,lane) WHERE ended_ms IS NULL;
+            CREATE INDEX IF NOT EXISTS investigation_episode ON investigation_spans(workspace,episode);
+            CREATE TABLE IF NOT EXISTS investigation_records (
+                workspace TEXT NOT NULL REFERENCES workspaces(id), episode TEXT NOT NULL, role TEXT NOT NULL,
+                kind TEXT NOT NULL, subject TEXT NOT NULL, version INTEGER NOT NULL, endpoint TEXT NOT NULL,
+                case_key TEXT NOT NULL, title TEXT NOT NULL, active_ms INTEGER, basis TEXT NOT NULL,
+                baseline_ms INTEGER, baseline_basis TEXT, proof TEXT NOT NULL, recorded_at TEXT NOT NULL,
+                PRIMARY KEY(workspace,episode));
+            CREATE UNIQUE INDEX IF NOT EXISTS investigation_first ON investigation_records
+                (workspace,kind,subject,version,endpoint,case_key) WHERE role='baseline';
+            CREATE INDEX IF NOT EXISTS investigation_item ON investigation_records(workspace,kind,subject,version);
+            CREATE UNIQUE INDEX IF NOT EXISTS investigation_one_run ON investigation_records(proof)
+                WHERE substr(proof,1,4)='run:';
             CREATE TABLE IF NOT EXISTS doctrine_conflicts (
                 id TEXT PRIMARY KEY,
                 workspace TEXT NOT NULL REFERENCES workspaces(id),
