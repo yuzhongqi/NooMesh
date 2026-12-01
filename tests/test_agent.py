@@ -417,6 +417,120 @@ class AgentTests(unittest.TestCase):
         kinds = [item["kind"] for item in l2["items"]]
         self.assertEqual(kinds[:3], ["solution", "claim", "candidate"])
 
+    def test_setup_client_allows_workspace_free_install_and_preserves_existing(self):
+        profile = self.root / "copilot-free"
+        result = setup_client(self.store, None, None, None, "copilot", profile, True,
+                              auto_dream_source=True)
+        self.assertIsNone(result["workspace"])
+        self.assertEqual(result["registered_workspaces"], [])
+        self.assertIn("sample/android", result["authorized_workspaces"])
+        self.assertTrue(result["auto_dream_source"])
+        self.assertTrue((profile / "hooks" / "local-learning-runtime.json").is_file())
+        self.assertTrue((profile / "mcp-config.json").is_file())
+        with self.assertRaisesRegex(RuntimeErrorBase, "together"):
+            setup_client(self.store, "only-name/generic", None, None, "copilot", profile, True)
+
+    def test_discover_workspace_candidates_infers_platforms_without_mutating(self):
+        from local_learning_runtime.discovery import discover_workspace_candidates
+        dev_dir = self.root / "dev"
+        android_repo = dev_dir / "MyAndroidApp"
+        (android_repo / ".git").mkdir(parents=True)
+        (android_repo / "app" / "src" / "main").mkdir(parents=True)
+        (android_repo / "app" / "src" / "main" / "AndroidManifest.xml").write_text("<manifest/>")
+
+        ios_repo = dev_dir / "MyIOSApp"
+        (ios_repo / ".git").mkdir(parents=True)
+        (ios_repo / "MyIOSApp.xcodeproj").mkdir()
+
+        mixed_repo = dev_dir / "CrossPlatform"
+        (mixed_repo / ".git").mkdir(parents=True)
+        (mixed_repo / "AndroidManifest.xml").write_text("<manifest/>")
+        (mixed_repo / "Podfile").write_text("platform :ios")
+
+        before = [r[0] for r in self.store.db.execute("SELECT id FROM workspaces ORDER BY id")]
+        found = discover_workspace_candidates(
+            self.store, cwd=android_repo, search_roots=[dev_dir],
+        )
+        after = [r[0] for r in self.store.db.execute("SELECT id FROM workspaces ORDER BY id")]
+        self.assertEqual(before, after)
+        by_root = {item["root"]: item for item in found["candidates"]}
+        self.assertEqual(by_root[str(android_repo.resolve())]["platform"], "android")
+        self.assertTrue(by_root[str(android_repo.resolve())]["is_current_cwd"])
+        self.assertEqual(by_root[str(android_repo.resolve())]["suggested_workspace"], "myandroidapp/android")
+        self.assertEqual(by_root[str(ios_repo.resolve())]["platform"], "ios")
+        self.assertEqual(by_root[str(mixed_repo.resolve())]["platform"], "generic")
+        self.assertEqual(by_root[str(mixed_repo.resolve())]["platform_reason"], "mixed_mobile_markers")
+
+    def test_prompt_workspace_selections_supports_skip_and_multi_select(self):
+        import io
+        from local_learning_runtime.clients import prompt_workspace_selections
+        repo_a = self.root / "alpha"
+        repo_b = self.root / "beta"
+        repo_a.mkdir()
+        repo_b.mkdir()
+        discovery = {
+            "registered_workspaces": [],
+            "candidates": [
+                {"root": str(repo_a), "suggested_workspace": "alpha/generic", "platform": "generic",
+                 "already_registered": False, "is_current_cwd": True, "is_noomesh_self": False},
+                {"root": str(repo_b), "suggested_workspace": "beta/ios", "platform": "ios",
+                 "already_registered": False, "is_current_cwd": False, "is_noomesh_self": False},
+            ],
+        }
+        skip_answers = iter(["skip", "n"])
+        skipped = prompt_workspace_selections(discovery, input_fn=lambda _: next(skip_answers), out=io.StringIO())
+        self.assertEqual(skipped["workspaces"], [])
+        self.assertFalse(skipped["auto_dream_source"])
+
+        multi_answers = iter(["1, 2", "", "custom-alpha/generic", "generic", "", "y"])
+        chosen = prompt_workspace_selections(discovery, input_fn=lambda _: next(multi_answers), out=io.StringIO())
+        self.assertEqual(len(chosen["workspaces"]), 2)
+        self.assertEqual(chosen["workspaces"][0]["workspace"], "custom-alpha/generic")
+        self.assertEqual(chosen["workspaces"][1]["workspace"], "beta/generic")
+        self.assertTrue(chosen["auto_dream_source"])
+
+    def test_setup_replace_existing_and_register_authorize(self):
+        from local_learning_runtime.cli import dispatch, parser
+        copilot_dir = self.root / "copilot-upgrade"
+        (copilot_dir / "hooks").mkdir(parents=True)
+        (copilot_dir / "hooks" / "local-learning-runtime.json").write_text('{"version":1,"hooks":{}}')
+        (copilot_dir / "mcp-config.json").write_text(json.dumps({
+            "mcpServers": {
+                "local_learning": {"type": "local", "command": "/old/python", "args": ["/old/entry.py", "mcp"]},
+                "other_server": {"type": "local", "command": "/bin/true"},
+            }
+        }))
+        with self.assertRaises(RuntimeErrorBase):
+            setup_client(self.store, None, None, None, "copilot", copilot_dir, True)
+        setup_client(self.store, None, None, None, "copilot", copilot_dir, True, replace_existing=True)
+        mcp_data = json.loads((copilot_dir / "mcp-config.json").read_text())
+        self.assertIn("other_server", mcp_data["mcpServers"])
+        self.assertEqual(mcp_data["mcpServers"]["local_learning"]["command"], sys.executable)
+
+        codex_dir = self.root / "codex-upgrade"
+        codex_dir.mkdir()
+        (codex_dir / "config.toml").write_text(
+            'notify = ["/old/venv/bin/python3", "/old/site-packages/local_learning_runtime/entry.py", "--home", "/tmp/h", "notify"]\n\n'
+            '[mcp_servers.local_learning]\ncommand = "/old/venv/bin/python3"\nargs = ["/old/entry.py", "mcp"]\n\n'
+            '[mcp_servers.other]\ncommand = "/bin/echo"\n'
+        )
+        setup_client(self.store, None, None, None, "codex", codex_dir, True, replace_existing=True)
+        self.assertFalse((self.store.home / "codex-notify-chain.json").exists())
+        updated_toml = (codex_dir / "config.toml").read_text()
+        self.assertIn("[mcp_servers.other]", updated_toml)
+        self.assertIn(json.dumps(sys.executable), updated_toml)
+
+        extra_repo = self.root / "extra-app"
+        extra_repo.mkdir()
+        args = parser().parse_args([
+            "register", "extra/generic", "--root", str(extra_repo),
+            "--platform", "generic", "--authorize", "--auto-dream-source", "--approve",
+        ])
+        reg_out = dispatch(self.store, args)
+        self.assertTrue(reg_out["authorized"])
+        self.assertIn("extra/generic", reg_out["authorized_workspaces"])
+        self.assertTrue(reg_out["auto_dream_source"])
+
 
 if __name__ == "__main__":
     unittest.main()

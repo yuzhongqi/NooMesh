@@ -20,12 +20,12 @@ from .dream import (dream_pass, list_dream_collectors, register_dream_collector,
                     remove_dream_collector)
 from .knowledge import catalog, export_portal, import_graph
 from .acceptance import android_acceptance
-from .discovery import discover, register_alias
+from .discovery import discover, discover_workspace_candidates, register_alias
 from .learning import (authorize, ingest, status, graph, search, register_runner, run_registered,
                        import_debugger_log, forget_workspace, prune_noise)
 from .learning import retry_milestone
 from .clients import (hook, install_copilot, install_codex, install_codex_hooks,
-                      codex_notify, setup_client, doctor)
+                      codex_notify, setup_client, doctor, prompt_workspace_selections)
 from .mcp import serve
 from .inbox import (claim_proactive_message, configure_inbox, inbox_status,
                     poll_proactive_inbox, register_live_session, set_session_display_title)
@@ -89,13 +89,24 @@ def parser() -> argparse.ArgumentParser:
     dc_ls = commands.add_parser("dream-collector-list")
     dc_ls.add_argument("--workspace")
     setup = commands.add_parser("setup")
-    setup.add_argument("workspace")
-    setup.add_argument("--root", type=Path, required=True)
-    setup.add_argument("--platform", choices=["android", "ios", "generic"], required=True)
+    setup.add_argument("workspace", nargs="?", default=None)
+    setup.add_argument("--root", type=Path, default=None)
+    setup.add_argument("--platform", choices=["android", "ios", "generic"], default=None)
     setup.add_argument("--client", choices=["copilot", "codex", "codex-hooks"], required=True)
     setup.add_argument("--profile", type=Path)
     setup.add_argument("--local-first-readonly", action="store_true")
+    setup.add_argument("--auto-dream-source", "--auto-dream", dest="auto_dream_source",
+                       action="store_true", default=None)
+    setup.add_argument("--no-auto-dream-source", dest="auto_dream_source",
+                       action="store_false")
+    setup.add_argument("--replace-existing", action="store_true")
+    setup.add_argument("--interactive", action="store_true")
+    setup.add_argument("--search-root", type=Path, action="append", default=None)
     setup.add_argument("--approve", action="store_true")
+    ws_candidates = commands.add_parser("workspace-candidates")
+    ws_candidates.add_argument("--cwd", type=Path, default=Path.cwd())
+    ws_candidates.add_argument("--search-root", type=Path, action="append", default=None)
+    ws_candidates.add_argument("--max-candidates", type=int, default=24)
     commands.add_parser("host-serve")
     commands.add_parser("host-status")
     commands.add_parser("host-stop")
@@ -346,6 +357,12 @@ def parser() -> argparse.ArgumentParser:
     register.add_argument("workspace")
     register.add_argument("--root", type=Path, required=True)
     register.add_argument("--platform", choices=["android", "ios", "generic"], required=True)
+    register.add_argument("--authorize", action="store_true")
+    register.add_argument("--auto-dream-source", "--auto-dream", dest="auto_dream_source",
+                          action="store_true", default=None)
+    register.add_argument("--no-auto-dream-source", dest="auto_dream_source",
+                          action="store_false")
+    register.add_argument("--approve", action="store_true")
     anchor = commands.add_parser("anchor")
     anchor.add_argument("workspace")
     anchor.add_argument("path")
@@ -476,7 +493,14 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
         return list_dream_collectors(store, args.workspace)
     if args.command == "setup":
         return setup_client(store, args.workspace, args.root, args.platform, args.client,
-                            args.profile, args.approve, args.local_first_readonly)
+                            args.profile, args.approve, args.local_first_readonly,
+                            auto_dream_source=args.auto_dream_source,
+                            replace_existing=args.replace_existing)
+    if args.command == "workspace-candidates":
+        return discover_workspace_candidates(
+            store, cwd=args.cwd, search_roots=args.search_root,
+            max_candidates=args.max_candidates,
+        )
     if args.command == "doctor":
         return doctor(store)
     if args.command == "notify-config":
@@ -640,7 +664,14 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
     if args.command == "discover":
         return discover(store, args.cwd, args.session, args.platform)
     if args.command == "register":
-        return store.register(args.workspace, args.root, args.platform)
+        registered = store.register(args.workspace, args.root, args.platform)
+        if args.authorize:
+            auth = authorize(store, [args.workspace], args.approve,
+                             auto_dream_source=args.auto_dream_source)
+            registered = dict(registered, authorized=True,
+                              authorized_workspaces=auth["workspaces"],
+                              auto_dream_source=auth["auto_dream_source"])
+        return registered
     if args.command == "anchor":
         scope = store.workspace(args.workspace)
         root = Path(scope["root"])
@@ -790,7 +821,68 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
         elif args.command == "bundle-inspect":
             output = inspect_bundle(args.bundle)
-        elif args.command in ("menubar-snapshot", "menubar-hits", "menubar-list", "menubar-item", "menubar-status",
+        elif args.command == "setup" and args.interactive:
+            require(args.approve, "Explicit approval required to register a project and install client adapter")
+            require(args.workspace is None and args.root is None and args.platform is None,
+                    "Do not combine --interactive with explicit workspace/--root/--platform arguments")
+            store = Store(args.home)
+            try:
+                discovery = discover_workspace_candidates(
+                    store, cwd=Path.cwd(), search_roots=args.search_root,
+                )
+            finally:
+                store.close()
+            selection = prompt_workspace_selections(
+                discovery, default_auto_dream=args.auto_dream_source,
+            )
+            chosen = selection["workspaces"]
+            setup_argv = ["--home", str(args.home), "setup"]
+            if chosen:
+                first = chosen[0]
+                setup_argv.extend([
+                    first["workspace"], "--root", first["root"], "--platform", first["platform"],
+                ])
+            setup_argv.extend(["--client", args.client, "--approve"])
+            if args.profile is not None:
+                setup_argv.extend(["--profile", str(args.profile)])
+            if args.local_first_readonly:
+                setup_argv.append("--local-first-readonly")
+            if args.replace_existing:
+                setup_argv.append("--replace-existing")
+            if selection["auto_dream_source"] is True:
+                setup_argv.append("--auto-dream-source")
+            elif selection["auto_dream_source"] is False:
+                setup_argv.append("--no-auto-dream-source")
+            output = call(args.home, "command", {"argv": setup_argv})
+            if isinstance(output, dict) and not output.get("error") and len(chosen) > 1:
+                reg_list = list(output.get("registered_workspaces", []))
+                auth_list = list(output.get("authorized_workspaces", []))
+                for extra in chosen[1:]:
+                    reg_argv = [
+                        "--home", str(args.home), "register", extra["workspace"],
+                        "--root", extra["root"], "--platform", extra["platform"],
+                        "--authorize", "--approve",
+                    ]
+                    if selection["auto_dream_source"] is True:
+                        reg_argv.append("--auto-dream-source")
+                    elif selection["auto_dream_source"] is False:
+                        reg_argv.append("--no-auto-dream-source")
+                    reg_out = call(args.home, "command", {"argv": reg_argv})
+                    if isinstance(reg_out, dict) and reg_out.get("error"):
+                        output = reg_out
+                        break
+                    reg_list.append({
+                        "workspace": reg_out["workspace"],
+                        "root": reg_out["root"],
+                        "platform": reg_out["platform"],
+                    })
+                    auth_list = list(reg_out.get("authorized_workspaces", auth_list))
+                if not output.get("error"):
+                    output["workspace"] = None
+                    output["registered_workspaces"] = reg_list
+                    output["authorized_workspaces"] = auth_list
+        elif args.command in ("workspace-candidates",
+                              "menubar-snapshot", "menubar-hits", "menubar-list", "menubar-item", "menubar-status",
                               "menubar-time", "time-start", "time-pause", "time-record",
                               "menubar-start", "menubar-stop", "menubar-open-portal", "session-title",
                               "bundle-export", "bundle-import", "bundle-conflicts"):

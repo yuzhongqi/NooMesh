@@ -7,10 +7,10 @@ import sys
 import shlex
 import os
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, TextIO
 
 from .core import Store, canonical, digest, now, require
-from .discovery import discover, infer_platform
+from .discovery import discover, infer_platform, infer_repo_platform, suggest_workspace_id
 from .inbox import inbox_status, register_live_session
 from .learning import (begin_task, ingest, load_policy, privacy_key, record_tool_trace,
                        search, status)
@@ -229,7 +229,36 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
     return {"additionalContext": canonical(context)} if context is not None else {}
 
 
-def install_codex_hooks(store: Store, root: Path, profile: Path, approve: bool) -> Dict[str, Any]:
+def _is_llr_command(text: str) -> bool:
+    return ("local_learning_runtime" in text or "tools/llr.py" in text)
+
+
+def _is_llr_codex_hooks(existing: Dict[str, Any]) -> bool:
+    hooks = existing.get("hooks")
+    if not isinstance(hooks, dict) or not hooks:
+        return True
+    for entries in hooks.values():
+        if not isinstance(entries, list):
+            return False
+        for group in entries:
+            subhooks = group.get("hooks") if isinstance(group, dict) else None
+            if not isinstance(subhooks, list):
+                return False
+            for item in subhooks:
+                cmd = item.get("command") if isinstance(item, dict) else None
+                if not isinstance(cmd, str) or not _is_llr_command(cmd):
+                    return False
+    return True
+
+
+def _is_llr_notify_argv(argv: List[Any]) -> bool:
+    if not argv or not all(isinstance(arg, str) for arg in argv):
+        return False
+    return any(_is_llr_command(arg) for arg in argv) and "notify" in argv
+
+
+def install_codex_hooks(store: Store, root: Path, profile: Path, approve: bool,
+                        replace_existing: bool = False) -> Dict[str, Any]:
     require(approve, "Explicit permission needed to install trusted-review Codex hooks")
     command = " ".join(shlex.quote(arg) for arg in (
         sys.executable, str(launcher_at(root)), "--home", str(store.home),
@@ -247,14 +276,17 @@ def install_codex_hooks(store: Store, root: Path, profile: Path, approve: bool) 
     if target.exists():
         existing = json.loads(target.read_text())
         if existing != config:
-            require(not existing.get("hooks"), "Existing hook handlers require a reviewed merge")
+            can_replace = replace_existing and _is_llr_codex_hooks(existing)
+            require(not existing.get("hooks") or can_replace,
+                    "Existing hook handlers require a reviewed merge")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(config, indent=2))
     return {"status": "INSTALLED_REQUIRES_CLIENT_TRUST", "path": str(target),
             "notice": "Review and trust via Codex hook UI. No trust bypass flag or database edit is used."}
 
 
-def install_copilot(store: Store, root: Path, profile: Path, approve: bool) -> Dict[str, Any]:
+def install_copilot(store: Store, root: Path, profile: Path, approve: bool,
+                    replace_existing: bool = False) -> Dict[str, Any]:
     require(approve, "Explicit permission needed to install local client hooks")
     launcher = launcher_at(root)
     directory = profile.expanduser() / "hooks"
@@ -267,8 +299,11 @@ def install_copilot(store: Store, root: Path, profile: Path, approve: bool) -> D
                           "--client", "copilot", "--event", event], "timeoutSec": 15}]
         for event in events}}
     if target.exists():
-        require(json.loads(target.read_text()) == config,
-                "Existing hook config differs; review before replacing")
+        if not replace_existing:
+            require(json.loads(target.read_text()) == config,
+                    "Existing hook config differs; review before replacing")
+        else:
+            target.write_text(json.dumps(config, indent=2), encoding="utf-8")
     else:
         target.write_text(json.dumps(config, indent=2), encoding="utf-8")
     mcp_path = profile.expanduser() / "mcp-config.json"
@@ -276,7 +311,8 @@ def install_copilot(store: Store, root: Path, profile: Path, approve: bool) -> D
     entry = {"type": "local", "command": sys.executable,
              "args": [str(launcher), "--home", str(store.home), "mcp"], "tools": ["*"]}
     previous_mcp = mcp_config.setdefault("mcpServers", {}).get("local_learning")
-    require(previous_mcp is None or previous_mcp == entry, "Existing MCP adapter differs")
+    if not replace_existing:
+        require(previous_mcp is None or previous_mcp == entry, "Existing MCP adapter differs")
     mcp_config["mcpServers"]["local_learning"] = entry
     mcp_path.write_text(json.dumps(mcp_config, indent=2), encoding="utf-8")
     mcp_path.chmod(0o600)
@@ -291,7 +327,8 @@ def install_copilot(store: Store, root: Path, profile: Path, approve: bool) -> D
             "notice": "Actual harness must load and invoke these hooks."}
 
 
-def install_codex(store: Store, root: Path, profile: Path, approve: bool) -> Dict[str, Any]:
+def install_codex(store: Store, root: Path, profile: Path, approve: bool,
+                  replace_existing: bool = False) -> Dict[str, Any]:
     require(approve, "Explicit permission needed to install Codex adapters")
     profile = profile.expanduser().resolve()
     config = profile / "config.toml"
@@ -313,8 +350,9 @@ def install_codex(store: Store, root: Path, profile: Path, approve: bool) -> Dic
         original_path.chmod(0o600)
     if previous != new_notify:
         require(all(isinstance(arg, str) for arg in previous), "Unsupported existing notify format")
-        chain_file.write_text(canonical(previous), encoding="utf-8")
-        chain_file.chmod(0o600)
+        if not _is_llr_notify_argv(previous):
+            chain_file.write_text(canonical(previous), encoding="utf-8")
+            chain_file.chmod(0o600)
         line = "notify = " + json.dumps(new_notify)
         if notify:
             text = text[:notify.start()] + line + text[notify.end():]
@@ -322,8 +360,10 @@ def install_codex(store: Store, root: Path, profile: Path, approve: bool) -> Dic
             text = line + "\n" + text
     if marker not in text:
         text += "\n" + block
-    else:
-        require(block.strip() in text, "Existing local_learning MCP differs; manual merge needed")
+    elif block.strip() not in text:
+        require(replace_existing, "Existing local_learning MCP differs; manual merge needed")
+        section_re = re.compile(r"(?ms)^\[mcp_servers\.local_learning\]\s*\n.*?(?=^\[|\Z)")
+        text = section_re.sub(block + "\n", text, count=1)
     config.write_text(text)
     return {"status": "INSTALLED_NOT_YET_ATTESTED", "profile": str(profile),
             "backup": str(original_path),
@@ -353,29 +393,161 @@ def launcher_at(root: Path) -> Path:
     return installed
 
 
-def setup_client(store: Store, workspace: str, root: Path, platform: str,
-                 client: str, profile: Optional[Path], approve: bool,
-                 local_first: bool = False) -> Dict[str, Any]:
+def setup_client(store: Store, workspace: Optional[str], root: Optional[Path],
+                 platform: Optional[str], client: str, profile: Optional[Path],
+                 approve: bool, local_first: bool = False,
+                 auto_dream_source: Optional[bool] = None,
+                 workspaces: Optional[List[Dict[str, Any]]] = None,
+                 replace_existing: bool = False) -> Dict[str, Any]:
     require(approve, "Explicit approval required to register a project and install client adapter")
     require(client in ("copilot", "codex", "codex-hooks"), "Unsupported installer client")
+    has_any_single = any(value is not None for value in (workspace, root, platform))
+    has_all_single = all(value is not None for value in (workspace, root, platform))
+    require(not has_any_single or has_all_single,
+            "Provide workspace, --root, and --platform together, or omit all three for workspace-free setup")
     from .learning import authorize
-    store.register(workspace, root, platform)
-    authorize(store, [workspace], True)
+    entries: List[Dict[str, Any]] = []
+    if has_all_single:
+        entries.append({"workspace": workspace, "root": root, "platform": platform})
+    if workspaces:
+        for item in workspaces:
+            require(isinstance(item, dict) and {"workspace", "root", "platform"} <= item.keys(),
+                    "Each workspace entry requires workspace, root, and platform")
+            entries.append(item)
+    registered_out: List[Dict[str, Any]] = []
+    workspace_ids: List[str] = []
+    for item in entries:
+        reg = store.register(item["workspace"], Path(item["root"]), item["platform"])
+        registered_out.append(reg)
+        workspace_ids.append(reg["workspace"])
+    auth = authorize(store, workspace_ids, True, auto_dream_source=auto_dream_source)
     target = profile or Path.home() / (".copilot" if client == "copilot" else ".codex")
     runtime_root = Path(__file__).resolve().parents[1]
     installer = {"copilot": install_copilot, "codex": install_codex,
                  "codex-hooks": install_codex_hooks}[client]
-    result = installer(store, runtime_root, target, True)
+    result = installer(store, runtime_root, target, True, replace_existing=replace_existing)
     if local_first:
         require(client == "codex-hooks", "Zero-model native gate only available through supported Codex hooks")
         path = store.home / "automation.json"
         policy = json.loads(path.read_text())
         policy["local_first_readonly"] = True
         path.write_text(canonical(policy))
-    result.update({"workspace": workspace, "state_home": str(store.home),
-                   "host": "on-demand shared service", "app_scope_expanded": False,
-                   "local_first_readonly": local_first})
+    primary_ws = workspace_ids[0] if len(workspace_ids) == 1 else workspace
+    result.update({
+        "workspace": primary_ws,
+        "registered_workspaces": registered_out,
+        "authorized_workspaces": auth["workspaces"],
+        "auto_dream_source": auth["auto_dream_source"],
+        "state_home": str(store.home),
+        "host": "on-demand shared service",
+        "app_scope_expanded": False,
+        "local_first_readonly": local_first,
+    })
     return result
+
+
+def prompt_workspace_selections(discovery: Dict[str, Any],
+                                input_fn: Callable[[str], str] = input,
+                                out: TextIO = sys.stderr,
+                                default_auto_dream: Optional[bool] = None) -> Dict[str, Any]:
+    registered = discovery.get("registered_workspaces", [])
+    candidates = discovery.get("candidates", [])
+    out.write("\nNooMesh Interactive Workspace Setup\n")
+    out.write("-----------------------------------\n")
+    if registered:
+        out.write("Already registered workspaces:\n")
+        for item in registered:
+            missing = "" if item.get("exists", True) else " [missing]"
+            out.write(f"  - {item['id']} ({item['platform']}) -> {item['root']}{missing}\n")
+    else:
+        out.write("No workspaces registered yet.\n")
+
+    if candidates:
+        out.write("\nDetected candidate repositories:\n")
+        for idx, cand in enumerate(candidates, start=1):
+            tags = []
+            if cand.get("is_current_cwd"):
+                tags.append("current dir")
+            if cand.get("already_registered"):
+                tags.append("registered: " + str(cand.get("registered_workspace")))
+            if cand.get("is_noomesh_self"):
+                tags.append("NooMesh repo")
+            tag_text = f" [{', '.join(tags)}]" if tags else ""
+            out.write(f"  [{idx}] {cand['suggested_workspace']} -> {cand['root']}{tag_text}\n")
+    else:
+        out.write("\nNo local repositories auto-detected under default directories.\n")
+
+    out.write(
+        "\nChoose workspaces to register:\n"
+        "  - Enter number(s) separated by commas (e.g. 1,2), 'all', or custom path(s)\n"
+        "  - Press Enter or type 'skip' to install client adapters without adding a workspace now\n"
+    )
+    out.flush()
+    raw_choice = input_fn("Selection [skip]: ").strip()
+
+    chosen_roots: List[Path] = []
+    seen_roots: set = set()
+    if raw_choice and raw_choice.lower() not in ("skip", "none", "0"):
+        tokens = [part.strip() for part in raw_choice.split(",") if part.strip()]
+        for token in tokens:
+            if token.lower() == "all":
+                for cand in candidates:
+                    if cand.get("is_noomesh_self"):
+                        continue
+                    resolved = Path(cand["root"]).expanduser().resolve()
+                    if str(resolved) not in seen_roots:
+                        seen_roots.add(str(resolved))
+                        chosen_roots.append(resolved)
+                continue
+            if token.isdigit():
+                index = int(token)
+                require(1 <= index <= len(candidates), f"Selection out of range: {token}")
+                resolved = Path(candidates[index - 1]["root"]).expanduser().resolve()
+            else:
+                resolved = Path(token).expanduser().resolve()
+                require(resolved.is_dir(), f"Workspace path does not exist: {token}")
+            if str(resolved) not in seen_roots:
+                seen_roots.add(str(resolved))
+                chosen_roots.append(resolved)
+
+    cand_by_root = {str(Path(c["root"]).expanduser().resolve()): c for c in candidates}
+    reg_by_root = {str(Path(r["root"]).expanduser().resolve()): r for r in registered}
+
+    selected: List[Dict[str, str]] = []
+    for chosen_root in chosen_roots:
+        key = str(chosen_root)
+        existing_reg = reg_by_root.get(key)
+        cand = cand_by_root.get(key)
+        default_platform = (
+            existing_reg["platform"] if existing_reg
+            else cand["platform"] if cand
+            else infer_repo_platform(chosen_root)[0]
+        )
+        raw_platform = input_fn(
+            f"Platform for {chosen_root} [android/ios/generic] (default: {default_platform}): "
+        ).strip().lower()
+        platform = raw_platform or default_platform
+        require(platform in ("android", "ios", "generic"),
+                "Platform must be android, ios or generic")
+
+        default_ws = (
+            existing_reg["id"] if existing_reg and existing_reg["platform"] == platform
+            else suggest_workspace_id(chosen_root, platform)
+        )
+        raw_ws = input_fn(
+            f"Workspace ID for {chosen_root} (default: {default_ws}): "
+        ).strip()
+        ws_id = raw_ws or default_ws
+        selected.append({"workspace": ws_id, "root": str(chosen_root), "platform": platform})
+
+    auto_dream = default_auto_dream
+    if auto_dream is None:
+        raw_dream = input_fn(
+            "Enable offline idle auto-consolidation (auto_dream_source)? [Y/n]: "
+        ).strip().lower()
+        auto_dream = raw_dream not in ("n", "no", "false", "0")
+
+    return {"workspaces": selected, "auto_dream_source": auto_dream}
 
 
 def doctor(store: Store) -> Dict[str, Any]:
