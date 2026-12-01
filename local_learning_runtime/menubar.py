@@ -648,7 +648,7 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
 
     active_running_count = sum(1 for s in sessions_out if s["state"] == "active")
 
-    # Recent knowledge hits & learning timeline
+    # Recent knowledge hits & learning timeline (folded per session+subject burst)
     event_labels = {
         "retrieved": ("命中召回", "hit"),
         "expanded": ("展开详情", "hit"),
@@ -656,30 +656,74 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
         "executed": ("零模型执行", "hit"),
         "verified_success": ("验证沉淀", "learned"),
     }
+    reuse_priority = {
+        "executed": 5,
+        "selected": 4,
+        "expanded": 3,
+        "retrieved": 2,
+        "verified_success": 1,
+    }
+    author_priority = {
+        "verified_success": 5,
+        "executed": 4,
+        "selected": 3,
+        "expanded": 2,
+        "retrieved": 1,
+    }
+    author_sessions = {"author", "training", "ab-seed-train"}
+    fold_window_seconds = 300.0
     kind_badges = {
         "memo": "避坑 Memo",
         "claim": "实证 Claim",
         "solution": "P/R/Q 契约",
     }
-    activity_feed: List[Dict[str, Any]] = []
-    seen_feed_keys = set()
+    folded_groups: List[Dict[str, Any]] = []
+    latest_group_by_key: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
     for row in store.db.execute(
         "SELECT id,workspace,kind,subject,version,event,session,occurred_at FROM memory_events "
         "WHERE event IN ('retrieved','expanded','selected','executed','verified_success') "
-        "ORDER BY occurred_at DESC LIMIT 60"
+        "ORDER BY occurred_at DESC LIMIT 120"
     ):
-        # Deduplicate paired claim+memo with identical subject in the same session within the same minute
+        group_key = (row["session"], row["workspace"], row["subject"])
+        row_ts = parsed(row["occurred_at"])
         minute_bucket = str(row["occurred_at"])[:16]
-        dedup_key = (row["session"], row["subject"], row["event"], minute_bucket)
-        if dedup_key in seen_feed_keys:
+        existing_grp = latest_group_by_key.get(group_key)
+        can_fold = False
+        if existing_grp is not None:
+            if existing_grp["oldest_ts"] is not None and row_ts is not None:
+                delta = (existing_grp["oldest_ts"] - row_ts).total_seconds()
+                can_fold = 0 <= delta <= fold_window_seconds
+            else:
+                can_fold = minute_bucket == existing_grp["minute_bucket"]
+        if can_fold and existing_grp is not None:
+            if row_ts is not None:
+                existing_grp["oldest_ts"] = row_ts
+            existing_grp["merged_count"] += 1
+            prio_map = author_priority if row["session"] in author_sessions else reuse_priority
+            if prio_map.get(row["event"], 0) > prio_map.get(existing_grp["rep"]["event"], 0):
+                existing_grp["rep"] = row
             continue
-        seen_feed_keys.add(dedup_key)
+        if len(folded_groups) >= 12:
+            continue
+        grp = {
+            "rep": row,
+            "latest_occurred_at": row["occurred_at"],
+            "oldest_ts": row_ts,
+            "minute_bucket": minute_bucket,
+            "merged_count": 1,
+        }
+        folded_groups.append(grp)
+        latest_group_by_key[group_key] = grp
+
+    activity_feed: List[Dict[str, Any]] = []
+    for grp in folded_groups:
+        row = grp["rep"]
         meta = lookup.get((row["kind"], row["workspace"], row["subject"]), {})
         action_zh, ev_type = event_labels.get(row["event"], (row["event"], "hit"))
         sid = row["session"]
         task_label = (
             "离线自动整理守护" if sid == "dream-pass"
-            else "规则发布校验" if sid in ("author", "training", "ab-seed-train")
+            else "规则发布校验" if sid in author_sessions
             else (session_titles.get(sid) or session_queries.get(sid, ""))
         )
         prof = tok_profiles.get((row["kind"], row["subject"])) or fallback_profile(
@@ -704,14 +748,13 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
             "workspace": row["workspace"],
             "session_short": "#" + sid[:8] if len(sid) >= 8 and sid not in ("dream-pass", "author") else sid,
             "task_title": task_label[:120],
-            "occurred_at": row["occurred_at"],
-            "time_ago": relative_time_zh(row["occurred_at"], clock),
+            "occurred_at": grp["latest_occurred_at"],
+            "time_ago": relative_time_zh(grp["latest_occurred_at"], clock),
             "saved_tokens": saved_val,
             "acquisition_tokens": acq_val,
             "token_badge": token_badge,
+            "merged_count": grp["merged_count"],
         })
-        if len(activity_feed) >= 12:
-            break
 
     latest_event_row = store.db.execute(
         "SELECT max(occurred_at) FROM memory_events WHERE event IN ('retrieved','expanded','selected','executed')"

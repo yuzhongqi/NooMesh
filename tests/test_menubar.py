@@ -837,6 +837,62 @@ class MenuBarDashboardTests(unittest.TestCase):
             "Android 模拟器没网：原因系残留旧 netsimd 与私人 DNS 死锁",
         )
 
+    def test_recent_activity_folds_same_session_subject_burst_across_events(self):
+        # Simulate a single reuse turn emitting retrieved -> selected -> executed -> verified_success
+        # across a minute boundary, plus a later reuse >5m later, a second session, and a training run.
+        rows = [
+            ("ev-1", "demo/android", "solution", "cfg-check", 1, "", "retrieved",
+             "sess-reuse-1", "search", "", "2026-11-25T12:53:30+00:00"),
+            ("ev-2", "demo/android", "solution", "cfg-check", 1, "", "selected",
+             "sess-reuse-1", "route", "", "2026-11-25T12:53:54+00:00"),
+            ("ev-3", "demo/android", "solution", "cfg-check", 1, "", "executed",
+             "sess-reuse-1", "run-1", "", "2026-11-25T12:54:34.430+00:00"),
+            ("ev-4", "demo/android", "solution", "cfg-check", 1, "", "verified_success",
+             "sess-reuse-1", "run-1", "", "2026-11-25T12:54:34.434+00:00"),
+            # Same session reusing again 10 minutes later should remain a separate card
+            ("ev-5", "demo/android", "solution", "cfg-check", 1, "", "executed",
+             "sess-reuse-1", "run-2", "", "2026-11-25T13:05:00+00:00"),
+            # Different session should remain a separate card
+            ("ev-6", "demo/android", "solution", "cfg-check", 1, "", "selected",
+             "sess-reuse-2", "route", "", "2026-11-25T12:54:10+00:00"),
+            # Training session prefers verified_success (验证沉淀)
+            ("ev-7", "demo/android", "solution", "cfg-check", 1, "", "executed",
+             "training", "train-1", "", "2026-11-25T12:00:00.000+00:00"),
+            ("ev-8", "demo/android", "solution", "cfg-check", 1, "", "verified_success",
+             "training", "train-1", "", "2026-11-25T12:00:00.005+00:00"),
+        ]
+        with self.store.transaction():
+            self.store.db.executemany(
+                "INSERT INTO memory_events "
+                "(id,workspace,kind,subject,version,case_key,event,session,source,reason,occurred_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                rows,
+            )
+
+        snap = menubar_snapshot(self.store)
+        feed = [item for item in snap["recent_activity"] if item["subject"] == "cfg-check"]
+        self.assertEqual(len(feed), 4)
+
+        # Newest: 13:05 reuse in sess-reuse-1
+        self.assertEqual(feed[0]["session_short"], "#sess-reu")
+        self.assertEqual(feed[0]["action"], "零模型执行")
+        self.assertEqual(feed[0]["merged_count"], 1)
+
+        # Next: 12:53:30..12:54:34.434 burst in sess-reuse-1 folded into ONE 零模型执行 card
+        self.assertEqual(feed[1]["occurred_at"], "2026-11-25T12:54:34.434+00:00")
+        self.assertEqual(feed[1]["action"], "零模型执行")
+        self.assertEqual(feed[1]["event_type"], "hit")
+        self.assertEqual(feed[1]["merged_count"], 4)
+
+        # Next: sess-reuse-2 remains separate
+        self.assertEqual(feed[2]["action"], "路由匹配")
+        self.assertEqual(feed[2]["merged_count"], 1)
+
+        # Oldest: training session folds executed+verified_success into 验证沉淀
+        self.assertEqual(feed[3]["action"], "验证沉淀")
+        self.assertEqual(feed[3]["event_type"], "learned")
+        self.assertEqual(feed[3]["merged_count"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
