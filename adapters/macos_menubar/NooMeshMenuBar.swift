@@ -414,6 +414,16 @@ struct BundleImportResponse: Decodable {
     let counts: BundleImportCounts
 }
 
+struct MenuBarUpdateResponse: Decodable {
+    let status: String
+    let before_sha: String?
+    let after_sha: String?
+    let commits_pulled: Int?
+    let relaunch_required: Bool?
+    let relaunch_argv: [String]?
+    let message: String
+}
+
 // MARK: - CLI Configuration
 
 struct RuntimeCLI {
@@ -474,6 +484,7 @@ final class DashboardViewModel: ObservableObject {
     @Published var snapshot: MenuBarSnapshot?
     @Published var selectedTab: Int = 0
     @Published var isBusyAction: Bool = false
+    @Published var isUpdating: Bool = false
     @Published var toastMessage: String = ""
     @Published var popoverVisible: Bool = false
     @Published var selectedRef: SelectedKnowledgeRef? = nil
@@ -631,6 +642,41 @@ final class DashboardViewModel: ObservableObject {
                 self?.isBusyAction = false
                 self?.showTemporaryToast("已完成离线锚点巡检与整理")
                 self?.refreshNow()
+            }
+        }
+    }
+
+    func updateToLatest() {
+        guard !isBusyAction else { return }
+        isBusyAction = true
+        isUpdating = true
+        toastMessage = "正在检查并更新到最新版本…"
+        let localCLI = cli
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let data = localCLI.executeJSON(["menubar-update", "--approve"])
+            let decoded: MenuBarUpdateResponse? = data.flatMap {
+                try? JSONDecoder().decode(MenuBarUpdateResponse.self, from: $0)
+            }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isBusyAction = false
+                self.isUpdating = false
+                guard let resp = decoded else {
+                    self.showTemporaryToast("更新失败，请检查网络或本地仓库状态")
+                    return
+                }
+                if resp.relaunch_required == true,
+                   let argv = resp.relaunch_argv,
+                   !argv.isEmpty {
+                    self.toastMessage = resp.message
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                        relaunchMenuBarProcess(argv: argv)
+                    }
+                    return
+                }
+                self.detailCache.removeAll()
+                self.showTemporaryToast(resp.message)
+                self.refreshDashboardAndList()
             }
         }
     }
@@ -3029,22 +3075,35 @@ struct DashboardPopoverView: View {
                 .buttonStyle(.plain)
                 .help("刷新状态")
 
-                Button(action: { NSApplication.shared.terminate(nil) }) {
-                    Text("退出")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(GlassPalette.secondaryLabel)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(
-                            Capsule()
-                                .fill(GlassPalette.microCapsuleFill(colorScheme))
-                        )
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(GlassPalette.specularRimGradient(colorScheme), lineWidth: 0.55)
-                        )
+                Button(action: { vm.updateToLatest() }) {
+                    HStack(spacing: 4) {
+                        if vm.isUpdating {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.72)
+                        } else {
+                            Image(systemName: "arrow.down.circle")
+                                .font(.system(size: 10.5, weight: .medium))
+                        }
+                        Text(vm.isUpdating ? "更新中" : "更新")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundColor(GlassPalette.primaryLabel)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(
+                        Capsule()
+                            .fill(GlassPalette.microCapsuleFill(colorScheme))
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(GlassPalette.specularRimGradient(colorScheme), lineWidth: 0.55)
+                    )
                 }
                 .buttonStyle(.plain)
+                .disabled(vm.isBusyAction)
+                .opacity(vm.isBusyAction && !vm.isUpdating ? 0.55 : 1.0)
+                .help("一键更新到最新版本")
             }
         }
     }
@@ -3261,7 +3320,7 @@ private func acquireSingleInstanceLock(homePath: String) -> Bool {
     let fm = FileManager.default
     try? fm.createDirectory(atPath: homePath, withIntermediateDirectories: true)
     let lockPath = (homePath as NSString).appendingPathComponent("menubar.lock")
-    let fd = open(lockPath, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+    let fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
     guard fd >= 0 else { return false }
     if flock(fd, LOCK_EX | LOCK_NB) != 0 {
         close(fd)
@@ -3272,6 +3331,33 @@ private func acquireSingleInstanceLock(homePath: String) -> Bool {
     let pidText = "\(getpid())\n"
     try? pidText.write(toFile: pidPath, atomically: true, encoding: .utf8)
     return true
+}
+
+private func releaseSingleInstanceLock() {
+    if globalLockFD >= 0 {
+        flock(globalLockFD, LOCK_UN)
+        close(globalLockFD)
+        globalLockFD = -1
+    }
+}
+
+private func relaunchMenuBarProcess(argv: [String]) {
+    guard !argv.isEmpty else { return }
+    let oldPID = getpid()
+    releaseSingleInstanceLock()
+    let helper = Process()
+    helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+    helper.arguments = [
+        "-c",
+        "pid=\"$1\"; shift; i=0; while kill -0 \"$pid\" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; exec \"$@\"",
+        "--",
+        "\(oldPID)",
+    ] + argv
+    helper.standardInput = FileHandle.nullDevice
+    helper.standardOutput = FileHandle.nullDevice
+    helper.standardError = FileHandle.nullDevice
+    try? helper.run()
+    NSApplication.shared.terminate(nil)
 }
 
 @main

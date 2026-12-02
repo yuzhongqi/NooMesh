@@ -893,6 +893,58 @@ class MenuBarDashboardTests(unittest.TestCase):
         self.assertEqual(feed[3]["event_type"], "learned")
         self.assertEqual(feed[3]["merged_count"], 2)
 
+    def test_update_noomesh_handles_dirty_up_to_date_and_fast_forward(self):
+        import os
+        import subprocess
+        from unittest import mock
+        from local_learning_runtime.menubar import update_noomesh
+
+        git_env = dict(os.environ, GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="t@example.com",
+                       GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="t@example.com")
+        origin = self.root / "origin.git"
+        work = self.root / "work-repo"
+        pusher = self.root / "pusher-repo"
+        subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", str(origin), str(work)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "checkout", "-b", "main"], check=True, capture_output=True)
+        (work / "README.md").write_text("v1\n")
+        subprocess.run(["git", "-C", str(work), "add", "README.md"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "commit", "-m", "v1"], check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "-C", str(work), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+        # 1) Already up-to-date
+        res_ok = update_noomesh(self.store.home, approve=True, repo_root=work, rebuild_menubar=False)
+        self.assertEqual(res_ok["status"], "UP_TO_DATE")
+        self.assertEqual(res_ok["commits_pulled"], 0)
+
+        # 2) Dirty worktree is refused safely without discarding edits
+        (work / "README.md").write_text("local edit\n")
+        res_dirty = update_noomesh(self.store.home, approve=True, repo_root=work, rebuild_menubar=False)
+        self.assertEqual(res_dirty["status"], "DIRTY_WORKTREE")
+        (work / "README.md").write_text("v1\n")
+
+        # 3) Push a new commit from another clone and fast-forward update cleanly
+        subprocess.run(["git", "clone", str(origin), str(pusher)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(pusher), "checkout", "main"], check=True, capture_output=True)
+        (pusher / "README.md").write_text("v2\n")
+        subprocess.run(["git", "-C", str(pusher), "add", "README.md"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(pusher), "commit", "-m", "v2"], check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "-C", str(pusher), "push", "origin", "main"], check=True, capture_output=True)
+
+        orig_run = subprocess.run
+        def fake_run(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and len(cmd) >= 3 and cmd[1:3] == ["-m", "pip"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return orig_run(cmd, *args, **kwargs)
+        with mock.patch("local_learning_runtime.menubar.subprocess.run", side_effect=fake_run), \
+             mock.patch("local_learning_runtime.host.stop_host"), \
+             mock.patch("local_learning_runtime.host.ensure_host"):
+            res_upd = update_noomesh(self.store.home, approve=True, repo_root=work, rebuild_menubar=False)
+        self.assertEqual(res_upd["status"], "UPDATED")
+        self.assertEqual(res_upd["commits_pulled"], 1)
+        self.assertNotEqual(res_upd["before_sha"], res_upd["after_sha"])
+        self.assertEqual((work / "README.md").read_text(), "v2\n")
+
 
 if __name__ == "__main__":
     unittest.main()

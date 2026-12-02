@@ -1685,13 +1685,23 @@ def build_macos_menubar_app(home: Path, runtime_root: Optional[Path] = None) -> 
             return binary
     swiftc = shutil.which("swiftc")
     cmd = [swiftc] if swiftc else ["/usr/bin/xcrun", "swiftc"]
-    completed = subprocess.run(
-        cmd + ["-O", "-parse-as-library", str(src), "-o", str(binary)],
-        capture_output=True, text=True, timeout=90,
-    )
-    require(completed.returncode == 0,
-            "Failed to compile macOS menu bar app: " + (completed.stderr or completed.stdout)[:500])
-    binary.chmod(0o755)
+    tmp_binary = macos_dir / f"NooMeshMenuBar.tmp.{os.getpid()}"
+    try:
+        completed = subprocess.run(
+            cmd + ["-O", "-parse-as-library", str(src), "-o", str(tmp_binary)],
+            capture_output=True, text=True, timeout=90,
+        )
+        require(completed.returncode == 0,
+                "Failed to compile macOS menu bar app: " + (completed.stderr or completed.stdout)[:500])
+        tmp_binary.chmod(0o755)
+        # Atomic rename avoids modifying a running Mach-O binary in place on macOS.
+        os.replace(str(tmp_binary), str(binary))
+    finally:
+        if tmp_binary.exists():
+            try:
+                tmp_binary.unlink()
+            except OSError:
+                pass
     stamp_file.write_text(src_sha, encoding="utf-8")
     return binary
 
@@ -1833,3 +1843,235 @@ def stop_menubar(home: Path, disable_autostart: bool = True,
             return {"status": "STOPPED", "pid": pid, "login_agent_removed": removed_agent}
         time.sleep(0.05)
     raise RuntimeErrorBase(f"Menu bar process {pid} did not exit within 4 seconds")
+
+
+def _resolve_noomesh_repo(repo_root: Optional[Path] = None) -> Optional[Path]:
+    candidates: List[Path] = []
+    if repo_root is not None:
+        candidates.append(repo_root.expanduser().resolve())
+    else:
+        candidates.append(Path(__file__).resolve().parents[1])
+        candidates.append((Path.home() / "Developer" / "NooMesh").expanduser().resolve())
+    for cand in candidates:
+        if cand.is_dir() and (cand / ".git").exists():
+            return cand
+    return None
+
+
+def _run_git(repo: Path, args: List[str], timeout: int = 30) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "never"
+    return subprocess.run(
+        ["git", "-C", str(repo)] + args,
+        capture_output=True, text=True, timeout=timeout, env=env,
+    )
+
+
+def update_noomesh(home: Path, approve: bool, repo_root: Optional[Path] = None,
+                   rebuild_menubar: bool = True) -> Dict[str, Any]:
+    require(approve, "Explicit approval required to update NooMesh")
+    home = home.expanduser().resolve()
+    require_private_location(home)
+    repo = _resolve_noomesh_repo(repo_root)
+    if repo is None:
+        return {
+            "status": "FAILED",
+            "commits_pulled": 0,
+            "relaunch_required": False,
+            "message": "未找到 NooMesh Git 源码目录（默认位于 ~/Developer/NooMesh）",
+        }
+
+    head_res = _run_git(repo, ["rev-parse", "--short", "HEAD"])
+    if head_res.returncode != 0:
+        return {
+            "status": "FAILED",
+            "repo": str(repo),
+            "commits_pulled": 0,
+            "relaunch_required": False,
+            "message": "无法读取当前 Git 提交版本",
+        }
+    before_sha = head_res.stdout.strip()
+    branch_res = _run_git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])
+    branch = branch_res.stdout.strip() if branch_res.returncode == 0 else "HEAD"
+
+    dirty_res = _run_git(repo, ["status", "--porcelain"])
+    if dirty_res.returncode == 0 and dirty_res.stdout.strip():
+        return {
+            "status": "DIRTY_WORKTREE",
+            "repo": str(repo),
+            "branch": branch,
+            "before_sha": before_sha,
+            "after_sha": before_sha,
+            "commits_pulled": 0,
+            "relaunch_required": False,
+            "message": "源码目录存在未提交改动，已跳过自动更新",
+        }
+
+    fetch_res = _run_git(repo, ["fetch", "origin", "--prune"], timeout=35)
+    if fetch_res.returncode != 0:
+        err = (fetch_res.stderr or fetch_res.stdout).strip().splitlines()
+        detail = err[-1][:120] if err else "网络或远端不可达"
+        return {
+            "status": "FAILED",
+            "repo": str(repo),
+            "branch": branch,
+            "before_sha": before_sha,
+            "after_sha": before_sha,
+            "commits_pulled": 0,
+            "relaunch_required": False,
+            "message": f"拉取远端失败：{detail}",
+        }
+
+    upstream_res = _run_git(repo, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+    if upstream_res.returncode == 0 and upstream_res.stdout.strip():
+        upstream = upstream_res.stdout.strip()
+    elif branch == "main":
+        upstream = "origin/main"
+    else:
+        return {
+            "status": "NO_UPSTREAM",
+            "repo": str(repo),
+            "branch": branch,
+            "before_sha": before_sha,
+            "after_sha": before_sha,
+            "commits_pulled": 0,
+            "relaunch_required": False,
+            "message": f"当前分支 {branch} 未关联远端跟踪分支",
+        }
+
+    counts_res = _run_git(repo, ["rev-list", "--left-right", "--count", f"HEAD...{upstream}"])
+    if counts_res.returncode != 0:
+        return {
+            "status": "FAILED",
+            "repo": str(repo),
+            "branch": branch,
+            "before_sha": before_sha,
+            "after_sha": before_sha,
+            "commits_pulled": 0,
+            "relaunch_required": False,
+            "message": f"无法对比远端分支 {upstream}",
+        }
+    parts = counts_res.stdout.strip().split()
+    ahead = int(parts[0]) if len(parts) >= 1 and parts[0].isdigit() else 0
+    behind = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+
+    if ahead > 0 and behind > 0:
+        return {
+            "status": "DIVERGED",
+            "repo": str(repo),
+            "branch": branch,
+            "before_sha": before_sha,
+            "after_sha": before_sha,
+            "commits_pulled": 0,
+            "relaunch_required": False,
+            "message": f"分支 {branch} 与远端已分叉（超前 {ahead} / 落后 {behind}），请手动合并",
+        }
+
+    commits_pulled = 0
+    if behind > 0:
+        pull_res = _run_git(repo, ["merge", "--ff-only", upstream], timeout=45)
+        if pull_res.returncode != 0:
+            err = (pull_res.stderr or pull_res.stdout).strip().splitlines()
+            detail = err[-1][:120] if err else "fast-forward 合并失败"
+            return {
+                "status": "FAILED",
+                "repo": str(repo),
+                "branch": branch,
+                "before_sha": before_sha,
+                "after_sha": before_sha,
+                "commits_pulled": 0,
+                "relaunch_required": False,
+                "message": f"快进更新失败：{detail}",
+            }
+        commits_pulled = behind
+
+    after_res = _run_git(repo, ["rev-parse", "--short", "HEAD"])
+    after_sha = after_res.stdout.strip() if after_res.returncode == 0 else before_sha
+
+    editable_same_repo = (Path(__file__).resolve().parents[1] == repo.resolve())
+    package_reinstalled = False
+    if commits_pulled > 0 and not editable_same_repo:
+        pip_cmd = [sys.executable, "-m", "pip", "install", "--no-deps", "--no-build-isolation", str(repo)]
+        pip_res = subprocess.run(pip_cmd, capture_output=True, text=True, timeout=120)
+        if pip_res.returncode != 0:
+            pip_res = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--no-deps", str(repo)],
+                capture_output=True, text=True, timeout=120,
+            )
+        if pip_res.returncode != 0:
+            err = (pip_res.stderr or pip_res.stdout).strip().splitlines()
+            detail = err[-1][:120] if err else "pip 安装失败"
+            return {
+                "status": "FAILED",
+                "repo": str(repo),
+                "branch": branch,
+                "before_sha": before_sha,
+                "after_sha": after_sha,
+                "commits_pulled": commits_pulled,
+                "relaunch_required": False,
+                "message": f"拉取成功但安装失败：{detail}",
+            }
+        package_reinstalled = True
+
+    host_restarted = False
+    if commits_pulled > 0 or package_reinstalled:
+        from .host import ensure_host, stop_host
+        try:
+            stop_host(home)
+        except Exception:
+            pass
+        try:
+            ensure_host(home)
+            host_restarted = True
+        except Exception:
+            pass
+
+    binary_rebuilt = False
+    relaunch_required = False
+    relaunch_argv: List[str] = []
+    if rebuild_menubar and sys.platform == "darwin":
+        swift_src = repo / "adapters" / "macos_menubar" / "NooMeshMenuBar.swift"
+        if swift_src.is_file():
+            app_dir = home / "app" / "NooMeshMenuBar.app" / "Contents"
+            binary_path = app_dir / "MacOS" / "NooMeshMenuBar"
+            stamp_file = app_dir / "build.sha256"
+            old_stamp = stamp_file.read_text(encoding="utf-8").strip() if stamp_file.is_file() else ""
+            new_stamp = file_digest(swift_src)
+            if not binary_path.is_file() or old_stamp != new_stamp:
+                built = build_macos_menubar_app(home, runtime_root=repo)
+                binary_rebuilt = True
+                probed = probe_menubar_running(home)
+                launcher_root = repo if editable_same_repo else None
+                if probed["login_agent_installed"]:
+                    install_launch_agent(home, built, runtime_root=launcher_root)
+                relaunch_required = bool(probed["running"])
+                relaunch_argv = _launcher_command_args(home, built, runtime_root=launcher_root)
+
+    if commits_pulled == 0 and not binary_rebuilt:
+        status_label = "UP_TO_DATE"
+        message = f"已是最新版本 ({after_sha})"
+    elif commits_pulled == 0 and binary_rebuilt:
+        status_label = "UPDATED"
+        message = f"已重新编译最新界面 ({after_sha})" + ("，正在重启菜单栏…" if relaunch_required else "")
+    else:
+        status_label = "UPDATED"
+        message = (
+            f"已更新 +{commits_pulled} 个提交 ({before_sha} → {after_sha})"
+            + ("，正在重启菜单栏…" if relaunch_required else "")
+        )
+
+    return {
+        "status": status_label,
+        "repo": str(repo),
+        "branch": branch,
+        "before_sha": before_sha,
+        "after_sha": after_sha,
+        "commits_pulled": commits_pulled,
+        "package_reinstalled": package_reinstalled,
+        "host_restarted": host_restarted,
+        "binary_rebuilt": binary_rebuilt,
+        "relaunch_required": relaunch_required,
+        "relaunch_argv": relaunch_argv,
+        "message": message,
+    }
