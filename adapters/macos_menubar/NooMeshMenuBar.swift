@@ -41,6 +41,25 @@ struct GasGaugeSnapshot: Decodable, Equatable {
     let next_milestone_formatted: String
 }
 
+struct TimeGaugeSnapshot: Decodable, Equatable {
+    let compared: Int
+    let unknown: Int
+    let total_net_ms: Int
+    let total_net_formatted: String
+    let today_net_ms: Int
+    let today_net_formatted: String
+    let total_baseline_ms: Int
+    let total_baseline_formatted: String
+    let total_active_ms: Int
+    let total_active_formatted: String
+    let speedup_multiple: Double
+    let fill_ratio: Double
+    let next_milestone_ms: Int
+    let next_milestone_formatted: String
+    let timed_net_ms: Int?
+    let estimated_net_ms: Int?
+}
+
 struct SessionKnowledgeItem: Decodable, Identifiable, Equatable {
     var id: String { "\(workspace ?? ""):\(kind):\(subject)" }
     let kind: String
@@ -106,6 +125,7 @@ struct MenuBarSnapshot: Decodable, Equatable {
     let host: HostStatusSnapshot
     let totals: TotalsSnapshot
     let gas_gauge: GasGaugeSnapshot
+    let time_gauge: TimeGaugeSnapshot?
     let investigation_time: InvestigationSummary?
     let frequent_knowledge: [FrequentKnowledgeItem]
     var live_sessions: [LiveSessionItem]
@@ -120,6 +140,7 @@ struct MenuBarSnapshot: Decodable, Equatable {
             && host == other.host
             && totals == other.totals
             && gas_gauge == other.gas_gauge
+            && time_gauge == other.time_gauge
             && investigation_time == other.investigation_time
             && frequent_knowledge == other.frequent_knowledge
             && live_sessions == other.live_sessions
@@ -297,7 +318,20 @@ struct InvestigationReport: Decodable {
         }
         var evidence: String {
             let goal = endpoint == "diagnosis" ? "确认根因" : "验证结果"
-            let source = proof == "bundle" ? "导入的基线" : proof == "user" ? "人工确认" : "本机契约验证"
+            let source: String
+            if proof == "bundle" {
+                source = "导入的基线"
+            } else if proof == "user" {
+                source = "手动秒表确认"
+            } else if proof.hasPrefix("hook:") {
+                source = "Hook 自动采集"
+            } else if proof == "auto:session" {
+                source = "首次排障会话计时"
+            } else if proof.hasPrefix("auto:") {
+                source = "源码锚点估算基线"
+            } else {
+                source = "本机契约验证"
+            }
             return "\(goal) · \(source) · v\(version) · 条件 \(case_key.prefix(8))"
         }
     }
@@ -1372,6 +1406,141 @@ struct TokenGasGaugeCard: View {
             isHovering = hovering
         }
         .help("点击查看 Token 节省账本与近 24 小时逐条命中明细")
+    }
+
+    private func gaugeMicroPill(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 9.5, weight: .medium, design: .rounded).monospacedDigit())
+            .foregroundColor(GlassPalette.secondaryLabel)
+            .padding(.horizontal, 6.5)
+            .padding(.vertical, 1.5)
+            .background(
+                Capsule()
+                    .fill(GlassPalette.microCapsuleFill(colorScheme))
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(GlassPalette.specularRimGradient(colorScheme), lineWidth: 0.5)
+            )
+    }
+}
+
+struct TimeGasGaugeCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovering = false
+    let gauge: TimeGaugeSnapshot
+    let action: () -> Void
+
+    private var clampedFill: CGFloat {
+        CGFloat(min(1.0, max(0.0, gauge.fill_ratio)))
+    }
+
+    private var heroValueText: String {
+        if gauge.compared == 0 {
+            return "0秒"
+        }
+        return gauge.total_net_ms >= 0 ? "~\(gauge.total_net_formatted)" : gauge.total_net_formatted
+    }
+
+    private var heroSubtitleText: String {
+        if gauge.compared == 0 {
+            return "排查耗时待命中结算"
+        }
+        return gauge.total_net_ms >= 0 ? "排查耗时累计净省" : "排查耗时对比差额"
+    }
+
+    private var todayPillText: String {
+        if gauge.today_net_ms > 0 {
+            return "24h 省 +\(gauge.today_net_formatted)"
+        }
+        if gauge.today_net_ms < 0 {
+            return "24h \(gauge.today_net_formatted)"
+        }
+        return "24h 0秒"
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                // 240° Automotive / Apple Watch Style Arc Time Gauge
+                ZStack {
+                    Circle()
+                        .trim(from: 0.16, to: 0.84)
+                        .stroke(
+                            GlassPalette.recessedChannelFill(colorScheme),
+                            style: StrokeStyle(lineWidth: 5.5, lineCap: .round)
+                        )
+                        .rotationEffect(.degrees(90))
+
+                    Circle()
+                        .trim(from: 0.16, to: 0.16 + 0.68 * clampedFill)
+                        .stroke(
+                            LinearGradient(
+                                colors: colorScheme == .dark
+                                    ? [Color.white.opacity(0.55), Color.white]
+                                    : [Color.black.opacity(0.45), Color.black.opacity(0.88)],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            ),
+                            style: StrokeStyle(lineWidth: 5.5, lineCap: .round)
+                        )
+                        .rotationEffect(.degrees(90))
+                        .animation(.spring(response: 0.5, dampingFraction: 0.8), value: clampedFill)
+
+                    VStack(spacing: 0.5) {
+                        Image(systemName: "stopwatch")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(GlassPalette.primaryLabel)
+                        Text(String(format: "%.1f×", gauge.speedup_multiple))
+                            .font(.system(size: 8.5, weight: .semibold, design: .rounded).monospacedDigit())
+                            .foregroundColor(GlassPalette.secondaryLabel)
+                    }
+                }
+                .frame(width: 48, height: 48)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 5) {
+                        Text("经验复用节省排查时间表盘")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(GlassPalette.secondaryLabel)
+                        Spacer()
+                        Text("目标 \(gauge.next_milestone_formatted)")
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundColor(GlassPalette.tertiaryLabel)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
+                    }
+
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(heroValueText)
+                            .font(.system(size: 20, weight: .bold, design: .rounded).monospacedDigit())
+                            .foregroundColor(GlassPalette.primaryLabel)
+                        Text(heroSubtitleText)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(GlassPalette.secondaryLabel)
+                        Spacer()
+                    }
+
+                    HStack(spacing: 5.5) {
+                        gaugeMicroPill(todayPillText)
+                        gaugeMicroPill("原需 ~\(gauge.total_baseline_formatted)")
+                        gaugeMicroPill(String(format: "提速 %.1f× · %d次", gauge.speedup_multiple, gauge.compared))
+                    }
+                }
+            }
+            .padding(.horizontal, 11.5)
+            .padding(.vertical, 9.5)
+            .liquidDroplet(cornerRadius: 16, emphasized: isHovering, activeRim: true)
+            .scaleEffect(isHovering ? 1.012 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: isHovering)
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isHovering = hovering
+        }
+        .help("点击查看排查时间节省账本与逐会话首次 vs 复用对比明细")
     }
 
     private func gaugeMicroPill(_ text: String) -> some View {
@@ -2540,7 +2709,9 @@ private struct InvestigationRecordView: View {
             }
             Text(row.comparison)
             Text(row.evidence).foregroundColor(GlassPalette.secondaryLabel)
-            if row.proof != "bundle" {
+            if row.proof.hasPrefix("hook:") {
+                Text("会话：\(row.proof.dropFirst(5))").foregroundColor(GlassPalette.secondaryLabel)
+            } else if row.proof != "bundle" && !row.proof.hasPrefix("auto:") {
                 Text("任务：\(row.episode)").foregroundColor(GlassPalette.secondaryLabel)
             }
             if row.proof.hasPrefix("run:") {
@@ -2566,13 +2737,30 @@ private struct InvestigationTimeView: View {
                 Spacer()
                 Text("排查时间明细").font(.headline)
             }
-            if let totals = vm.snapshot?.investigation_time {
+            if let tg = vm.snapshot?.time_gauge {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(tg.compared == 0 ? "暂无可比记录" : "累计净省 ~\(tg.total_net_formatted)")
+                            .font(.system(size: 14, weight: .bold, design: .rounded).monospacedDigit())
+                            .foregroundColor(GlassPalette.primaryLabel)
+                        Text("原需 ~\(tg.total_baseline_formatted) → 命中后实耗 \(tg.total_active_formatted) · 提速 \(String(format: "%.1f×", tg.speedup_multiple))")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(GlassPalette.secondaryLabel)
+                        Text("双方计时：\(comparisonText(tg.timed_net_ms)) · 含锚点基线估算：\(comparisonText(tg.estimated_net_ms))")
+                            .font(.system(size: 10))
+                            .foregroundColor(GlassPalette.tertiaryLabel)
+                    }
+                    Spacer()
+                }
+                .padding(10)
+                .liquidDroplet(cornerRadius: 14)
+            } else if let totals = vm.snapshot?.investigation_time {
                 Text("双方计时：\(comparisonText(totals.timed_net_ms)) · 含估算：\(comparisonText(totals.estimated_net_ms))")
                     .font(.caption)
             }
             if let report = report {
                 if report.records.isEmpty {
-                    Text("尚无已确认的复用记录。\n仅检索或展开经验不计时。")
+                    Text("尚无已完成的经验复用排查记录。\n会话通过 Hook 命中经验并完成回合后将自动统计。")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .multilineTextAlignment(.center)
                 } else {
@@ -2765,7 +2953,6 @@ struct KnowledgeCatalogView: View {
 struct DashboardPopoverView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var vm: DashboardViewModel
-    @State private var showsTimeStats = false
 
     var body: some View {
         VStack(spacing: 11) {
@@ -2805,9 +2992,11 @@ struct DashboardPopoverView: View {
                 headerSection
                 if let snap = vm.snapshot {
                     frequentKnowledgeSection(snap)
-                    TokenGasGaugeCard(gauge: snap.gas_gauge, action: { vm.openHitsBreakdown() })
-                    if let time = snap.investigation_time {
-                        timeStatsSection(time)
+                    VStack(spacing: 8) {
+                        TokenGasGaugeCard(gauge: snap.gas_gauge, action: { vm.openHitsBreakdown() })
+                        if let tg = snap.time_gauge {
+                            TimeGasGaugeCard(gauge: tg, action: { vm.showList(.time) })
+                        }
                     }
                     LiquidSegmentedBar(
                         selection: $vm.selectedTab,
@@ -2975,29 +3164,6 @@ struct DashboardPopoverView: View {
                                            workspace: item.workspace, fallbackTitle: item.title)
                 }
             }
-        }
-    }
-
-    private func timeStatsSection(_ time: InvestigationSummary) -> some View {
-        DisclosureGroup(isExpanded: $showsTimeStats) {
-            Button { vm.showList(.time) } label: {
-                HStack {
-                    Label("排查时间", systemImage: "clock")
-                    Text(time.net == nil ? "暂无可比记录" : "预计" + comparisonText(time.net)).fontWeight(.semibold)
-                    Spacer()
-                    Text("\(time.compared) 次可比 · \(time.unknown) 次未知")
-                    Image(systemName: "chevron.right")
-                }
-                .font(.caption)
-                .padding(8)
-                .liquidDroplet(cornerRadius: 12)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("按任务查看首次与本次耗时；节省为对比估算")
-        } label: {
-            Label("排查时间统计", systemImage: "clock")
-                .font(.caption)
         }
     }
 
@@ -3206,7 +3372,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             button.title = ""
         }
-        button.toolTip = "NooMesh · 累计净省 ~\(snap.gas_gauge.total_saved_formatted) Tokens (24h +\(snap.gas_gauge.today_saved_formatted)) · 24h 命中 \(hits) 次 · \(active) 个会话执行中"
+        let timeTip = snap.time_gauge.map { " · 排查累计净省 ~\($0.total_net_formatted)" } ?? ""
+        button.toolTip = "NooMesh · 累计净省 ~\(snap.gas_gauge.total_saved_formatted) Tokens (24h +\(snap.gas_gauge.today_saved_formatted))\(timeTip) · 24h 命中 \(hits) 次 · \(active) 个会话执行中"
     }
 
     @objc private func togglePanel(_ sender: AnyObject?) {

@@ -362,6 +362,9 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
         and v["status"] in ("active", "verified") and k not in covered_nodes
     )
     turnarounds = _collect_turnarounds(store, workspace)
+    if apply:
+        from .investigation import sync_hook_investigation_time
+        sync_hook_investigation_time(store, workspace=workspace)
     result: Dict[str, Any] = {
         "schema": "llr.dream.v1",
         "workspace": workspace,

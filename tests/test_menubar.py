@@ -945,6 +945,120 @@ class MenuBarDashboardTests(unittest.TestCase):
         self.assertNotEqual(res_upd["before_sha"], res_upd["after_sha"])
         self.assertEqual((work / "README.md").read_text(), "v2\n")
 
+    def test_hook_auto_settles_investigation_time_like_gas_gauge(self):
+        from datetime import datetime, timezone
+
+        def iso_at(sec: int) -> str:
+            return datetime.fromtimestamp(1_700_000_000 + sec, tz=timezone.utc).isoformat()
+
+        # 1) Session A discovers the DNS deadlock over 420s of active Hook work and publishes a Memo.
+        with patch("local_learning_runtime.clients.now", side_effect=[iso_at(0), iso_at(180), iso_at(360), iso_at(420), iso_at(420)]):
+            hook(self.store, "copilot", "userPromptSubmitted", {
+                "sessionId": "sess-discover-dns",
+                "cwd": str(self.android_repo),
+                "prompt": "Emulator paywall has no network after Wi-Fi switch",
+                "timestamp": 1,
+            })
+            hook(self.store, "copilot", "postToolUse", {
+                "sessionId": "sess-discover-dns",
+                "cwd": str(self.android_repo),
+                "toolName": "view",
+                "toolResult": {"resultType": "success", "textResultForLlm": "ok"},
+                "timestamp": 2,
+            })
+            hook(self.store, "copilot", "postToolUse", {
+                "sessionId": "sess-discover-dns",
+                "cwd": str(self.android_repo),
+                "toolName": "bash",
+                "toolResult": {"resultType": "success", "textResultForLlm": "ok"},
+                "timestamp": 3,
+            })
+
+        with patch("local_learning_runtime.memos.now", return_value=iso_at(410)), \
+             patch("local_learning_runtime.lifecycle.now", return_value=iso_at(410)):
+            propose_memo(self.store, {
+                "schema": "llr.memo.v1",
+                "id": "emulator-dns-deadlock",
+                "workspace": "demo/android",
+                "kind": "trap",
+                "title": "Android emulator DNS deadlock on Wi-Fi switch",
+                "when": "Switching host Wi-Fi leaves emulator offline with private DNS deadlock",
+                "rule": "Turn private_dns_mode off, stop orphan netsimd, and pass active nameserver.",
+                "trap": "Orphan netsimd keeps forwarding DNS to stale router gateway.",
+                "tags": ["emulator", "dns", "netsimd", "paywall"],
+                "verification": {
+                    "method": "incident_fix",
+                    "summary": "Verified on emulator",
+                    "anchors": [{
+                        "path": "Initializer.kt",
+                        "sha256": file_digest(self.anchor_file),
+                        "symbols": ["Initializer"],
+                    }],
+                },
+            }, expected_version=0, approve=True, session="sess-discover-dns")
+
+        with patch("local_learning_runtime.clients.now", return_value=iso_at(420)):
+            hook(self.store, "copilot", "agentStop", {
+                "sessionId": "sess-discover-dns",
+                "cwd": str(self.android_repo),
+                "timestamp": 4,
+            })
+
+        # Authoring session alone has 0 reuses so far.
+        self.assertEqual(menubar_snapshot(self.store)["investigation_time"]["compared"], 0)
+
+        # 2) Session B hits the Memo via search at +15s, starts editing at +35s, and finishes build at +260s.
+        #    Auto-timing must stop the diagnosis clock at the edit (+35s), NOT include the +225s build!
+        with patch("local_learning_runtime.clients.now", return_value=iso_at(1000)), \
+             patch("local_learning_runtime.learning.now", return_value=iso_at(1000)):
+            hook(self.store, "copilot", "userPromptSubmitted", {
+                "sessionId": "sess-reuse-dns",
+                "cwd": str(self.android_repo),
+                "prompt": "Fix emulator DNS paywall timeout after switching Wi-Fi",
+                "timestamp": 10,
+            })
+        with patch("local_learning_runtime.learning.now", return_value=iso_at(1015)), \
+             patch("local_learning_runtime.lifecycle.now", return_value=iso_at(1015)):
+            hit = search(
+                self.store, self.android_repo,
+                "emulator DNS netsimd paywall deadlock",
+                "sess-reuse-dns",
+                actual={"platform": "android"},
+            )
+            self.assertEqual(hit["matches"][0]["id"], "emulator-dns-deadlock")
+        with patch("local_learning_runtime.clients.now", return_value=iso_at(1035)), \
+             patch("local_learning_runtime.learning.now", return_value=iso_at(1035)):
+            hook(self.store, "copilot", "postToolUse", {
+                "sessionId": "sess-reuse-dns",
+                "cwd": str(self.android_repo),
+                "toolName": "edit",
+                "toolResult": {"resultType": "success", "textResultForLlm": "patched"},
+                "timestamp": 11,
+            })
+        with patch("local_learning_runtime.clients.now", return_value=iso_at(1260)):
+            hook(self.store, "copilot", "agentStop", {
+                "sessionId": "sess-reuse-dns",
+                "cwd": str(self.android_repo),
+                "timestamp": 12,
+            })
+
+        snap_now = menubar_snapshot(self.store)
+        summary = snap_now["investigation_time"]
+        tg = snap_now["time_gauge"]
+        self.assertEqual(summary["compared"], 1)
+        self.assertEqual(summary["unknown"], 0)
+        # Both discovery (360s..410s capped by receipts = 410_000ms) and reuse diagnosis (35_000ms) are timed!
+        self.assertIsNotNone(summary["timed_net_ms"])
+        self.assertGreater(summary["timed_net_ms"], 300_000)
+        self.assertEqual(tg["compared"], 1)
+        self.assertGreater(tg["speedup_multiple"], 5.0)
+        self.assertGreater(tg["fill_ratio"], 0.06)
+        self.assertTrue(tg["total_net_formatted"].endswith("分"))
+        rows = time_report(self.store)["records"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["active_ms"], 35_000)
+        self.assertTrue(rows[0]["proof"].startswith("hook:"))
+
 
 if __name__ == "__main__":
     unittest.main()

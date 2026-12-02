@@ -18,7 +18,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from .core import (RuntimeErrorBase, Store, canonical, file_digest, now,
                    require, require_private_location, verify_anchor, workspace_file)
 from .inbox import load_inbox_config
-from .investigation import time_report, time_summary
+from .investigation import time_gauge_summary, time_report, time_summary
 from .knowledge import export_portal
 from .lifecycle import parsed
 from .notifier import default_machine_name, load_notifier_config
@@ -788,6 +788,7 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
             "active_sessions": active_running_count,
         },
         "gas_gauge": tok_eval["gas_gauge"],
+        "time_gauge": time_gauge_summary(store, (clock - timedelta(hours=24)).isoformat()),
         "investigation_time": time_summary(store),
         "frequent_knowledge": _frequent_knowledge(store, lookup, clock),
         "live_sessions": sessions_out,
@@ -1246,7 +1247,7 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
         tokens_summary = {key: 0 if isinstance(value, int) else "0"
                           for key, value in tokens_summary.items()}
         tokens_summary.update(basis="unverified", basis_label="历史召回 · 未计节省")
-    time_ledger = time_report(store, (resolved_ws, kind, subject, version))
+    time_ledger = time_report(store, (resolved_ws, kind, subject))
     reader_badge = {"memo": "经验", "solution": "机器任务", "claim": "验证记录",
                     "candidate": "待验证经验", "legacy": "历史经验"}[kind]
     md_parts = [f"# [{reader_badge}] {display_title}", note, f"当前状态：{integrity_label}"]
@@ -1284,11 +1285,20 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
         elapsed = f"{row['active_ms'] / 1000:g} 秒" if row["active_ms"] is not None else "未知"
         basis = {"timed": "计时", "estimated": "估算", "unknown": "未知"}[row["basis"]]
         if row["role"] == "baseline":
-            source = "导入基线" if row["proof"] == "bundle" else row["episode"]
+            proof_val = str(row["proof"])
+            if proof_val == "bundle":
+                source = "导入基线"
+            elif proof_val == "auto:session":
+                source = "首次排障会话自动计时"
+            elif proof_val.startswith("auto:"):
+                source = "源码锚点估算基线"
+            else:
+                source = str(row["episode"])
             md_parts.append(f"- 首次：{elapsed}（{basis}）· {row['endpoint']} · {source}")
         else:
             net = f"{row['net_ms'] / 1000:+g} 秒" if row["net_ms"] is not None else "暂不可比"
-            md_parts.append(f"- {row['episode']}：本次 {elapsed}（{basis}），预计净节省 {net}")
+            label = f"会话 {row['proof'][5:]}" if str(row["proof"]).startswith("hook:") else str(row["episode"])
+            md_parts.append(f"- {label}：本次 {elapsed}（{basis}），预计净节省 {net}")
     return {
         "schema": "llr.menubar_item.v1",
         "kind": kind,
@@ -1683,8 +1693,12 @@ def build_macos_menubar_app(home: Path, runtime_root: Optional[Path] = None) -> 
     if binary.is_file() and os.access(binary, os.X_OK) and stamp_file.is_file():
         if stamp_file.read_text(encoding="utf-8").strip() == src_sha:
             return binary
-    swiftc = shutil.which("swiftc")
-    cmd = [swiftc] if swiftc else ["/usr/bin/xcrun", "swiftc"]
+    if Path("/usr/bin/xcrun").is_file():
+        cmd = ["/usr/bin/xcrun", "--sdk", "macosx", "swiftc"]
+    else:
+        swiftc = shutil.which("swiftc")
+        require(swiftc is not None, "swiftc compiler not found")
+        cmd = [swiftc]
     tmp_binary = macos_dir / f"NooMeshMenuBar.tmp.{os.getpid()}"
     try:
         completed = subprocess.run(
