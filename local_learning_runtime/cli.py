@@ -30,7 +30,8 @@ from .mcp import serve
 from .inbox import (claim_proactive_message, configure_inbox, inbox_status,
                     poll_proactive_inbox, register_live_session, set_session_display_title)
 from .menubar import (menubar_hits_detail, menubar_item_detail, menubar_list, menubar_snapshot,
-                      open_live_portal, probe_menubar_running, start_menubar, stop_menubar)
+                      open_live_portal, probe_menubar_running, start_menubar, stop_menubar,
+                      update_noomesh)
 from .memos import invalidate_memo, propose_memo
 from .investigation import ENDPOINTS, mark_time, record_time, time_report
 from .tokens import record_token_baseline
@@ -417,6 +418,10 @@ def parser() -> argparse.ArgumentParser:
     mb_stop = commands.add_parser("menubar-stop")
     mb_stop.add_argument("--keep-autostart", action="store_true")
     mb_stop.add_argument("--uninstall-login-agent", action="store_true")
+    mb_update = commands.add_parser("menubar-update")
+    mb_update.add_argument("--repo", type=Path, default=None)
+    mb_update.add_argument("--no-rebuild-menubar", action="store_true")
+    mb_update.add_argument("--approve", action="store_true")
     mb_portal = commands.add_parser("menubar-open-portal")
     mb_portal.add_argument("--workspace")
     mb_portal.add_argument("--no-open", action="store_true")
@@ -721,6 +726,9 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
     if args.command == "menubar-stop":
         return stop_menubar(store.home, disable_autostart=not args.keep_autostart,
                             uninstall_login=args.uninstall_login_agent)
+    if args.command == "menubar-update":
+        return update_noomesh(store.home, args.approve, repo_root=args.repo,
+                              rebuild_menubar=not args.no_rebuild_menubar)
     if args.command == "menubar-open-portal":
         return open_live_portal(store, workspace=args.workspace, open_browser=not args.no_open)
     if args.command == "session-title":
@@ -884,7 +892,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif args.command in ("workspace-candidates",
                               "menubar-snapshot", "menubar-hits", "menubar-list", "menubar-item", "menubar-status",
                               "menubar-time", "time-start", "time-pause", "time-record",
-                              "menubar-start", "menubar-stop", "menubar-open-portal", "session-title",
+                              "menubar-start", "menubar-stop", "menubar-update", "menubar-open-portal", "session-title",
                               "bundle-export", "bundle-import", "bundle-conflicts"):
             store = Store(args.home)
             try:

@@ -324,6 +324,7 @@ llr bundle-conflicts --workspace <workspace>
 
 # macOS Liquid Glass Menu Bar HUD & offline HTML portal
 llr menubar-start --install-login-agent --approve
+llr menubar-update --approve
 llr menubar-status
 llr menubar-hits --hours 24
 llr menubar-list --kind memo  # or claim / solution
