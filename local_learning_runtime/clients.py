@@ -137,6 +137,8 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
                             store.db.execute("INSERT OR IGNORE INTO client_receipts VALUES (?,?,?,?,?,?,?)",
                                              (digest(canonical([session, task, body]).encode()),
                                               client, session, "localSolved", workspace, canonical(body), now()))
+                        from .investigation import sync_hook_investigation_time
+                        sync_hook_investigation_time(store, session=session, workspace=workspace)
                         readable = "\n".join(str(key) + ": " + (str(value) if type(value) in
                             (str, int, bool) else canonical(value)) for key, value in result["result"].items())
                         return {"decision": "block", "reason": "Solved locally · 已在本地完成\n" + readable,
@@ -208,6 +210,9 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
     safe_receipt = _record_receipt(
         store, client, session, event, workspace, payload, context is not None,
         prompt_summary=prompt_text if event == "userPromptSubmitted" else "")
+    if event in ("agentStop", "sessionEnd", "notify"):
+        from .investigation import sync_hook_investigation_time
+        sync_hook_investigation_time(store, session=session, workspace=workspace)
     if client == "codex-hooks" and context is not None:
         return {"hookSpecificOutput": {"hookEventName":
                 "SessionStart" if event == "sessionStart" else "UserPromptSubmit",

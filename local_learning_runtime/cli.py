@@ -33,7 +33,7 @@ from .menubar import (menubar_hits_detail, menubar_item_detail, menubar_list, me
                       open_live_portal, probe_menubar_running, start_menubar, stop_menubar,
                       update_noomesh)
 from .memos import invalidate_memo, propose_memo
-from .investigation import ENDPOINTS, mark_time, record_time, time_report
+from .investigation import ENDPOINTS, mark_time, record_time, sync_hook_investigation_time, time_report
 from .tokens import record_token_baseline
 from .notifier import configure_notifier, notifier_status, send_test_notification
 from .probes import android_node
@@ -241,6 +241,8 @@ def parser() -> argparse.ArgumentParser:
     timing.add_argument("--estimate-seconds", type=int, help="Explicit estimate, never labeled measured")
     timing.add_argument("--run", help="Use this local successful production contract run as proof")
     timing.add_argument("--approve", action="store_true", help="Attest to the same outcome and complete active time")
+    tsync = commands.add_parser("time-sync")
+    tsync.add_argument("--workspace")
     memo_inv = commands.add_parser("memo-invalidate")
     memo_inv.add_argument("memo")
     memo_inv.add_argument("--workspace", required=True)
@@ -604,6 +606,8 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
         return record_time(store, args.workspace, args.episode, args.role, args.kind, args.subject, args.version,
                            args.endpoint, read_json(args.case) if args.case else {}, args.estimate_seconds,
                            args.approve, args.run)
+    if args.command == "time-sync":
+        return sync_hook_investigation_time(store, workspace=args.workspace)
     if args.command == "memo-invalidate":
         return invalidate_memo(store, args.workspace, args.memo, args.version,
                                args.state, args.reason, args.approve)
