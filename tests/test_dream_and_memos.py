@@ -341,6 +341,166 @@ class DreamAndMemoTests(unittest.TestCase):
         self.assertEqual(remove_dream_collector(self.store, "other/generic", "none", True)["status"],
                          "NOT_FOUND")
 
+    def test_zero_miss_recall_across_soft_drift_themes_federation_subagents_and_compaction(self):
+        from local_learning_runtime.clients import hook
+        from local_learning_runtime.context import define_theme, is_workspace_relevant
+        from local_learning_runtime.core import file_digest
+
+        # Set up a shared git monorepo root (outside self.store.home) containing app/android and sdk/android.
+        mono_root = self.root / "monorepo"
+        (mono_root / ".git").mkdir(parents=True)
+        app_root = mono_root / "app"
+        app_src = app_root / "HostConfigProvider.kt"
+        app_root.mkdir(parents=True)
+        app_src.write_text(self.source.read_text(encoding="utf-8"), encoding="utf-8")
+        sdk_root = mono_root / "sdk"
+        sdk_root.mkdir(parents=True)
+        self.store.register("app/android", app_root, "android")
+        self.store.register("sdk/android", sdk_root, "android")
+        authorize(self.store, ["app/android", "sdk/android"], True)
+
+        other_file = app_root / "src/UnrelatedAuth.kt"
+        other_file.parent.mkdir(parents=True, exist_ok=True)
+        other_file.write_text("package sample.auth\nclass UnrelatedAuth {}\n", encoding="utf-8")
+
+        # Publish an ABI guardrail memo anchored to HostConfigProvider.kt and a cold unrelated memo.
+        abi_spec = dict(
+            self.memo_spec(),
+            id="sdk-abi-hygiene",
+            workspace="app/android",
+            title="接口兼容门禁：按真实外部消费方决定是否加兼容桥接",
+            when="修改共享 SDK 公开类或构造参数时",
+            rule="先核验真实下游消费方与同声明历史，无外部调用方时直接加默认参数。",
+            trap="盲目添加 @Deprecated(HIDDEN) 次级构造会导致代码膨胀。",
+            tags=["sdk", "abi", "deprecated"],
+            verification={
+                "method": "source_symbol_contract",
+                "summary": "Verified HostConfigProvider",
+                "anchors": [{
+                    "path": "HostConfigProvider.kt",
+                    "sha256": file_digest(app_src),
+                    "symbols": ["class HostConfigProvider", "fun observeInvalidation"],
+                }],
+            },
+        )
+        propose_memo(self.store, abi_spec, 0, True)
+        cold_spec = {
+            "schema": "llr.memo.v1",
+            "id": "cold-auth-memo",
+            "workspace": "app/android",
+            "kind": "rule",
+            "title": "认证令牌链路：使用统一请求器",
+            "when": "处理 host sdk 认证令牌请求时",
+            "rule": "通过统一 host sdk 服务获取令牌。",
+            "trap": "禁止直连底层认证库。",
+            "tags": ["auth", "host", "sdk"],
+            "verification": {
+                "method": "source_symbol_contract",
+                "summary": "Verified UnrelatedAuth",
+                "anchors": [{
+                    "path": "src/UnrelatedAuth.kt",
+                    "sha256": file_digest(other_file),
+                    "symbols": ["class UnrelatedAuth"],
+                }],
+            },
+        }
+        propose_memo(self.store, cold_spec, 0, True)
+        define_theme(
+            self.store, "app/android",
+            {
+                "id": "sdk-review-gates",
+                "title": "共享 SDK 审查与兼容门禁",
+                "summary": "SDK PR 审查必读防线",
+                "aliases": ["shared sdk", "pr review"],
+                "members": ["memo:app/android:sdk-abi-hygiene"],
+                "related": [],
+                "gaps": [],
+            },
+            True,
+        )
+
+        # Edit HostConfigProvider.kt so sdk-abi-hygiene enters SOFT_DRIFT while symbols still match.
+        app_src.write_text(
+            "package sample.host\n// edited in active PR\n"
+            "class HostConfigProvider {\n"
+            "    fun observeInvalidation(): Boolean = true\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        # 1) Search from sibling sdk/android federates with app/android, expands theme "pr review",
+        #    and ranks SOFT_DRIFT sdk-abi-hygiene ahead of untouched cold-auth-memo.
+        res = search(self.store, sdk_root, "PR review shared SDK host integration", "s-fed")
+        ids = [m["id"] for m in res["matches"]]
+        self.assertIn("sdk-abi-hygiene", ids)
+        self.assertLess(ids.index("sdk-abi-hygiene"), ids.index("cold-auth-memo"))
+
+        # 2) CJK-adjacent mixed-platform comparison prompt is recognized as relevant for android.
+        self.assertTrue(
+            is_workspace_relevant(
+                self.store, "app/android", "android",
+                "看iOS分页实现逻辑，和现在Android不同",
+            )
+        )
+
+        # 3) Zero-keyword prompt ("1，2都改") + postToolUse viewing anchored file injects guardrail once,
+        #    then deduplicates on subsequent tool calls in the same epoch.
+        sid = "live-chat-session"
+        hook(self.store, "copilot", "userPromptSubmitted",
+             {"sessionId": sid, "cwd": str(app_root), "prompt": "1，2都改", "timestamp": 1})
+        first_tool = hook(
+            self.store, "copilot", "postToolUse",
+            {
+                "sessionId": sid, "cwd": str(app_root), "timestamp": 2,
+                "toolName": "view",
+                "toolArgs": {"path": str(app_src)},
+                "toolResult": {"resultType": "success", "textResultForLlm": "class HostConfigProvider"},
+            },
+        )
+        self.assertIn("additionalContext", first_tool)
+        injected_payload = json.loads(first_tool["additionalContext"])
+        self.assertEqual(injected_payload["schema"], "llr.guardrails.v1")
+        self.assertIn("sdk-abi-hygiene", [m["id"] for m in injected_payload["memos"]])
+
+        second_tool = hook(
+            self.store, "copilot", "postToolUse",
+            {
+                "sessionId": sid, "cwd": str(app_root), "timestamp": 3,
+                "toolName": "view",
+                "toolArgs": {"path": str(app_src)},
+                "toolResult": {"resultType": "success", "textResultForLlm": "class HostConfigProvider"},
+            },
+        )
+        self.assertEqual(second_tool, {})
+
+        # 4) preCompact bumps the epoch so post-compaction tool calls re-inject the guardrail cleanly.
+        hook(self.store, "copilot", "preCompact",
+             {"sessionId": sid, "cwd": str(app_root), "timestamp": 4, "trigger": "auto"})
+        post_compact = hook(
+            self.store, "copilot", "postToolUse",
+            {
+                "sessionId": sid, "cwd": str(app_root), "timestamp": 5,
+                "toolName": "view",
+                "toolArgs": {"path": str(app_src)},
+                "toolResult": {"resultType": "success", "textResultForLlm": "class HostConfigProvider"},
+            },
+        )
+        self.assertIn("additionalContext", post_compact)
+        self.assertEqual(json.loads(post_compact["additionalContext"])["epoch"], 1)
+
+        # 5) Multiple subagentStart invocations under the same parent sessionId each receive guardrails.
+        for idx in (10, 11):
+            sub_out = hook(
+                self.store, "copilot", "subagentStart",
+                {
+                    "sessionId": sid, "cwd": str(sdk_root), "timestamp": idx,
+                    "agentName": "rubber-duck",
+                    "agentDescription": "shared SDK PR review",
+                },
+            )
+            self.assertIn("additionalContext", sub_out)
+            self.assertIn("sdk-abi-hygiene", sub_out["additionalContext"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -364,6 +364,18 @@ class Store:
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS doctrine_conflicts_ws ON doctrine_conflicts(workspace, state);
+            CREATE TABLE IF NOT EXISTS session_epoch_state (
+                session TEXT PRIMARY KEY,
+                epoch INTEGER NOT NULL DEFAULT 0,
+                pending_prompt TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS session_injected_memos (
+                session TEXT NOT NULL,
+                epoch INTEGER NOT NULL,
+                workspace TEXT NOT NULL,
+                memo_id TEXT NOT NULL,
+                injected_at TEXT NOT NULL,
+                PRIMARY KEY(session, epoch, workspace, memo_id));
         """)
         trace_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(tool_traces)")}
         if "detail" not in trace_cols:

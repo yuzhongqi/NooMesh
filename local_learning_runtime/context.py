@@ -7,13 +7,19 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .core import Store, RuntimeErrorBase, canonical, digest, identifier, now, object_fields, require
-from .discovery import discover, infer_platform
-from .learning import is_empty_tool_milestone, relevance_score, tokenize
+from .discovery import discover, federated_workspaces, infer_platform
+from .learning import is_empty_tool_milestone, matching_theme_members, relevance_score, tokenize
 from .lifecycle import assess, reference as memory_reference, record as record_usage
 
 PLATFORM_ANCHORS = {
-    "android": re.compile(r"\b(android|apk|adb|gradle|gradlew|kotlin|compose|logcat|espresso|jetpack)\b|安卓", re.I),
-    "ios": re.compile(r"\b(ios|xcode|swift|xcodeproj|xcworkspace|uitest|cocoapods)\b|苹果", re.I),
+    "android": re.compile(
+        r"(?<![a-z0-9_])(android|apk|adb|gradle|gradlew|kotlin|compose|logcat|espresso|jetpack)(?![a-z0-9_])|安卓",
+        re.I,
+    ),
+    "ios": re.compile(
+        r"(?<![a-z0-9_])(ios|xcode|swift|xcodeproj|xcworkspace|uitest|cocoapods)(?![a-z0-9_])|苹果",
+        re.I,
+    ),
 }
 DERIVED_THEME_IDS = {"claim", "solution", "memo", "legacy", "candidate"}
 
@@ -25,7 +31,9 @@ def kind_tier(card: Dict[str, Any]) -> int:
         return 3
     if kind == "solution":
         return 0
-    if kind in ("claim", "memo"):
+    if kind == "memo":
+        return 1
+    if kind == "claim":
         return 2 if reuse == "SOFT_DRIFT" else 1
     if kind == "legacy":
         return 4
@@ -231,10 +239,13 @@ def packet(store: Store, cwd: Path, query: str, session: str, level: int = 2,
     if found["status"] != "DISCOVERED":
         return found
     workspace = found["workspace"]
+    scope_workspaces = set(federated_workspaces(store, workspace))
     view = view_at(store, revision)
     workspace_nodes = {key: value for key, value in view["nodes"].items()
-                       if value["workspace"] == workspace}
-    themes = [value for value in view["themes"].values() if value["workspace"] == workspace]
+                       if value["workspace"] in scope_workspaces}
+    themes = [value for value in view["themes"].values()
+              if value["workspace"] in scope_workspaces
+              and (value["workspace"] == workspace or value["id"] not in DERIVED_THEME_IDS)]
     terms = tokenize(query)
     candidates = []
     if level == 0:
@@ -278,7 +289,11 @@ def packet(store: Store, cwd: Path, query: str, session: str, level: int = 2,
             if node_id in selected_ids:
                 score += 2
             if score:
-                card = {key: value for key, value in item.items() if key != "detail"}
+                node_ws = item["workspace"]
+                card = {
+                    key: value for key, value in item.items()
+                    if key not in ("detail", "rule", "trap", "when")
+                }
                 card["reuse"] = ("CONDITIONS_UNKNOWN" if item["kind"] == "claim"
                                  else "PRECONDITIONS_REQUIRED" if item["kind"] == "solution"
                                  else "APPLICABLE" if item["kind"] == "memo"
@@ -296,7 +311,7 @@ def packet(store: Store, cwd: Path, query: str, session: str, level: int = 2,
                 elif item["kind"] == "memo":
                     from .memos import verify_memo_live
                     try:
-                        ver = verify_memo_live(store, workspace, item["detail"]["spec"]["id"])
+                        ver = verify_memo_live(store, node_ws, item["detail"]["spec"]["id"])
                         if ver["anchor_drift"]:
                             card["reuse"] = "SOFT_DRIFT"
                             card["anchor_drift"] = ver["anchor_drift"]
@@ -305,8 +320,8 @@ def packet(store: Store, cwd: Path, query: str, session: str, level: int = 2,
                 if item["kind"] in ("claim", "solution", "memo"):
                     detail = item["detail"]
                     subject = detail["spec"]["id"]
-                    health = assess(store, workspace, item["kind"], subject)
-                    if detail["version"] != memory_reference(store, workspace, item["kind"], subject)["version"]:
+                    health = assess(store, node_ws, item["kind"], subject)
+                    if detail["version"] != memory_reference(store, node_ws, item["kind"], subject)["version"]:
                         health["status"] = "BLOCKED"
                         health["reasons"] = ["Pinned knowledge version is no longer current"]
                     card["memory"] = {"status": health["status"],
@@ -317,11 +332,13 @@ def packet(store: Store, cwd: Path, query: str, session: str, level: int = 2,
                         card["reuse"] = "BLOCKED"
                 ranked.append((score, node_id, card))
         def priority(item):
-            node_detail = workspace_nodes[item[1]]["detail"]
-            kind = workspace_nodes[item[1]]["kind"]
+            node_entry = workspace_nodes[item[1]]
+            node_detail = node_entry["detail"]
+            kind = node_entry["kind"]
+            node_ws = node_entry["workspace"]
             if kind in ("claim", "solution", "memo"):
                 from .lifecycle import usage
-                successes = usage(store, workspace, kind, node_detail["spec"]["id"],
+                successes = usage(store, node_ws, kind, node_detail["spec"]["id"],
                                   node_detail["version"])["counts"]["verified_success"]
             else:
                 successes = 0
@@ -331,6 +348,7 @@ def packet(store: Store, cwd: Path, query: str, session: str, level: int = 2,
     else:
         require(node in workspace_nodes, "Unknown or wrong-workspace detail node")
         item = workspace_nodes[node]
+        node_ws = item["workspace"]
         # Full conditions and scope remain together. Only evidence references are returned here.
         detail = item["detail"]
         if item["kind"] in ("solution", "claim", "memo"):
@@ -340,8 +358,8 @@ def packet(store: Store, cwd: Path, query: str, session: str, level: int = 2,
         candidates = [{"id": node, "title": item["title"], "status": item["status"],
                        "conditions": item["conditions"], "detail": part} for part in parts]
         if item["kind"] in ("claim", "solution", "memo"):
-            health = assess(store, workspace, item["kind"], detail["spec"]["id"])
-            if detail["version"] != memory_reference(store, workspace, item["kind"], detail["spec"]["id"])["version"]:
+            health = assess(store, node_ws, item["kind"], detail["spec"]["id"])
+            if detail["version"] != memory_reference(store, node_ws, item["kind"], detail["spec"]["id"])["version"]:
                 health["status"], health["reasons"] = "BLOCKED", ["Pinned version is no longer current"]
             for candidate in candidates:
                 candidate["memory"] = {"status": health["status"], "last_verified_at": health["last_verified_at"],
@@ -365,12 +383,13 @@ def packet(store: Store, cwd: Path, query: str, session: str, level: int = 2,
                         "PARTIAL" if remaining else "OK")
     with store.transaction():
         for item in result["items"]:
-            store.db.execute("INSERT OR IGNORE INTO context_reads VALUES (?,?,?,?)",
-                             (session, workspace, view["revision"], item["id"]))
             source_node = workspace_nodes.get(item["id"])
+            node_ws = source_node["workspace"] if source_node else workspace
+            store.db.execute("INSERT OR IGNORE INTO context_reads VALUES (?,?,?,?)",
+                             (session, node_ws, view["revision"], item["id"]))
             if source_node and source_node["kind"] in ("claim", "solution", "memo"):
                 detail = source_node["detail"]
-                record_usage(store, workspace, source_node["kind"], detail["spec"]["id"],
+                record_usage(store, node_ws, source_node["kind"], detail["spec"]["id"],
                              detail["version"], "expanded" if level == 3 else "retrieved", session,
                              "context:" + digest(canonical([view["revision"], level, item["id"],
                                                            item.get("detail", {}).get("section")]).encode()))
@@ -433,24 +452,26 @@ def session_index(store: Store, cwd: Path, query: str, session: str,
     if found["status"] != "DISCOVERED":
         return found
     workspace = found["workspace"]
+    scope_workspaces = set(federated_workspaces(store, workspace))
     view = build_view(store)
     workspace_nodes = {key: value for key, value in view["nodes"].items()
-                       if value["workspace"] == workspace}
+                       if value["workspace"] in scope_workspaces}
     custom_themes = [
         {"id": theme["id"], "title": theme["title"][:60],
          "count": sum(item in workspace_nodes for item in theme["members"])}
         for theme in view["themes"].values()
-        if theme["workspace"] == workspace and theme["id"] not in DERIVED_THEME_IDS
+        if theme["workspace"] in scope_workspaces and theme["id"] not in DERIVED_THEME_IDS
     ]
     prefs = [
         {"id": item["id"], "summary": item["body"]["text"][:60]}
         for item in view["preferences"]
-        if item["workspace"] in (None, workspace) and item["state"] != "candidate"
+        if item["workspace"] in ({None} | scope_workspaces) and item["state"] != "candidate"
     ]
     top_hits: List[Dict[str, Any]] = []
     if query.strip():
         terms = tokenize(query[:2000])
         if terms:
+            theme_members = matching_theme_members(store, scope_workspaces, terms)
             matched: List[Tuple[Tuple[Any, ...], Dict[str, Any], Dict[str, Any]]] = []
             for node_id, item in workspace_nodes.items():
                 score = relevance_score(
@@ -458,6 +479,8 @@ def session_index(store: Store, cwd: Path, query: str, session: str,
                     tokenize(node_id + " " + item["title"] + " " + item["summary"]),
                     tokenize(node_id + " " + item["title"]),
                 )
+                if node_id in theme_members:
+                    score += 4
                 if not score:
                     continue
                 reuse = ("CONDITIONS_UNKNOWN" if item["kind"] == "claim"
@@ -475,15 +498,16 @@ def session_index(store: Store, cwd: Path, query: str, session: str,
                 elif item["kind"] == "memo":
                     from .memos import verify_memo_live
                     try:
-                        if verify_memo_live(store, workspace, item["detail"]["spec"]["id"])["anchor_drift"]:
+                        if verify_memo_live(store, item["workspace"], item["detail"]["spec"]["id"])["anchor_drift"]:
                             reuse = "SOFT_DRIFT"
                     except (RuntimeErrorBase, OSError, ValueError):
                         reuse = "BLOCKED"
                 if item["kind"] in ("claim", "solution", "memo"):
+                    node_ws = item["workspace"]
                     detail = item["detail"]
-                    health = assess(store, workspace, item["kind"], detail["spec"]["id"])
+                    health = assess(store, node_ws, item["kind"], detail["spec"]["id"])
                     if (detail["version"] != memory_reference(
-                            store, workspace, item["kind"], detail["spec"]["id"])["version"]
+                            store, node_ws, item["kind"], detail["spec"]["id"])["version"]
                             or health["status"] not in ("FRESH", "CONDITIONS_UNKNOWN")):
                         reuse = "BLOCKED"
                 probe = {"id": node_id, "kind": item["kind"],
@@ -522,12 +546,13 @@ def session_index(store: Store, cwd: Path, query: str, session: str,
     require(len(canonical(result).encode()) <= budget, "Session index exceeds declared byte budget")
     with store.transaction():
         for hit in result["top_hits"]:
-            store.db.execute("INSERT OR IGNORE INTO context_reads VALUES (?,?,?,?)",
-                             (session, workspace, view["revision"], hit["id"]))
             source_node = workspace_nodes.get(hit["id"])
+            node_ws = source_node["workspace"] if source_node else workspace
+            store.db.execute("INSERT OR IGNORE INTO context_reads VALUES (?,?,?,?)",
+                             (session, node_ws, view["revision"], hit["id"]))
             if source_node and source_node["kind"] in ("claim", "solution", "memo"):
                 detail = source_node["detail"]
-                record_usage(store, workspace, source_node["kind"], detail["spec"]["id"],
+                record_usage(store, node_ws, source_node["kind"], detail["spec"]["id"],
                              detail["version"], "retrieved", session,
                              "session_index:" + digest(canonical([view["revision"], hit["id"]]).encode()))
     return result

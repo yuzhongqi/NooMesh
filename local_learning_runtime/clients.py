@@ -7,13 +7,15 @@ import sys
 import shlex
 import os
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, TextIO
+from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
 
-from .core import Store, canonical, digest, now, require
-from .discovery import discover, infer_platform, infer_repo_platform, suggest_workspace_id
+from .core import Store, RuntimeErrorBase, canonical, digest, now, require
+from .discovery import (discover, federated_workspaces, infer_platform,
+                        infer_repo_platform, suggest_workspace_id)
 from .inbox import inbox_status, register_live_session
-from .learning import (begin_task, ingest, load_policy, privacy_key, record_tool_trace,
-                       search, status)
+from .learning import (LOW_SALIENCE_TERMS, begin_task, ingest, load_policy,
+                       matching_theme_members, privacy_key, record_tool_trace,
+                       relevance_score, search, status, tokenize)
 from .notifier import maybe_notify_turn_end, notifier_status
 from .privacy import sanitize
 from .relay import (cancel_interactive_run, maybe_start_codex_relay, relay_status,
@@ -45,6 +47,229 @@ def _record_receipt(store: Store, client: str, session: str, event: str,
     return safe_receipt
 
 
+def _session_epoch(store: Store, session: str, pending_prompt: Optional[str] = None,
+                   bump_epoch: bool = False, reset_epoch: bool = False,
+                   consume_prompt: bool = False) -> Tuple[int, str]:
+    with store.transaction():
+        row = store.db.execute(
+            "SELECT epoch, pending_prompt FROM session_epoch_state WHERE session=?",
+            (session,),
+        ).fetchone()
+        epoch = int(row["epoch"]) if row is not None else 0
+        stored_prompt = str(row["pending_prompt"]) if row is not None else ""
+        if reset_epoch:
+            epoch = epoch + 1 if row is not None else 0
+            stored_prompt = ""
+        elif bump_epoch:
+            epoch += 1
+        if pending_prompt is not None:
+            stored_prompt = pending_prompt[:2000]
+        returned_prompt = stored_prompt
+        if consume_prompt and stored_prompt:
+            stored_prompt = ""
+        store.db.execute(
+            "INSERT INTO session_epoch_state (session, epoch, pending_prompt, updated_at) "
+            "VALUES (?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(session) DO UPDATE SET "
+            "epoch=excluded.epoch, pending_prompt=excluded.pending_prompt, updated_at=excluded.updated_at",
+            (session, epoch, stored_prompt),
+        )
+    return epoch, returned_prompt
+
+
+def _extract_tool_paths(payload: Dict[str, Any], result_text: str) -> List[str]:
+    raw_args = payload.get("toolArgs") if "toolArgs" in payload else payload.get("tool_input")
+    if isinstance(raw_args, str):
+        try:
+            raw_args = json.loads(raw_args)
+        except ValueError:
+            raw_args = {}
+    found_paths: List[str] = []
+    if isinstance(raw_args, dict):
+        for key in ("path", "filePath", "uri", "file_path"):
+            val = raw_args.get(key)
+            if isinstance(val, str) and val.strip():
+                found_paths.append(val.strip()[:512])
+        paths_val = raw_args.get("paths") or raw_args.get("files") or raw_args.get("filePaths")
+        if isinstance(paths_val, list):
+            for item in paths_val[:12]:
+                if isinstance(item, str) and item.strip():
+                    found_paths.append(item.strip()[:512])
+        cmd_val = raw_args.get("command")
+        if isinstance(cmd_val, str) and cmd_val.strip():
+            for match in re.findall(r"(?:[\w.-]+/)+[\w.-]+\.[A-Za-z0-9]{1,8}", cmd_val[:2000]):
+                found_paths.append(match[:512])
+    if isinstance(result_text, str) and "diff --git " in result_text[:32000]:
+        for rel in re.findall(r"^diff --git a/(\S+)\s+b/\S+", result_text[:32000], re.M):
+            found_paths.append(rel[:512])
+            if len(found_paths) >= 32:
+                break
+    deduped: List[str] = []
+    seen = set()
+    for p in found_paths:
+        norm = p.replace("\\", "/")
+        if norm.startswith("file://"):
+            norm = norm[len("file://"):]
+        if norm not in seen:
+            seen.add(norm)
+            deduped.append(norm)
+    return deduped[:24]
+
+
+def _select_hook_guardrails(
+    store: Store,
+    session: str,
+    epoch: int,
+    primary_workspace: str,
+    query_text: str,
+    touched_paths: List[str],
+    trigger: str,
+    record_session_dedup: bool = True,
+    budget: int = 6000,
+) -> Optional[Dict[str, Any]]:
+    from .memos import verify_memo_live
+    from .lifecycle import record as record_usage
+
+    scope_workspaces = federated_workspaces(store, primary_workspace)
+    scope_set = set(scope_workspaces)
+    already_injected = set()
+    if record_session_dedup:
+        already_injected = {
+            (row["workspace"], row["memo_id"])
+            for row in store.db.execute(
+                "SELECT workspace, memo_id FROM session_injected_memos WHERE session=? AND epoch=?",
+                (session, epoch),
+            )
+        }
+    path_tokens: set = set()
+    touched_basenames: set = set()
+    for p in touched_paths:
+        rel_p = p
+        if "/src/" in rel_p:
+            rel_p = rel_p.split("/src/", 1)[1]
+        parts = [
+            seg for seg in rel_p.split("/")
+            if seg and seg not in ("src", "main", "test", "java", "kotlin", "com", "org", "net", "io")
+        ]
+        if parts:
+            leaf = parts[-1]
+            touched_basenames.add(leaf.lower())
+            stem, dot, ext = leaf.rpartition(".")
+            if dot and ext:
+                path_tokens.add(ext.lower())
+                path_tokens.update(tokenize(stem))
+        for seg in parts[:16]:
+            path_tokens.update(tokenize(seg))
+    prompt_terms = tokenize(query_text) if query_text.strip() else set()
+    combined_terms = prompt_terms | (path_tokens - LOW_SALIENCE_TERMS)
+    if not combined_terms and not touched_paths:
+        return None
+    theme_members = matching_theme_members(store, scope_set, combined_terms)
+    path_theme_members = matching_theme_members(store, scope_set, path_tokens) if path_tokens else set()
+
+    scored = []
+    seen_ids = set()
+    for ws_id in scope_workspaces:
+        for row in store.db.execute(
+            "SELECT * FROM memos WHERE workspace=? AND lifecycle='active' ORDER BY id",
+            (ws_id,),
+        ):
+            memo_id = row["id"]
+            if memo_id in seen_ids or (ws_id, memo_id) in already_injected:
+                continue
+            spec = json.loads(row["body"])
+            anchors = spec["verification"]["anchors"]
+            anchor_hit = False
+            symbol_hit = False
+            for a in anchors:
+                apath = a["path"].replace("\\", "/").strip("/")
+                abase = apath.rsplit("/", 1)[-1].lower()
+                if any(tp.endswith("/" + apath) or tp == apath for tp in touched_paths):
+                    anchor_hit = True
+                elif abase in touched_basenames:
+                    symbol_hit = True
+                for sym in a.get("symbols", []):
+                    for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", sym):
+                        if tok.lower() + ".kt" in touched_basenames or tok.lower() + ".swift" in touched_basenames:
+                            symbol_hit = True
+            symbol_text = " ".join(sym for a in anchors for sym in a.get("symbols", []))
+            tag_text = " ".join(spec.get("tags", []))
+            header_str = " ".join((memo_id, spec["title"], tag_text, symbol_text))
+            doc_tokens = tokenize(" ".join((header_str, spec["when"], spec["rule"], spec["trap"])))
+            header_tokens = tokenize(header_str)
+            p_score = relevance_score(prompt_terms, doc_tokens, header_tokens) if prompt_terms else 0
+            node_key = f"memo:{ws_id}:{memo_id}"
+            in_prompt_theme = node_key in theme_members
+            in_path_theme = node_key in path_theme_members
+            total = p_score
+            if anchor_hit:
+                total += 12
+            elif symbol_hit:
+                total += 8
+            if in_path_theme:
+                total += 6
+            elif in_prompt_theme:
+                total += 4
+            has_structural_hit = anchor_hit or symbol_hit or in_path_theme or in_prompt_theme
+            if total < 3 or (not has_structural_hit and total < 4):
+                continue
+            try:
+                ver = verify_memo_live(store, ws_id, memo_id)
+                reuse = "SOFT_DRIFT" if ver["anchor_drift"] else "APPLICABLE"
+            except (RuntimeErrorBase, OSError, ValueError):
+                continue
+            seen_ids.add(memo_id)
+            scored.append((
+                -total,
+                memo_id,
+                ws_id,
+                row["version"],
+                {
+                    "id": memo_id,
+                    "kind": spec["kind"],
+                    "title": spec["title"],
+                    "rule": spec["rule"],
+                    "trap": spec["trap"],
+                    "reuse": reuse,
+                },
+            ))
+    if not scored:
+        return None
+    scored.sort(key=lambda item: (item[0], item[1]))
+    chosen = []
+    chosen_meta = []
+    envelope: Dict[str, Any] = {
+        "schema": "llr.guardrails.v1",
+        "trigger": trigger,
+        "workspace": primary_workspace,
+        "epoch": epoch,
+        "memos": chosen,
+        "notice": "Verified local workspace guardrails. Follow rule/trap strictly; do not violate trap conditions.",
+    }
+    for _, memo_id, ws_id, ver_num, card in scored[:5]:
+        chosen.append(card)
+        if len(canonical(envelope).encode()) > budget:
+            chosen.pop()
+            break
+        chosen_meta.append((ws_id, memo_id, ver_num))
+    if not chosen:
+        return None
+    from .core import now as core_now
+    ts = core_now()
+    with store.transaction():
+        for ws_id, memo_id, ver_num in chosen_meta:
+            if record_session_dedup:
+                store.db.execute(
+                    "INSERT OR IGNORE INTO session_injected_memos VALUES (?,?,?,?,?)",
+                    (session, epoch, ws_id, memo_id, ts),
+                )
+            record_usage(
+                store, ws_id, "memo", memo_id, ver_num, "retrieved", session,
+                "hook_inject:" + digest(canonical([trigger, session, epoch, ws_id, memo_id]).encode())[:24],
+                occurred_at=ts,
+            )
+    return envelope
+
+
 def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
          defer_codex_wait: bool = False) -> Dict[str, Any]:
     require(len(canonical(payload).encode()) <= 256_000, "Hook input exceeds 256000 bytes")
@@ -52,7 +277,25 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
     cwd = payload.get("cwd")
     require(isinstance(session, str) and isinstance(cwd, str),
             "Client did not supply stable session ID/cwd; event not recorded")
+    if event == "preCompact":
+        new_epoch, _ = _session_epoch(store, session, bump_epoch=True)
+        _record_receipt(store, client, session, event, None, payload, False,
+                        gated=f"epoch:{new_epoch}")
+        return {}
     prompt = payload.get("prompt") or payload.get("initialPrompt") or payload.get("initial_prompt")
+    if event == "subagentStart" and not prompt:
+        agent_parts = [
+            str(payload.get(k) or "")
+            for k in ("agentName", "agent_name", "agentDisplayName", "agent_display_name",
+                      "agentDescription", "agent_description")
+        ]
+        parent_task = store.db.execute(
+            "SELECT title FROM task_runs WHERE session=? ORDER BY updated_at DESC LIMIT 1",
+            (session,),
+        ).fetchone()
+        if parent_task and parent_task["title"]:
+            agent_parts.append(str(parent_task["title"]))
+        prompt = " ".join(p for p in agent_parts if p.strip())
     prompt_text = prompt[:2000] if isinstance(prompt, str) else ""
     if event in ("sessionStart", "userPromptSubmitted", "postToolUse", "agentStop"):
         register_live_session(
@@ -66,10 +309,10 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
         cancel_interactive_run(store, session=session)
     context = None
     inferred = infer_platform(prompt_text) if (
-        prompt_text.strip() and event in ("sessionStart", "userPromptSubmitted")) else None
+        prompt_text.strip() and event in ("sessionStart", "subagentStart", "userPromptSubmitted")) else None
     found = discover(store, Path(cwd), session, inferred)
     if found["status"] != "DISCOVERED" and event not in ("sessionStart", "userPromptSubmitted"):
-        # Turn-ending hooks use the authenticated session's last discovery, not a guessed platform.
+        # Turn-ending / subagent / tool hooks fall back to the session's last authenticated discovery.
         previous = store.db.execute("SELECT workspace FROM task_runs WHERE session=? "
                                     "ORDER BY updated_at DESC LIMIT 1", (session,)).fetchone()
         if previous and previous[0]:
@@ -114,8 +357,25 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
                         "alias_irrelevant", prompt_text)
         return {}
     if event == "sessionStart":
+        if payload.get("source") in ("new", "startup"):
+            _session_epoch(store, session, reset_epoch=True)
         context = session_index(store, Path(cwd), prompt_text, session, budget=1024)
+    if event == "subagentStart":
+        epoch, _ = _session_epoch(store, session)
+        sub_session = f"{session}:subagent:{payload.get('timestamp', '')}"[:120]
+        context = _select_hook_guardrails(
+            store,
+            session=sub_session,
+            epoch=epoch,
+            primary_workspace=workspace,
+            query_text=prompt_text,
+            touched_paths=[],
+            trigger="subagentStart",
+            record_session_dedup=False,
+            budget=6000,
+        )
     if event == "userPromptSubmitted" and isinstance(prompt, str):
+        _session_epoch(store, session, pending_prompt=prompt_text)
         title, _ = sanitize(prompt[:2000], privacy_key(store))
         task = "turn-" + digest(canonical([session, payload.get("turn_id"),
                                            payload.get("timestamp"), prompt]).encode())[:24]
@@ -152,12 +412,29 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
         task_row = store.db.execute("SELECT * FROM task_runs WHERE session=? AND workspace=? "
                                    "ORDER BY updated_at DESC LIMIT 1", (session, workspace)).fetchone()
         tool_name = payload.get("toolName", payload.get("tool_name", "unknown"))
+        raw_result = payload.get("toolResult", payload.get("tool_response", {}))
+        if not isinstance(raw_result, dict):
+            raw_result = {"resultType": "unknown"}
+        raw_text = raw_result.get("textResultForLlm", raw_result.get("text_result_for_llm", ""))
+        if client == "copilot":
+            epoch, pending_turn_prompt = _session_epoch(store, session, consume_prompt=True)
+            touched_paths = _extract_tool_paths(payload, raw_text if isinstance(raw_text, str) else "")
+            if pending_turn_prompt or touched_paths:
+                context = _select_hook_guardrails(
+                    store,
+                    session=session,
+                    epoch=epoch,
+                    primary_workspace=workspace,
+                    query_text=pending_turn_prompt,
+                    touched_paths=touched_paths,
+                    trigger="postToolUse",
+                    record_session_dedup=True,
+                    budget=6000,
+                )
         if task_row is not None and "local_learning_validate" not in tool_name:
-            result = payload.get("toolResult", payload.get("tool_response", {}))
-            if not isinstance(result, dict):
-                result = {"resultType": "unknown"}
-            result_type = result.get("resultType", "unknown")
-            text = result.get("textResultForLlm", "")
+            result = raw_result
+            result_type = result.get("resultType", result.get("result_type", "unknown"))
+            text = raw_text
             assignments = []
             if isinstance(text, str) and len(text.encode()) <= 64_000:
                 from .privacy import SENSITIVE_KEY, marker
@@ -297,7 +574,10 @@ def install_copilot(store: Store, root: Path, profile: Path, approve: bool,
     directory = profile.expanduser() / "hooks"
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / "local-learning-runtime.json"
-    events = ("sessionStart", "userPromptSubmitted", "postToolUse", "agentStop", "sessionEnd")
+    events = (
+        "sessionStart", "subagentStart", "preCompact",
+        "userPromptSubmitted", "postToolUse", "agentStop", "sessionEnd",
+    )
     config = {"version": 1, "hooks": {
         event: [{"type": "command", "exec": sys.executable,
                  "args": [str(launcher), "--home", str(store.home), "hook",

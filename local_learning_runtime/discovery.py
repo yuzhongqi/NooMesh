@@ -18,11 +18,33 @@ _SKIP_CANDIDATE_DIRS = {
 
 def infer_platform(query: str) -> Optional[str]:
     platforms = set()
-    if re.search(r"\bandroid\b|安卓", query, re.I):
+    if re.search(r"(?<![a-z0-9_])android(?![a-z0-9_])|安卓", query, re.I):
         platforms.add("android")
-    if re.search(r"\bios\b|苹果", query, re.I):
+    if re.search(r"(?<![a-z0-9_])ios(?![a-z0-9_])|苹果", query, re.I):
         platforms.add("ios")
     return next(iter(platforms)) if len(platforms) == 1 else None
+
+
+def federated_workspaces(store: Store, primary_workspace: str) -> List[str]:
+    """Return [primary_workspace, ...] including same-git-checkout sibling workspaces on compatible platforms."""
+    primary = store.workspace(primary_workspace)
+    primary_root = Path(primary["root"]).expanduser().resolve()
+    git_root = _git_toplevel(primary_root)
+    if git_root is None:
+        return [primary_workspace]
+    primary_plat = primary["platform"]
+    allowed_plats = {primary_plat, "generic"} if primary_plat != "generic" else {"android", "ios", "generic"}
+    siblings: List[str] = [primary_workspace]
+    for row in store.db.execute("SELECT id, root, platform FROM workspaces ORDER BY id"):
+        ws_id = row["id"]
+        if ws_id == primary_workspace or row["platform"] not in allowed_plats:
+            continue
+        cand_root = Path(row["root"]).expanduser().resolve()
+        if not cand_root.is_dir():
+            continue
+        if _git_toplevel(cand_root) == git_root:
+            siblings.append(ws_id)
+    return siblings
 
 
 def _git_toplevel(path: Path) -> Optional[Path]:
