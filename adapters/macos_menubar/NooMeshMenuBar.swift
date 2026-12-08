@@ -1319,84 +1319,136 @@ struct TokenGasGaugeCard: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var isHovering = false
     let gauge: GasGaugeSnapshot
+    var compact: Bool = false
     let action: () -> Void
 
     private var clampedFill: CGFloat {
         CGFloat(min(1.0, max(0.0, gauge.fill_ratio)))
     }
 
+    private func arcDial(size: CGFloat, lineWidth: CGFloat, iconSize: CGFloat) -> some View {
+        ZStack {
+            Circle()
+                .trim(from: 0.16, to: 0.84)
+                .stroke(
+                    GlassPalette.recessedChannelFill(colorScheme),
+                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                )
+                .rotationEffect(.degrees(90))
+
+            Circle()
+                .trim(from: 0.16, to: 0.16 + 0.68 * clampedFill)
+                .stroke(
+                    LinearGradient(
+                        colors: colorScheme == .dark
+                            ? [Color.white.opacity(0.55), Color.white]
+                            : [Color.black.opacity(0.45), Color.black.opacity(0.88)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    ),
+                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                )
+                .rotationEffect(.degrees(90))
+                .animation(.spring(response: 0.5, dampingFraction: 0.8), value: clampedFill)
+
+            VStack(spacing: 0.5) {
+                Image(systemName: "gauge.with.dots.needle.67percent")
+                    .font(.system(size: iconSize, weight: .semibold))
+                    .foregroundColor(GlassPalette.primaryLabel)
+                Text(String(format: "%.1f×", gauge.roi_multiple))
+                    .font(.system(size: compact ? 8.0 : 8.5, weight: .semibold, design: .rounded).monospacedDigit())
+                    .foregroundColor(GlassPalette.secondaryLabel)
+            }
+        }
+        .frame(width: size, height: size)
+    }
+
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 12) {
-                // 240° Automotive / Apple Watch Style Arc Gas Gauge
-                ZStack {
-                    Circle()
-                        .trim(from: 0.16, to: 0.84)
-                        .stroke(
-                            GlassPalette.recessedChannelFill(colorScheme),
-                            style: StrokeStyle(lineWidth: 5.5, lineCap: .round)
-                        )
-                        .rotationEffect(.degrees(90))
+            Group {
+                if compact {
+                    VStack(alignment: .leading, spacing: 6.5) {
+                        HStack(spacing: 4) {
+                            Text("节省 Token 表盘")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(GlassPalette.secondaryLabel)
+                                .lineLimit(1)
+                            Spacer(minLength: 2)
+                            Text("目标 \(gauge.next_milestone_formatted)")
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundColor(GlassPalette.tertiaryLabel)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
+                        }
 
-                    Circle()
-                        .trim(from: 0.16, to: 0.16 + 0.68 * clampedFill)
-                        .stroke(
-                            LinearGradient(
-                                colors: colorScheme == .dark
-                                    ? [Color.white.opacity(0.55), Color.white]
-                                    : [Color.black.opacity(0.45), Color.black.opacity(0.88)],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            ),
-                            style: StrokeStyle(lineWidth: 5.5, lineCap: .round)
-                        )
-                        .rotationEffect(.degrees(90))
-                        .animation(.spring(response: 0.5, dampingFraction: 0.8), value: clampedFill)
+                        HStack(spacing: 9.5) {
+                            arcDial(size: 42, lineWidth: 5.0, iconSize: 12.5)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("~\(gauge.total_saved_formatted)")
+                                    .font(.system(size: 19, weight: .bold, design: .rounded).monospacedDigit())
+                                    .foregroundColor(GlassPalette.primaryLabel)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                                Text(String(format: "累计净省 · 回报 %.1f×", gauge.roi_multiple))
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundColor(GlassPalette.secondaryLabel)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
+                            Spacer(minLength: 0)
+                        }
 
-                    VStack(spacing: 0.5) {
-                        Image(systemName: "gauge.with.dots.needle.67percent")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundColor(GlassPalette.primaryLabel)
-                        Text(String(format: "%.1f×", gauge.roi_multiple))
-                            .font(.system(size: 8.5, weight: .semibold, design: .rounded).monospacedDigit())
-                            .foregroundColor(GlassPalette.secondaryLabel)
+                        HStack(spacing: 4.5) {
+                            gaugeMicroPill("24h +\(gauge.today_saved_formatted)")
+                            gaugeMicroPill("投入 ~\(gauge.reused_acquisition_formatted)")
+                            Spacer(minLength: 0)
+                        }
                     }
-                }
-                .frame(width: 48, height: 48)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10.5)
+                    .padding(.vertical, 9.5)
+                } else {
+                    HStack(spacing: 12) {
+                        arcDial(size: 48, lineWidth: 5.5, iconSize: 13.5)
 
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 5) {
-                        Text("经验复用节省 Token 表盘")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundColor(GlassPalette.secondaryLabel)
-                        Spacer()
-                        Text("目标 \(gauge.next_milestone_formatted)")
-                            .font(.system(size: 9.5, design: .monospaced))
-                            .foregroundColor(GlassPalette.tertiaryLabel)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
-                    }
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 5) {
+                                Text("经验复用节省 Token 表盘")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(GlassPalette.secondaryLabel)
+                                Spacer()
+                                Text("目标 \(gauge.next_milestone_formatted)")
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundColor(GlassPalette.tertiaryLabel)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
+                            }
 
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text("~\(gauge.total_saved_formatted)")
-                            .font(.system(size: 20, weight: .bold, design: .rounded).monospacedDigit())
-                            .foregroundColor(GlassPalette.primaryLabel)
-                        Text("Tokens 累计净省")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundColor(GlassPalette.secondaryLabel)
-                        Spacer()
-                    }
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text("~\(gauge.total_saved_formatted)")
+                                    .font(.system(size: 20, weight: .bold, design: .rounded).monospacedDigit())
+                                    .foregroundColor(GlassPalette.primaryLabel)
+                                Text("Tokens 累计净省")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(GlassPalette.secondaryLabel)
+                                Spacer()
+                            }
 
-                    HStack(spacing: 5.5) {
-                        gaugeMicroPill("24h 省 +\(gauge.today_saved_formatted)")
-                        gaugeMicroPill("获取投入 ~\(gauge.reused_acquisition_formatted)")
-                        gaugeMicroPill(String(format: "回报 %.1f×", gauge.roi_multiple))
+                            HStack(spacing: 5.5) {
+                                gaugeMicroPill("24h 省 +\(gauge.today_saved_formatted)")
+                                gaugeMicroPill("获取投入 ~\(gauge.reused_acquisition_formatted)")
+                                gaugeMicroPill(String(format: "回报 %.1f×", gauge.roi_multiple))
+                            }
+                        }
                     }
+                    .padding(.horizontal, 11.5)
+                    .padding(.vertical, 9.5)
                 }
             }
-            .padding(.horizontal, 11.5)
-            .padding(.vertical, 9.5)
             .liquidDroplet(cornerRadius: 16, emphasized: isHovering, activeRim: true)
             .scaleEffect(isHovering ? 1.012 : 1.0)
             .animation(.easeOut(duration: 0.14), value: isHovering)
@@ -1411,9 +1463,11 @@ struct TokenGasGaugeCard: View {
 
     private func gaugeMicroPill(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 9.5, weight: .medium, design: .rounded).monospacedDigit())
+            .font(.system(size: compact ? 9.2 : 9.5, weight: .medium, design: .rounded).monospacedDigit())
             .foregroundColor(GlassPalette.secondaryLabel)
-            .padding(.horizontal, 6.5)
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+            .padding(.horizontal, compact ? 5.5 : 6.5)
             .padding(.vertical, 1.5)
             .background(
                 Capsule()
@@ -1430,6 +1484,7 @@ struct TimeGasGaugeCard: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var isHovering = false
     let gauge: TimeGaugeSnapshot
+    var compact: Bool = false
     let action: () -> Void
 
     private var clampedFill: CGFloat {
@@ -1445,14 +1500,18 @@ struct TimeGasGaugeCard: View {
 
     private var heroSubtitleText: String {
         if gauge.compared == 0 {
-            return "排查耗时待命中结算"
+            return compact ? "待命中结算" : "排查耗时待命中结算"
+        }
+        if compact {
+            let prefix = gauge.total_net_ms >= 0 ? "累计净省" : "对比差额"
+            return "\(prefix) · \(gauge.compared)次"
         }
         return gauge.total_net_ms >= 0 ? "排查耗时累计净省" : "排查耗时对比差额"
     }
 
     private var todayPillText: String {
         if gauge.today_net_ms > 0 {
-            return "24h 省 +\(gauge.today_net_formatted)"
+            return compact ? "24h +\(gauge.today_net_formatted)" : "24h 省 +\(gauge.today_net_formatted)"
         }
         if gauge.today_net_ms < 0 {
             return "24h \(gauge.today_net_formatted)"
@@ -1460,78 +1519,129 @@ struct TimeGasGaugeCard: View {
         return "24h 0秒"
     }
 
+    private func arcDial(size: CGFloat, lineWidth: CGFloat, iconSize: CGFloat) -> some View {
+        ZStack {
+            Circle()
+                .trim(from: 0.16, to: 0.84)
+                .stroke(
+                    GlassPalette.recessedChannelFill(colorScheme),
+                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                )
+                .rotationEffect(.degrees(90))
+
+            Circle()
+                .trim(from: 0.16, to: 0.16 + 0.68 * clampedFill)
+                .stroke(
+                    LinearGradient(
+                        colors: colorScheme == .dark
+                            ? [Color.white.opacity(0.55), Color.white]
+                            : [Color.black.opacity(0.45), Color.black.opacity(0.88)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    ),
+                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                )
+                .rotationEffect(.degrees(90))
+                .animation(.spring(response: 0.5, dampingFraction: 0.8), value: clampedFill)
+
+            VStack(spacing: 0.5) {
+                Image(systemName: "stopwatch")
+                    .font(.system(size: iconSize, weight: .semibold))
+                    .foregroundColor(GlassPalette.primaryLabel)
+                Text(String(format: "%.1f×", gauge.speedup_multiple))
+                    .font(.system(size: compact ? 8.0 : 8.5, weight: .semibold, design: .rounded).monospacedDigit())
+                    .foregroundColor(GlassPalette.secondaryLabel)
+            }
+        }
+        .frame(width: size, height: size)
+    }
+
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 12) {
-                // 240° Automotive / Apple Watch Style Arc Time Gauge
-                ZStack {
-                    Circle()
-                        .trim(from: 0.16, to: 0.84)
-                        .stroke(
-                            GlassPalette.recessedChannelFill(colorScheme),
-                            style: StrokeStyle(lineWidth: 5.5, lineCap: .round)
-                        )
-                        .rotationEffect(.degrees(90))
+            Group {
+                if compact {
+                    VStack(alignment: .leading, spacing: 6.5) {
+                        HStack(spacing: 4) {
+                            Text("节省排查时间表盘")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(GlassPalette.secondaryLabel)
+                                .lineLimit(1)
+                            Spacer(minLength: 2)
+                            Text("目标 \(gauge.next_milestone_formatted)")
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundColor(GlassPalette.tertiaryLabel)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
+                        }
 
-                    Circle()
-                        .trim(from: 0.16, to: 0.16 + 0.68 * clampedFill)
-                        .stroke(
-                            LinearGradient(
-                                colors: colorScheme == .dark
-                                    ? [Color.white.opacity(0.55), Color.white]
-                                    : [Color.black.opacity(0.45), Color.black.opacity(0.88)],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            ),
-                            style: StrokeStyle(lineWidth: 5.5, lineCap: .round)
-                        )
-                        .rotationEffect(.degrees(90))
-                        .animation(.spring(response: 0.5, dampingFraction: 0.8), value: clampedFill)
+                        HStack(spacing: 9.5) {
+                            arcDial(size: 42, lineWidth: 5.0, iconSize: 12.0)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(heroValueText)
+                                    .font(.system(size: 19, weight: .bold, design: .rounded).monospacedDigit())
+                                    .foregroundColor(GlassPalette.primaryLabel)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                                Text(heroSubtitleText)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundColor(GlassPalette.secondaryLabel)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
+                            Spacer(minLength: 0)
+                        }
 
-                    VStack(spacing: 0.5) {
-                        Image(systemName: "stopwatch")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(GlassPalette.primaryLabel)
-                        Text(String(format: "%.1f×", gauge.speedup_multiple))
-                            .font(.system(size: 8.5, weight: .semibold, design: .rounded).monospacedDigit())
-                            .foregroundColor(GlassPalette.secondaryLabel)
+                        HStack(spacing: 4.5) {
+                            gaugeMicroPill(todayPillText)
+                            gaugeMicroPill("原需 ~\(gauge.total_baseline_formatted)")
+                            Spacer(minLength: 0)
+                        }
                     }
-                }
-                .frame(width: 48, height: 48)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10.5)
+                    .padding(.vertical, 9.5)
+                } else {
+                    HStack(spacing: 12) {
+                        arcDial(size: 48, lineWidth: 5.5, iconSize: 13)
 
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 5) {
-                        Text("经验复用节省排查时间表盘")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundColor(GlassPalette.secondaryLabel)
-                        Spacer()
-                        Text("目标 \(gauge.next_milestone_formatted)")
-                            .font(.system(size: 9.5, design: .monospaced))
-                            .foregroundColor(GlassPalette.tertiaryLabel)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
-                    }
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 5) {
+                                Text("经验复用节省排查时间表盘")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(GlassPalette.secondaryLabel)
+                                Spacer()
+                                Text("目标 \(gauge.next_milestone_formatted)")
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundColor(GlassPalette.tertiaryLabel)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
+                            }
 
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(heroValueText)
-                            .font(.system(size: 20, weight: .bold, design: .rounded).monospacedDigit())
-                            .foregroundColor(GlassPalette.primaryLabel)
-                        Text(heroSubtitleText)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundColor(GlassPalette.secondaryLabel)
-                        Spacer()
-                    }
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text(heroValueText)
+                                    .font(.system(size: 20, weight: .bold, design: .rounded).monospacedDigit())
+                                    .foregroundColor(GlassPalette.primaryLabel)
+                                Text(heroSubtitleText)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(GlassPalette.secondaryLabel)
+                                Spacer()
+                            }
 
-                    HStack(spacing: 5.5) {
-                        gaugeMicroPill(todayPillText)
-                        gaugeMicroPill("原需 ~\(gauge.total_baseline_formatted)")
-                        gaugeMicroPill(String(format: "提速 %.1f× · %d次", gauge.speedup_multiple, gauge.compared))
+                            HStack(spacing: 5.5) {
+                                gaugeMicroPill(todayPillText)
+                                gaugeMicroPill("原需 ~\(gauge.total_baseline_formatted)")
+                                gaugeMicroPill(String(format: "提速 %.1f× · %d次", gauge.speedup_multiple, gauge.compared))
+                            }
+                        }
                     }
+                    .padding(.horizontal, 11.5)
+                    .padding(.vertical, 9.5)
                 }
             }
-            .padding(.horizontal, 11.5)
-            .padding(.vertical, 9.5)
             .liquidDroplet(cornerRadius: 16, emphasized: isHovering, activeRim: true)
             .scaleEffect(isHovering ? 1.012 : 1.0)
             .animation(.easeOut(duration: 0.14), value: isHovering)
@@ -1546,9 +1656,11 @@ struct TimeGasGaugeCard: View {
 
     private func gaugeMicroPill(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 9.5, weight: .medium, design: .rounded).monospacedDigit())
+            .font(.system(size: compact ? 9.2 : 9.5, weight: .medium, design: .rounded).monospacedDigit())
             .foregroundColor(GlassPalette.secondaryLabel)
-            .padding(.horizontal, 6.5)
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+            .padding(.horizontal, compact ? 5.5 : 6.5)
             .padding(.vertical, 1.5)
             .background(
                 Capsule()
@@ -2993,11 +3105,13 @@ struct DashboardPopoverView: View {
                 headerSection
                 if let snap = vm.snapshot {
                     frequentKnowledgeSection(snap)
-                    VStack(spacing: 8) {
-                        TokenGasGaugeCard(gauge: snap.gas_gauge, action: { vm.openHitsBreakdown() })
-                        if let tg = snap.time_gauge {
-                            TimeGasGaugeCard(gauge: tg, action: { vm.showList(.time) })
+                    if let tg = snap.time_gauge {
+                        HStack(spacing: 8) {
+                            TokenGasGaugeCard(gauge: snap.gas_gauge, compact: true, action: { vm.openHitsBreakdown() })
+                            TimeGasGaugeCard(gauge: tg, compact: true, action: { vm.showList(.time) })
                         }
+                    } else {
+                        TokenGasGaugeCard(gauge: snap.gas_gauge, action: { vm.openHitsBreakdown() })
                     }
                     LiquidSegmentedBar(
                         selection: $vm.selectedTab,
