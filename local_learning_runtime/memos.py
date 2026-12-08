@@ -15,7 +15,8 @@ VERIFICATION_METHODS = ("source_symbol_contract", "test_case", "incident_fix")
 
 def validate_memo(store: Store, spec: Dict[str, Any]) -> None:
     object_fields(spec, {"schema", "id", "workspace", "kind", "title",
-                         "when", "rule", "trap", "verification"}, {"tags", "acquisition_tokens"})
+                         "when", "rule", "trap", "verification"},
+                  {"tags", "precedents", "acquisition_tokens"})
     require(spec["schema"] == "llr.memo.v1", "Unknown memo schema")
     identifier(spec["id"], "Memo ID")
     store.workspace(spec["workspace"])
@@ -34,6 +35,15 @@ def validate_memo(store: Store, spec: Dict[str, Any]) -> None:
         require(isinstance(tags, list) and len(tags) <= 16
                 and all(isinstance(t, str) and 0 < len(t.strip()) <= 64 for t in tags),
                 "Memo tags must be up to 16 bounded strings")
+    if "precedents" in spec:
+        precedents = spec["precedents"]
+        require(isinstance(precedents, list) and len(precedents) <= 8,
+                "Memo precedents must be up to 8 precedent anchor objects")
+        for prec in precedents:
+            object_fields(prec, {"role", "path", "sha256"}, {"symbols"})
+            require(isinstance(prec["role"], str) and 0 < len(prec["role"].strip()) <= 120,
+                    "Precedent role must be 1-120 non-whitespace characters")
+            validate_anchor({k: v for k, v in prec.items() if k != "role"})
     if "acquisition_tokens" in spec:
         acq = spec["acquisition_tokens"]
         require(type(acq) is int and 1 <= acq <= 10_000_000,
@@ -59,8 +69,17 @@ def verify_memo_spec(store: Store, spec: Dict[str, Any],
     root = Path(scope["root"])
     results = [verify_anchor(root, anchor, require_exact=require_exact)
                for anchor in spec["verification"]["anchors"]]
-    drift = [item["path"] for item in results if item["status"] == "SOFT_DRIFT"]
-    return {"verdict": "PASS", "anchors": results, "anchor_drift": drift}
+    precedent_results = [
+        verify_anchor(root, {k: v for k, v in prec.items() if k != "role"},
+                      require_exact=require_exact)
+        for prec in spec.get("precedents", [])
+    ]
+    drift = list(dict.fromkeys(
+        item["path"] for item in (results + precedent_results)
+        if item["status"] == "SOFT_DRIFT"
+    ))
+    return {"verdict": "PASS", "anchors": results,
+            "precedents": precedent_results, "anchor_drift": drift}
 
 
 def get_memo(store: Store, workspace: str, memo_id: str) -> Dict[str, Any]:

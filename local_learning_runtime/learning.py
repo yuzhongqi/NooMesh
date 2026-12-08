@@ -543,10 +543,13 @@ def search(store: Store, cwd: Path, query: str, session: str,
                 continue
             spec = json.loads(row["body"])
             symbol_text = " ".join(
-                sym for anchor_item in spec["verification"]["anchors"]
+                sym for anchor_item in (
+                    spec["verification"]["anchors"] + spec.get("precedents", [])
+                )
                 for sym in anchor_item.get("symbols", []))
+            prec_role_text = " ".join(p["role"] for p in spec.get("precedents", []))
             tag_text = " ".join(spec.get("tags", []))
-            header_str = " ".join((row["id"], spec["title"], tag_text, symbol_text))
+            header_str = " ".join((row["id"], spec["title"], tag_text, symbol_text, prec_role_text))
             score = relevance_score(
                 terms,
                 tokenize(" ".join((header_str, spec["when"], spec["rule"], spec["trap"]))),
@@ -582,6 +585,11 @@ def search(store: Store, cwd: Path, query: str, session: str,
                 "memory": _compact_memory(assess_memory(store, ws_item, "memo", row["id"])),
                 "reuse": reuse, "reason": reason,
             }
+            if spec.get("precedents"):
+                memo_card["precedents"] = [
+                    {"role": p["role"], "path": p["path"], "symbols": p.get("symbols", [])}
+                    for p in spec["precedents"]
+                ]
             if ws_item != workspace:
                 memo_card["workspace"] = ws_item
             if drift:
