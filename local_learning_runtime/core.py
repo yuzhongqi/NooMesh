@@ -368,14 +368,31 @@ class Store:
                 session TEXT PRIMARY KEY,
                 epoch INTEGER NOT NULL DEFAULT 0,
                 pending_prompt TEXT NOT NULL DEFAULT '',
-                updated_at TEXT NOT NULL);
+                updated_at TEXT NOT NULL,
+                tool_seq INTEGER NOT NULL DEFAULT 0,
+                porting_state TEXT NOT NULL DEFAULT 'NONE',
+                porting_refs TEXT NOT NULL DEFAULT '[]');
             CREATE TABLE IF NOT EXISTS session_injected_memos (
                 session TEXT NOT NULL,
                 epoch INTEGER NOT NULL,
                 workspace TEXT NOT NULL,
                 memo_id TEXT NOT NULL,
                 injected_at TEXT NOT NULL,
+                tool_seq INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(session, epoch, workspace, memo_id));
+            CREATE TABLE IF NOT EXISTS session_viewed_paths (
+                session TEXT NOT NULL,
+                epoch INTEGER NOT NULL,
+                norm_path TEXT NOT NULL,
+                viewed_at TEXT NOT NULL,
+                PRIMARY KEY(session, epoch, norm_path));
+            CREATE TABLE IF NOT EXISTS porting_plans (
+                session TEXT NOT NULL,
+                epoch INTEGER NOT NULL,
+                workspace TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(session, epoch));
         """)
         trace_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(tool_traces)")}
         if "detail" not in trace_cols:
@@ -384,6 +401,19 @@ class Store:
         live_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(live_sessions)")}
         if "display_title" not in live_cols:
             self.db.execute("ALTER TABLE live_sessions ADD COLUMN display_title TEXT NOT NULL DEFAULT ''")
+            self.db.commit()
+        epoch_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(session_epoch_state)")}
+        for col_name, col_ddl in (
+            ("tool_seq", "INTEGER NOT NULL DEFAULT 0"),
+            ("porting_state", "TEXT NOT NULL DEFAULT 'NONE'"),
+            ("porting_refs", "TEXT NOT NULL DEFAULT '[]'"),
+        ):
+            if col_name not in epoch_cols:
+                self.db.execute(f"ALTER TABLE session_epoch_state ADD COLUMN {col_name} {col_ddl}")
+                self.db.commit()
+        inj_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(session_injected_memos)")}
+        if "tool_seq" not in inj_cols:
+            self.db.execute("ALTER TABLE session_injected_memos ADD COLUMN tool_seq INTEGER NOT NULL DEFAULT 0")
             self.db.commit()
 
     def close(self) -> None:

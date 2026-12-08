@@ -42,7 +42,9 @@ from .relay import (cancel_interactive_run, configure_relay, poll_interactive_ru
 from .solutions import propose_solution, execute_solution, route, invalidate_solution
 from .context import packet, define_theme, refresh_context
 from .missions import create_mission, mission_status, control, tick
+from .porting import submit_porting_plan
 from .preferences import save_preference
+from .structural_gates import audit_diff
 from .lifecycle import configure as configure_memory, assess as memory_health, maintenance
 
 
@@ -477,6 +479,16 @@ def parser() -> argparse.ArgumentParser:
     unlock = commands.add_parser("unlock-device")
     unlock.add_argument("device")
     unlock.add_argument("--approve", action="store_true")
+    pplan = commands.add_parser("porting-plan")
+    pplan.add_argument("spec")
+    pplan.add_argument("--cwd", type=Path, default=Path.cwd())
+    pplan.add_argument("--session", required=True)
+    pplan.add_argument("--platform", choices=["android", "ios"])
+    adiff = commands.add_parser("audit-diff")
+    adiff.add_argument("--cwd", type=Path, default=Path.cwd())
+    adiff.add_argument("--session", default="audit")
+    adiff.add_argument("--base-ref")
+    adiff.add_argument("--platform", choices=["android", "ios"])
     return result
 
 
@@ -698,6 +710,16 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
         return store.propose(read_json(args.spec))
     if args.command == "verify":
         return store.verify(store.candidate(args.candidate))
+    if args.command == "porting-plan":
+        doc = read_json(args.spec)
+        return submit_porting_plan(
+            store, args.cwd, args.session,
+            doc["black_box_behaviors"], doc["local_precedents"], doc["stack_plan"],
+            args.platform,
+        )
+    if args.command == "audit-diff":
+        return audit_diff(store, args.cwd, session=args.session,
+                          base_ref=args.base_ref, platform=args.platform)
     if args.command == "accept":
         revision = None if args.expected_revision == "none" else args.expected_revision
         return store.accept(args.candidate, args.expected_version, revision, args.approve)

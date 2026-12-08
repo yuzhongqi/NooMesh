@@ -14,6 +14,8 @@ from .dream import dream_pass
 from .relay import send_interactive_relay, wait_for_interactive_run
 from .solutions import route, execute_solution
 from .lifecycle import maintenance
+from .porting import submit_porting_plan
+from .structural_gates import audit_diff
 from . import __version__
 
 TOOLS = [
@@ -85,6 +87,49 @@ TOOLS = [
      "description": "Explain task capture, validation, publication and missing evidence.",
      "inputSchema": {"type": "object", "properties": {"task_run": {"type": "string"}},
                      "additionalProperties": False}},
+    {"name": "local_learning_porting_plan",
+     "description": "Mandatory gate before editing production code on cross-platform alignment tasks (iOS/Web -> Android). "
+                    "Verifies that black_box_behaviors contain zero foreign source leaks, that each local_precedents file "
+                    "exists in the target workspace and was already read with `view`, and that stack_plan separates "
+                    "`prerequisite` ChangeGate branches from `feature` UX branches.",
+     "inputSchema": {"type": "object", "properties": {
+         "cwd": {"type": "string"},
+         "session": {"type": "string"},
+         "platform": {"type": "string", "enum": ["android", "ios"]},
+         "black_box_behaviors": {
+             "type": "array", "minItems": 1, "maxItems": 24,
+             "items": {"type": "object", "properties": {
+                 "trigger": {"type": "string"},
+                 "expected_behavior": {"type": "string"},
+                 "protocol_fields": {"type": "string"}},
+                 "required": ["trigger", "expected_behavior"], "additionalProperties": False}},
+         "local_precedents": {
+             "type": "array", "minItems": 1, "maxItems": 16,
+             "items": {"type": "object", "properties": {
+                 "capability": {"type": "string"},
+                 "path": {"type": "string"},
+                 "notes": {"type": "string"}},
+                 "required": ["capability", "path"], "additionalProperties": False}},
+         "stack_plan": {
+             "type": "array", "minItems": 1, "maxItems": 8,
+             "items": {"type": "object", "properties": {
+                 "concern": {"type": "string"},
+                 "kind": {"type": "string", "enum": ["prerequisite", "feature"]},
+                 "branch": {"type": "string"},
+                 "gate": {"type": "string"}},
+                 "required": ["concern", "kind", "branch", "gate"], "additionalProperties": False}}},
+         "required": ["cwd", "session", "black_box_behaviors", "local_precedents", "stack_plan"],
+         "additionalProperties": False}},
+    {"name": "local_learning_audit_diff",
+     "description": "Run zero-model deterministic structural gates over git diff and modified files before committing, "
+                    "pushing, or opening/updating a PR: checks single_gate_owner, composite_eligibility_bypass, "
+                    "state_reset_completeness, layer_purity_and_choke_point, and pr_scope_and_stack_split.",
+     "inputSchema": {"type": "object", "properties": {
+         "cwd": {"type": "string"},
+         "session": {"type": "string"},
+         "base_ref": {"type": "string"},
+         "platform": {"type": "string", "enum": ["android", "ios"]}},
+         "required": ["cwd"], "additionalProperties": False}},
     {"name": "local_learning_ask_choice",
      "description": "Send an interactive Adaptive Card with multiple-choice radio buttons and a "
                     "free-text reply box to the user's Microsoft Teams Workflows private chat, and "
@@ -144,6 +189,24 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
                                       time_episode=args.get("time_episode"))
         elif params["name"] == "local_learning_status":
             result = status(store, args.get("task_run"))
+        elif params["name"] == "local_learning_porting_plan":
+            result = submit_porting_plan(
+                store,
+                Path(args["cwd"]),
+                args["session"],
+                args["black_box_behaviors"],
+                args["local_precedents"],
+                args["stack_plan"],
+                args.get("platform"),
+            )
+        elif params["name"] == "local_learning_audit_diff":
+            result = audit_diff(
+                store,
+                Path(args["cwd"]),
+                session=args.get("session", "audit"),
+                base_ref=args.get("base_ref"),
+                platform=args.get("platform"),
+            )
         elif params["name"] == "local_learning_ask_choice":
             client_tag = str(args.get("client") or "Agent")[:24]
             sent = send_interactive_relay(

@@ -10,17 +10,26 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
 
 from .core import Store, RuntimeErrorBase, canonical, digest, now, require
-from .discovery import (discover, federated_workspaces, infer_platform,
+from .discovery import (_git_toplevel, discover, federated_workspaces, infer_platform,
                         infer_repo_platform, suggest_workspace_id)
 from .inbox import inbox_status, register_live_session
 from .learning import (LOW_SALIENCE_TERMS, begin_task, ingest, load_policy,
                        matching_theme_members, privacy_key, record_tool_trace,
                        relevance_score, search, status, tokenize)
 from .notifier import maybe_notify_turn_end, notifier_status
+from .porting import (EDIT_TOOLS, READ_TOOLS, build_porting_directive,
+                      collect_workspace_precedents, get_porting_state,
+                      infer_porting_intent, is_foreign_reference_source,
+                      is_target_production_source, record_viewed_paths,
+                      set_porting_state)
 from .privacy import sanitize
 from .relay import (cancel_interactive_run, maybe_start_codex_relay, relay_status,
                     set_codex_remote_turn, wait_for_interactive_run)
+from .structural_gates import audit_diff
 from .context import is_workspace_relevant, packet, session_index
+
+REINJECT_TOOL_SEQ_GAP = 40
+_GIT_GATE_CMD_RE = re.compile(r"\bgit\s+(?:commit|push)\b")
 
 
 def _record_receipt(store: Store, client: str, session: str, event: str,
@@ -49,31 +58,44 @@ def _record_receipt(store: Store, client: str, session: str, event: str,
 
 def _session_epoch(store: Store, session: str, pending_prompt: Optional[str] = None,
                    bump_epoch: bool = False, reset_epoch: bool = False,
-                   consume_prompt: bool = False) -> Tuple[int, str]:
+                   consume_prompt: bool = False,
+                   bump_tool_seq: bool = False) -> Tuple[int, str, int]:
     with store.transaction():
         row = store.db.execute(
-            "SELECT epoch, pending_prompt FROM session_epoch_state WHERE session=?",
+            "SELECT epoch, pending_prompt, tool_seq, porting_state, porting_refs "
+            "FROM session_epoch_state WHERE session=?",
             (session,),
         ).fetchone()
         epoch = int(row["epoch"]) if row is not None else 0
         stored_prompt = str(row["pending_prompt"]) if row is not None else ""
+        tool_seq = int(row["tool_seq"]) if row is not None else 0
+        porting_state = str(row["porting_state"]) if row is not None else "NONE"
+        porting_refs = str(row["porting_refs"]) if row is not None else "[]"
         if reset_epoch:
             epoch = epoch + 1 if row is not None else 0
             stored_prompt = ""
+            tool_seq = 0
+            porting_state = "NONE"
+            porting_refs = "[]"
         elif bump_epoch:
             epoch += 1
+            tool_seq = 0
+        if bump_tool_seq:
+            tool_seq += 1
         if pending_prompt is not None:
             stored_prompt = pending_prompt[:2000]
         returned_prompt = stored_prompt
         if consume_prompt and stored_prompt:
             stored_prompt = ""
         store.db.execute(
-            "INSERT INTO session_epoch_state (session, epoch, pending_prompt, updated_at) "
-            "VALUES (?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(session) DO UPDATE SET "
-            "epoch=excluded.epoch, pending_prompt=excluded.pending_prompt, updated_at=excluded.updated_at",
-            (session, epoch, stored_prompt),
+            "INSERT INTO session_epoch_state "
+            "(session, epoch, pending_prompt, updated_at, tool_seq, porting_state, porting_refs) "
+            "VALUES (?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),?,?,?) ON CONFLICT(session) DO UPDATE SET "
+            "epoch=excluded.epoch, pending_prompt=excluded.pending_prompt, updated_at=excluded.updated_at, "
+            "tool_seq=excluded.tool_seq, porting_state=excluded.porting_state, porting_refs=excluded.porting_refs",
+            (session, epoch, stored_prompt, tool_seq, porting_state, porting_refs),
         )
-    return epoch, returned_prompt
+    return epoch, returned_prompt, tool_seq
 
 
 def _extract_tool_paths(payload: Dict[str, Any], result_text: str) -> List[str]:
@@ -115,6 +137,25 @@ def _extract_tool_paths(payload: Dict[str, Any], result_text: str) -> List[str]:
     return deduped[:24]
 
 
+def _dirty_worktree_paths(cwd: Path) -> List[str]:
+    git_root = _git_toplevel(cwd)
+    if git_root is None:
+        return []
+    for args in (
+        ["git", "--no-pager", "diff", "--name-only", "HEAD"],
+        ["git", "--no-pager", "diff", "--name-only", "HEAD~1..HEAD"],
+    ):
+        try:
+            proc = subprocess.run(
+                args, cwd=str(git_root), capture_output=True, text=True, timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode == 0 and proc.stdout.strip():
+            return [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()][:24]
+    return []
+
+
 def _select_hook_guardrails(
     store: Store,
     session: str,
@@ -125,18 +166,20 @@ def _select_hook_guardrails(
     trigger: str,
     record_session_dedup: bool = True,
     budget: int = 6000,
+    current_tool_seq: int = 0,
+    force_reinject_anchored: bool = False,
 ) -> Optional[Dict[str, Any]]:
     from .memos import verify_memo_live
     from .lifecycle import record as record_usage
 
     scope_workspaces = federated_workspaces(store, primary_workspace)
     scope_set = set(scope_workspaces)
-    already_injected = set()
+    injected_seq_by_key: Dict[Tuple[str, str], int] = {}
     if record_session_dedup:
-        already_injected = {
-            (row["workspace"], row["memo_id"])
+        injected_seq_by_key = {
+            (row["workspace"], row["memo_id"]): int(row["tool_seq"] or 0)
             for row in store.db.execute(
-                "SELECT workspace, memo_id FROM session_injected_memos WHERE session=? AND epoch=?",
+                "SELECT workspace, memo_id, tool_seq FROM session_injected_memos WHERE session=? AND epoch=?",
                 (session, epoch),
             )
         }
@@ -174,10 +217,13 @@ def _select_hook_guardrails(
             (ws_id,),
         ):
             memo_id = row["id"]
-            if memo_id in seen_ids or (ws_id, memo_id) in already_injected:
+            if memo_id in seen_ids:
                 continue
             spec = json.loads(row["body"])
-            anchors = spec["verification"]["anchors"]
+            anchors = spec["verification"]["anchors"] + [
+                {k: v for k, v in p.items() if k != "role"}
+                for p in spec.get("precedents", [])
+            ]
             anchor_hit = False
             symbol_hit = False
             for a in anchors:
@@ -191,6 +237,14 @@ def _select_hook_guardrails(
                     for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", sym):
                         if tok.lower() + ".kt" in touched_basenames or tok.lower() + ".swift" in touched_basenames:
                             symbol_hit = True
+            prev_seq = injected_seq_by_key.get((ws_id, memo_id))
+            if prev_seq is not None:
+                seq_gap = current_tool_seq - prev_seq
+                can_reinject = (anchor_hit or symbol_hit) and (
+                    force_reinject_anchored or seq_gap >= REINJECT_TOOL_SEQ_GAP
+                )
+                if not can_reinject:
+                    continue
             symbol_text = " ".join(sym for a in anchors for sym in a.get("symbols", []))
             tag_text = " ".join(spec.get("tags", []))
             header_str = " ".join((memo_id, spec["title"], tag_text, symbol_text))
@@ -218,19 +272,25 @@ def _select_hook_guardrails(
             except (RuntimeErrorBase, OSError, ValueError):
                 continue
             seen_ids.add(memo_id)
+            card_obj: Dict[str, Any] = {
+                "id": memo_id,
+                "kind": spec["kind"],
+                "title": spec["title"],
+                "rule": spec["rule"],
+                "trap": spec["trap"],
+                "reuse": reuse,
+            }
+            if spec.get("precedents"):
+                card_obj["precedents"] = [
+                    {"role": p["role"], "path": p["path"]}
+                    for p in spec["precedents"][:4]
+                ]
             scored.append((
                 -total,
                 memo_id,
                 ws_id,
                 row["version"],
-                {
-                    "id": memo_id,
-                    "kind": spec["kind"],
-                    "title": spec["title"],
-                    "rule": spec["rule"],
-                    "trap": spec["trap"],
-                    "reuse": reuse,
-                },
+                card_obj,
             ))
     if not scored:
         return None
@@ -259,12 +319,16 @@ def _select_hook_guardrails(
         for ws_id, memo_id, ver_num in chosen_meta:
             if record_session_dedup:
                 store.db.execute(
-                    "INSERT OR IGNORE INTO session_injected_memos VALUES (?,?,?,?,?)",
-                    (session, epoch, ws_id, memo_id, ts),
+                    "INSERT INTO session_injected_memos "
+                    "(session, epoch, workspace, memo_id, injected_at, tool_seq) "
+                    "VALUES (?,?,?,?,?,?) "
+                    "ON CONFLICT(session,epoch,workspace,memo_id) DO UPDATE SET "
+                    "injected_at=excluded.injected_at, tool_seq=excluded.tool_seq",
+                    (session, epoch, ws_id, memo_id, ts, current_tool_seq),
                 )
             record_usage(
                 store, ws_id, "memo", memo_id, ver_num, "retrieved", session,
-                "hook_inject:" + digest(canonical([trigger, session, epoch, ws_id, memo_id]).encode())[:24],
+                "hook_inject:" + digest(canonical([trigger, session, epoch, ws_id, memo_id, current_tool_seq]).encode())[:24],
                 occurred_at=ts,
             )
     return envelope
@@ -278,7 +342,7 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
     require(isinstance(session, str) and isinstance(cwd, str),
             "Client did not supply stable session ID/cwd; event not recorded")
     if event == "preCompact":
-        new_epoch, _ = _session_epoch(store, session, bump_epoch=True)
+        new_epoch, _, _ = _session_epoch(store, session, bump_epoch=True)
         _record_receipt(store, client, session, event, None, payload, False,
                         gated=f"epoch:{new_epoch}")
         return {}
@@ -308,15 +372,38 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
         set_codex_remote_turn(store, session, False)
         cancel_interactive_run(store, session=session)
     context = None
-    inferred = infer_platform(prompt_text) if (
-        prompt_text.strip() and event in ("sessionStart", "subagentStart", "userPromptSubmitted")) else None
+    previous_ws_row = store.db.execute(
+        "SELECT workspace FROM task_runs WHERE session=? ORDER BY updated_at DESC LIMIT 1",
+        (session,),
+    ).fetchone()
+    sticky_ws = previous_ws_row[0] if previous_ws_row and previous_ws_row[0] else None
+    sticky_plat = None
+    if sticky_ws:
+        try:
+            sticky_plat = store.workspace(sticky_ws)["platform"]
+        except RuntimeErrorBase:
+            sticky_plat = None
+    registered_plats = [
+        r["platform"] for r in store.db.execute("SELECT DISTINCT platform FROM workspaces")
+    ]
+    port_info = (
+        infer_porting_intent(prompt_text, sticky_platform=sticky_plat,
+                             registered_platforms=registered_plats)
+        if (prompt_text.strip() and event in ("sessionStart", "subagentStart", "userPromptSubmitted"))
+        else {"is_porting": False, "target_platform": None, "reference_platforms": []}
+    )
+    inferred = (
+        port_info["target_platform"] if port_info["is_porting"]
+        else (infer_platform(prompt_text) if (
+            prompt_text.strip() and event in ("sessionStart", "subagentStart", "userPromptSubmitted")
+        ) else None)
+    )
     found = discover(store, Path(cwd), session, inferred)
-    if found["status"] != "DISCOVERED" and event not in ("sessionStart", "userPromptSubmitted"):
-        # Turn-ending / subagent / tool hooks fall back to the session's last authenticated discovery.
-        previous = store.db.execute("SELECT workspace FROM task_runs WHERE session=? "
-                                    "ORDER BY updated_at DESC LIMIT 1", (session,)).fetchone()
-        if previous and previous[0]:
-            found = discover(store, Path(cwd), session, store.workspace(previous[0])["platform"])
+    if found["status"] != "DISCOVERED" and sticky_plat is not None:
+        # Active sessions keep their bound target workspace across cross-platform porting prompts,
+        # short follow-ups ("1，2都改"), subagents, and tool/stop events.
+        if event != "sessionStart" and (inferred is None or port_info["is_porting"]):
+            found = discover(store, Path(cwd), session, sticky_plat)
     if found["status"] != "DISCOVERED":
         if found["status"] == "AMBIGUOUS" and event in ("sessionStart", "userPromptSubmitted"):
             candidates = found.get("candidates", [])
@@ -352,6 +439,7 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
     workspace = found["workspace"]
     load_policy(store, workspace)
     if (event in ("sessionStart", "userPromptSubmitted") and found.get("via_alias")
+            and sticky_ws is None and not port_info["is_porting"]
             and not is_workspace_relevant(store, workspace, found["platform"], prompt_text)):
         _record_receipt(store, client, session, event, workspace, payload, False,
                         "alias_irrelevant", prompt_text)
@@ -361,21 +449,45 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
             _session_epoch(store, session, reset_epoch=True)
         context = session_index(store, Path(cwd), prompt_text, session, budget=1024)
     if event == "subagentStart":
-        epoch, _ = _session_epoch(store, session)
+        epoch, _, cur_seq = _session_epoch(store, session)
         sub_session = f"{session}:subagent:{payload.get('timestamp', '')}"[:120]
+        dirty_paths = _dirty_worktree_paths(Path(cwd))
         context = _select_hook_guardrails(
             store,
             session=sub_session,
             epoch=epoch,
             primary_workspace=workspace,
             query_text=prompt_text,
-            touched_paths=[],
+            touched_paths=dirty_paths,
             trigger="subagentStart",
             record_session_dedup=False,
             budget=6000,
+            current_tool_seq=cur_seq,
         )
+        if dirty_paths:
+            try:
+                diff_report = audit_diff(store, Path(cwd), session=session)
+            except Exception:
+                diff_report = None
+            if diff_report and diff_report.get("violations"):
+                if context is None:
+                    context = {
+                        "schema": "llr.guardrails.v1",
+                        "trigger": "subagentStart",
+                        "workspace": workspace,
+                        "epoch": epoch,
+                        "memos": [],
+                    }
+                context["structural_audit"] = {
+                    "verdict": diff_report["verdict"],
+                    "violations": diff_report["violations"][:8],
+                }
     if event == "userPromptSubmitted" and isinstance(prompt, str):
-        _session_epoch(store, session, pending_prompt=prompt_text)
+        epoch, _, _ = _session_epoch(store, session, pending_prompt=prompt_text)
+        if port_info["is_porting"]:
+            cur_ep, cur_pstate, _ = get_porting_state(store, session)
+            if cur_pstate != "PLANNED":
+                set_porting_state(store, session, "NEEDS_PLAN", port_info["reference_platforms"])
         title, _ = sanitize(prompt[:2000], privacy_key(store))
         task = "turn-" + digest(canonical([session, payload.get("turn_id"),
                                            payload.get("timestamp"), prompt]).encode())[:24]
@@ -403,7 +515,11 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
                             (str, int, bool) else canonical(value)) for key, value in result["result"].items())
                         return {"decision": "block", "reason": "Solved locally · 已在本地完成\n" + readable,
                                 "systemMessage": "Local solution completed; no model request required."}
-        if client == "codex-hooks":
+        if port_info["is_porting"]:
+            context = build_porting_directive(
+                store, workspace, port_info["reference_platforms"], epoch
+            )
+        elif client == "codex-hooks":
             context = packet(store, Path(cwd), prompt_text, session, level=2, budget=2000)
         else:
             context = None
@@ -416,10 +532,68 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
         if not isinstance(raw_result, dict):
             raw_result = {"resultType": "unknown"}
         raw_text = raw_result.get("textResultForLlm", raw_result.get("text_result_for_llm", ""))
+        raw_args = payload.get("toolArgs") if "toolArgs" in payload else payload.get("tool_input")
+        if isinstance(raw_args, str):
+            try:
+                raw_args = json.loads(raw_args)
+            except ValueError:
+                raw_args = {}
+        cmd_str = str(raw_args.get("command", "")) if isinstance(raw_args, dict) else ""
+        is_git_or_pr_stage = bool(
+            (tool_name in ("bash", "run_in_terminal") and _GIT_GATE_CMD_RE.search(cmd_str))
+            or any(k in str(tool_name) for k in ("pull_request_write", "create_pull_request"))
+        )
+        epoch, pending_turn_prompt, cur_seq = _session_epoch(
+            store, session, consume_prompt=False, bump_tool_seq=True
+        )
+        touched_paths = _extract_tool_paths(payload, raw_text if isinstance(raw_text, str) else "")
+        if tool_name in READ_TOOLS and touched_paths:
+            record_viewed_paths(store, session, epoch, touched_paths)
+
+        _, pstate, prefs = get_porting_state(store, session)
+        target_plat = store.workspace(workspace)["platform"]
+        scope_roots = [Path(store.workspace(ws)["root"]).resolve() for ws in federated_workspaces(store, workspace)]
+
+        porting_alert: Optional[Dict[str, Any]] = None
+        if pstate == "NEEDS_PLAN" and "local_learning_porting_plan" not in str(tool_name):
+            foreign_reads = [
+                p for p in touched_paths
+                if tool_name in READ_TOOLS and is_foreign_reference_source(p, target_plat, prefs)
+            ]
+            prod_edits = [
+                p for p in touched_paths
+                if tool_name in EDIT_TOOLS and is_target_production_source(p, scope_roots)
+            ]
+            if prod_edits:
+                porting_alert = {
+                    "schema": "llr.porting_violation.v1",
+                    "violation": "UNPLANNED_PORTING_EDIT",
+                    "workspace": workspace,
+                    "edited_paths": prod_edits[:6],
+                    "required_action": (
+                        "STOP editing production code before completing the 3-step cross-platform gate: "
+                        "(1) extract a code-free Black-Box Behavior Table via a read-only `explore` subagent, "
+                        "(2) `view` the matching local target-repo precedent files below, and "
+                        "(3) call `local_learning_porting_plan` separating `prerequisite` ChangeGate PRs from `feature` UX."
+                    ),
+                    "precedent_catalog": collect_workspace_precedents(store, workspace)[:10],
+                }
+            elif foreign_reads:
+                porting_alert = {
+                    "schema": "llr.porting_violation.v1",
+                    "violation": "DIRECT_FOREIGN_SOURCE_READ",
+                    "workspace": workspace,
+                    "foreign_paths": foreign_reads[:6],
+                    "required_action": (
+                        "Do NOT read foreign platform source files (*.swift / ios/ / 1JS) directly in the main coding agent. "
+                        "Delegate foreign code inspection to a read-only `explore` subagent returning ONLY a code-free "
+                        "Black-Box Behavior & Protocol Table, then `view` local Android precedents and call `local_learning_porting_plan`."
+                    ),
+                    "precedent_catalog": collect_workspace_precedents(store, workspace)[:10],
+                }
+
         if client == "copilot":
-            epoch, pending_turn_prompt = _session_epoch(store, session, consume_prompt=True)
-            touched_paths = _extract_tool_paths(payload, raw_text if isinstance(raw_text, str) else "")
-            if pending_turn_prompt or touched_paths:
+            if pending_turn_prompt or touched_paths or is_git_or_pr_stage:
                 context = _select_hook_guardrails(
                     store,
                     session=session,
@@ -430,7 +604,28 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
                     trigger="postToolUse",
                     record_session_dedup=True,
                     budget=6000,
+                    current_tool_seq=cur_seq,
+                    force_reinject_anchored=is_git_or_pr_stage,
                 )
+                if context is not None and pending_turn_prompt:
+                    _session_epoch(store, session, consume_prompt=True)
+
+        if porting_alert is not None:
+            if context is None:
+                context = porting_alert
+            else:
+                context["porting_violation"] = porting_alert
+
+        if is_git_or_pr_stage:
+            try:
+                diff_audit = audit_diff(store, Path(cwd), session=session)
+            except Exception:
+                diff_audit = None
+            if diff_audit and diff_audit.get("violations"):
+                if context is None:
+                    context = diff_audit
+                else:
+                    context["structural_audit"] = diff_audit
         if task_row is not None and "local_learning_validate" not in tool_name:
             result = raw_result
             result_type = result.get("resultType", result.get("result_type", "unknown"))
