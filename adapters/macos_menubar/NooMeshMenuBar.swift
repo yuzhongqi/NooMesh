@@ -532,6 +532,7 @@ final class DashboardViewModel: ObservableObject {
     @Published var hitsReport: HitsBreakdownReport? = nil
     @Published var isLoadingHits: Bool = false
     @Published var hitsError: String? = nil
+    @Published var panelHeight: CGFloat = DashboardPanelMetrics.preferredHeight
 
     let cli: RuntimeCLI
     var onStatusBarChange: ((MenuBarSnapshot?) -> Void)?
@@ -2971,7 +2972,7 @@ struct DashboardPopoverView: View {
             footerSection
         }
         .padding(15)
-        .frame(width: 426, height: 612)
+        .frame(width: DashboardPanelMetrics.width, height: vm.panelHeight)
         .background(Color.clear)
     }
 
@@ -3054,6 +3055,7 @@ struct DashboardPopoverView: View {
                         }
                         .padding(.vertical, 2)
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     Spacer()
                     ProgressView("正在读取本地知识库…")
@@ -3277,6 +3279,22 @@ struct DashboardPopoverView: View {
 
 // MARK: - Floating Liquid Glass Panel & AppKit Status Bar Controller
 
+enum DashboardPanelMetrics {
+    static let width: CGFloat = 426
+    static let preferredHeight: CGFloat = 880
+    static let minHeight: CGFloat = 480
+    static let topGap: CGFloat = 6
+    static let screenMargin: CGFloat = 8
+
+    static func resolvedHeight(anchorMinY: CGFloat, visibleFrame: NSRect) -> CGFloat {
+        let maxAvailable = floor(anchorMinY - visibleFrame.minY - topGap - screenMargin)
+        guard maxAvailable >= minHeight else {
+            return max(minHeight, min(preferredHeight, floor(visibleFrame.height - screenMargin * 2)))
+        }
+        return min(preferredHeight, maxAvailable)
+    }
+}
+
 final class FloatingGlassPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -3284,7 +3302,6 @@ final class FloatingGlassPanel: NSPanel {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private let panelSize = NSSize(width: 426, height: 612)
     private var statusItem: NSStatusItem!
     private var panel: FloatingGlassPanel!
     private var viewModel: DashboardViewModel!
@@ -3318,7 +3335,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func buildFloatingGlassPanel() {
-        let rect = NSRect(origin: .zero, size: panelSize)
+        let initialSize = NSSize(width: DashboardPanelMetrics.width, height: viewModel.panelHeight)
+        let rect = NSRect(origin: .zero, size: initialSize)
         panel = FloatingGlassPanel(
             contentRect: rect,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -3334,6 +3352,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.delegate = self
 
         let hostingView = NSHostingView(rootView: DashboardPopoverView(vm: viewModel))
+        if #available(macOS 13.0, *) {
+            hostingView.sizingOptions = []
+        }
         hostingView.frame = rect
         hostingView.autoresizingMask = [.width, .height]
 
@@ -3357,6 +3378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         fallbackBlur.layer?.cornerRadius = 26
         fallbackBlur.layer?.cornerCurve = .continuous
         fallbackBlur.layer?.masksToBounds = true
+        fallbackBlur.autoresizingMask = [.width, .height]
         fallbackBlur.addSubview(hostingView)
         panel.contentView = fallbackBlur
     }
@@ -3391,11 +3413,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let screenFrame = (btnWindow.screen ?? NSScreen.main)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
-        var originX = round(btnScreenRect.midX - panelSize.width / 2.0)
-        originX = max(screenFrame.minX + 8, min(originX, screenFrame.maxX - panelSize.width - 8))
-        let originY = btnScreenRect.minY - panelSize.height - 6
+        let panelHeight = DashboardPanelMetrics.resolvedHeight(
+            anchorMinY: btnScreenRect.minY,
+            visibleFrame: screenFrame
+        )
+        if viewModel.panelHeight != panelHeight {
+            viewModel.panelHeight = panelHeight
+        }
+        var originX = round(btnScreenRect.midX - DashboardPanelMetrics.width / 2.0)
+        originX = max(
+            screenFrame.minX + DashboardPanelMetrics.screenMargin,
+            min(originX, screenFrame.maxX - DashboardPanelMetrics.width - DashboardPanelMetrics.screenMargin)
+        )
+        let originY = max(
+            screenFrame.minY + DashboardPanelMetrics.screenMargin,
+            btnScreenRect.minY - panelHeight - DashboardPanelMetrics.topGap
+        )
 
-        panel.setFrameOrigin(NSPoint(x: originX, y: originY))
+        panel.setFrame(
+            NSRect(x: originX, y: originY, width: DashboardPanelMetrics.width, height: panelHeight),
+            display: true
+        )
         panel.alphaValue = 0.0
         button.highlight(true)
         panel.makeKeyAndOrderFront(nil)
