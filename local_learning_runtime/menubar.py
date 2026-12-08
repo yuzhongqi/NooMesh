@@ -763,6 +763,10 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
     last_hit_ts = parsed(last_hit_at)
     just_hit = bool(last_hit_ts and (clock - last_hit_ts).total_seconds() <= 20)
 
+    relay_enabled = bool(relay_cfg.get("webhook_url") and relay_cfg.get("enabled", True))
+    inbox_enabled = bool(inbox_cfg.get("reader_url") and inbox_cfg.get("enabled", True))
+    notify_enabled = bool(notif_cfg.get("webhook_url") and notif_cfg.get("enabled", True))
+
     return {
         "schema": "llr.menubar.v1",
         "updated_at": clock.isoformat(),
@@ -774,8 +778,13 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
             "online": host_info["online"],
             "pid": host_info["pid"],
             "auto_dream": bool(policy.get("auto_dream_source", False)),
-            "teams_away_only": bool(relay_cfg.get("enabled") and relay_cfg.get("away_only")),
-            "teams_inbox": bool(inbox_cfg.get("enabled")),
+            "teams_away_only": bool(relay_enabled and relay_cfg.get("away_only")),
+            "teams_inbox": inbox_enabled,
+            "teams_relay": relay_enabled,
+            "teams_notify": notify_enabled,
+            "teams_connected": bool(relay_enabled or inbox_enabled or notify_enabled),
+            "teams_away_idle_seconds": int(relay_cfg.get("away_idle_seconds", 60)),
+            "teams_poll_seconds": int(inbox_cfg.get("poll_seconds", 8)),
         },
         "totals": {
             "today_hits": today_hits,

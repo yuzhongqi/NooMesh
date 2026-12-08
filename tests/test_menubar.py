@@ -1059,6 +1059,37 @@ class MenuBarDashboardTests(unittest.TestCase):
         self.assertEqual(rows[0]["active_ms"], 35_000)
         self.assertTrue(rows[0]["proof"].startswith("hook:"))
 
+    def test_host_snapshot_reports_teams_connected_and_disabled_states(self):
+        from local_learning_runtime.relay import configure_relay
+
+        host0 = menubar_snapshot(self.store)["host"]
+        self.assertFalse(host0["teams_connected"])
+        self.assertFalse(host0["teams_relay"])
+        self.assertFalse(host0["teams_inbox"])
+        self.assertFalse(host0["teams_notify"])
+
+        # Configure interactive relay (even with away_only=False, teams_connected must be True!)
+        configure_relay(
+            self.store,
+            approve=True,
+            webhook_url="https://example.api.powerplatform.com/powerautomate/automations/direct/workflows/abc/triggers/manual/paths/invoke",
+            environment_id="env-1",
+            flow_id="flow-1",
+            away_only=False,
+            away_idle_seconds=45,
+        )
+        host1 = menubar_snapshot(self.store)["host"]
+        self.assertTrue(host1["teams_connected"])
+        self.assertTrue(host1["teams_relay"])
+        self.assertFalse(host1["teams_away_only"])
+        self.assertEqual(host1["teams_away_idle_seconds"], 45)
+
+        # Disabling relay drops teams_connected back to False
+        configure_relay(self.store, approve=True, enabled=False)
+        host2 = menubar_snapshot(self.store)["host"]
+        self.assertFalse(host2["teams_connected"])
+        self.assertFalse(host2["teams_relay"])
+
 
 if __name__ == "__main__":
     unittest.main()
