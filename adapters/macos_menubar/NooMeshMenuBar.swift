@@ -13,6 +13,23 @@ struct HostStatusSnapshot: Decodable, Equatable {
     let auto_dream: Bool
     let teams_away_only: Bool
     let teams_inbox: Bool
+    let teams_relay: Bool?
+    let teams_notify: Bool?
+    let teams_connected: Bool?
+    let teams_away_idle_seconds: Int?
+    let teams_poll_seconds: Int?
+
+    var isTeamsConnected: Bool {
+        teams_connected ?? (teams_away_only || teams_inbox || (teams_relay ?? false) || (teams_notify ?? false))
+    }
+
+    var isRelayEnabled: Bool {
+        teams_relay ?? teams_away_only
+    }
+
+    var isNotifyEnabled: Bool {
+        teams_notify ?? false
+    }
 }
 
 struct TotalsSnapshot: Decodable, Equatable {
@@ -262,13 +279,14 @@ struct KnowledgeCatalog: Decodable {
 }
 
 enum DashboardList: Equatable {
-    case overview, hits, time, catalog(KnowledgeCategory)
+    case overview, hits, time, teams, catalog(KnowledgeCategory)
 
     var backTitle: String {
         switch self {
         case .overview: return "返回首页"
         case .hits: return "返回 24h 明细"
         case .time: return "返回时间明细"
+        case .teams: return "返回 Teams 接力"
         case .catalog(let kind): return "返回\(kind.title)"
         }
     }
@@ -950,6 +968,13 @@ final class DashboardViewModel: ObservableObject {
         showTemporaryToast("已复制，可以粘贴给 Agent；任务尚未执行")
     }
 
+    func copyText(_ text: String, toast: String) {
+        let board = NSPasteboard.general
+        board.clearContents()
+        board.setString(text, forType: .string)
+        showTemporaryToast(toast)
+    }
+
     func openSourceFile(_ fullPath: String) {
         let fileURL = URL(fileURLWithPath: fullPath)
         if let vscodeURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.microsoft.VSCode") {
@@ -1282,36 +1307,63 @@ extension View {
 
 struct ServiceStatusItem: View {
     @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovering = false
     let symbol: String?
     let dotColor: Color?
     let label: String
+    var action: (() -> Void)? = nil
 
-    var body: some View {
+    private var pillContent: some View {
         HStack(spacing: 4.5) {
             if let dot = dotColor {
                 Circle()
                     .fill(dot)
                     .frame(width: 6, height: 6)
                     .shadow(color: dot.opacity(0.55), radius: 3, x: 0, y: 0)
-            } else if let sym = symbol {
+            }
+            if let sym = symbol {
                 Image(systemName: sym)
                     .font(.system(size: 9.5, weight: .medium))
                     .foregroundColor(GlassPalette.secondaryLabel)
             }
             Text(label)
-                .font(.system(size: 10.5, weight: .regular))
-                .foregroundColor(GlassPalette.secondaryLabel)
+                .font(.system(size: 10.5, weight: action != nil && isHovering ? .medium : .regular))
+                .foregroundColor(action != nil && isHovering ? GlassPalette.primaryLabel : GlassPalette.secondaryLabel)
+            if action != nil {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 7.5, weight: .semibold))
+                    .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
+            }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 3.5)
         .background(
             Capsule()
-                .fill(GlassPalette.microCapsuleFill(colorScheme))
+                .fill(
+                    action != nil && isHovering
+                        ? (colorScheme == .dark ? Color.white.opacity(0.16) : Color.white.opacity(0.72))
+                        : GlassPalette.microCapsuleFill(colorScheme)
+                )
         )
         .overlay(
             Capsule()
-                .strokeBorder(GlassPalette.specularRimGradient(colorScheme), lineWidth: 0.65)
+                .strokeBorder(
+                    GlassPalette.specularRimGradient(colorScheme, active: action != nil && isHovering),
+                    lineWidth: 0.65
+                )
         )
+    }
+
+    var body: some View {
+        if let action = action {
+            Button(action: action) {
+                pillContent
+            }
+            .buttonStyle(.plain)
+            .onHover { isHovering = $0 }
+        } else {
+            pillContent
+        }
     }
 }
 
@@ -1319,84 +1371,136 @@ struct TokenGasGaugeCard: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var isHovering = false
     let gauge: GasGaugeSnapshot
+    var compact: Bool = false
     let action: () -> Void
 
     private var clampedFill: CGFloat {
         CGFloat(min(1.0, max(0.0, gauge.fill_ratio)))
     }
 
+    private func arcDial(size: CGFloat, lineWidth: CGFloat, iconSize: CGFloat) -> some View {
+        ZStack {
+            Circle()
+                .trim(from: 0.16, to: 0.84)
+                .stroke(
+                    GlassPalette.recessedChannelFill(colorScheme),
+                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                )
+                .rotationEffect(.degrees(90))
+
+            Circle()
+                .trim(from: 0.16, to: 0.16 + 0.68 * clampedFill)
+                .stroke(
+                    LinearGradient(
+                        colors: colorScheme == .dark
+                            ? [Color.white.opacity(0.55), Color.white]
+                            : [Color.black.opacity(0.45), Color.black.opacity(0.88)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    ),
+                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                )
+                .rotationEffect(.degrees(90))
+                .animation(.spring(response: 0.5, dampingFraction: 0.8), value: clampedFill)
+
+            VStack(spacing: 0.5) {
+                Image(systemName: "gauge.with.dots.needle.67percent")
+                    .font(.system(size: iconSize, weight: .semibold))
+                    .foregroundColor(GlassPalette.primaryLabel)
+                Text(String(format: "%.1f×", gauge.roi_multiple))
+                    .font(.system(size: compact ? 8.0 : 8.5, weight: .semibold, design: .rounded).monospacedDigit())
+                    .foregroundColor(GlassPalette.secondaryLabel)
+            }
+        }
+        .frame(width: size, height: size)
+    }
+
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 12) {
-                // 240° Automotive / Apple Watch Style Arc Gas Gauge
-                ZStack {
-                    Circle()
-                        .trim(from: 0.16, to: 0.84)
-                        .stroke(
-                            GlassPalette.recessedChannelFill(colorScheme),
-                            style: StrokeStyle(lineWidth: 5.5, lineCap: .round)
-                        )
-                        .rotationEffect(.degrees(90))
+            Group {
+                if compact {
+                    VStack(alignment: .leading, spacing: 6.5) {
+                        HStack(spacing: 4) {
+                            Text("节省 Token 表盘")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(GlassPalette.secondaryLabel)
+                                .lineLimit(1)
+                            Spacer(minLength: 2)
+                            Text("目标 \(gauge.next_milestone_formatted)")
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundColor(GlassPalette.tertiaryLabel)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
+                        }
 
-                    Circle()
-                        .trim(from: 0.16, to: 0.16 + 0.68 * clampedFill)
-                        .stroke(
-                            LinearGradient(
-                                colors: colorScheme == .dark
-                                    ? [Color.white.opacity(0.55), Color.white]
-                                    : [Color.black.opacity(0.45), Color.black.opacity(0.88)],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            ),
-                            style: StrokeStyle(lineWidth: 5.5, lineCap: .round)
-                        )
-                        .rotationEffect(.degrees(90))
-                        .animation(.spring(response: 0.5, dampingFraction: 0.8), value: clampedFill)
+                        HStack(spacing: 9.5) {
+                            arcDial(size: 42, lineWidth: 5.0, iconSize: 12.5)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("~\(gauge.total_saved_formatted)")
+                                    .font(.system(size: 19, weight: .bold, design: .rounded).monospacedDigit())
+                                    .foregroundColor(GlassPalette.primaryLabel)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                                Text(String(format: "累计净省 · 回报 %.1f×", gauge.roi_multiple))
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundColor(GlassPalette.secondaryLabel)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
+                            Spacer(minLength: 0)
+                        }
 
-                    VStack(spacing: 0.5) {
-                        Image(systemName: "gauge.with.dots.needle.67percent")
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundColor(GlassPalette.primaryLabel)
-                        Text(String(format: "%.1f×", gauge.roi_multiple))
-                            .font(.system(size: 8.5, weight: .semibold, design: .rounded).monospacedDigit())
-                            .foregroundColor(GlassPalette.secondaryLabel)
+                        HStack(spacing: 4.5) {
+                            gaugeMicroPill("24h +\(gauge.today_saved_formatted)")
+                            gaugeMicroPill("投入 ~\(gauge.reused_acquisition_formatted)")
+                            Spacer(minLength: 0)
+                        }
                     }
-                }
-                .frame(width: 48, height: 48)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10.5)
+                    .padding(.vertical, 9.5)
+                } else {
+                    HStack(spacing: 12) {
+                        arcDial(size: 48, lineWidth: 5.5, iconSize: 13.5)
 
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 5) {
-                        Text("经验复用节省 Token 表盘")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundColor(GlassPalette.secondaryLabel)
-                        Spacer()
-                        Text("目标 \(gauge.next_milestone_formatted)")
-                            .font(.system(size: 9.5, design: .monospaced))
-                            .foregroundColor(GlassPalette.tertiaryLabel)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
-                    }
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 5) {
+                                Text("经验复用节省 Token 表盘")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(GlassPalette.secondaryLabel)
+                                Spacer()
+                                Text("目标 \(gauge.next_milestone_formatted)")
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundColor(GlassPalette.tertiaryLabel)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
+                            }
 
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text("~\(gauge.total_saved_formatted)")
-                            .font(.system(size: 20, weight: .bold, design: .rounded).monospacedDigit())
-                            .foregroundColor(GlassPalette.primaryLabel)
-                        Text("Tokens 累计净省")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundColor(GlassPalette.secondaryLabel)
-                        Spacer()
-                    }
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text("~\(gauge.total_saved_formatted)")
+                                    .font(.system(size: 20, weight: .bold, design: .rounded).monospacedDigit())
+                                    .foregroundColor(GlassPalette.primaryLabel)
+                                Text("Tokens 累计净省")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(GlassPalette.secondaryLabel)
+                                Spacer()
+                            }
 
-                    HStack(spacing: 5.5) {
-                        gaugeMicroPill("24h 省 +\(gauge.today_saved_formatted)")
-                        gaugeMicroPill("获取投入 ~\(gauge.reused_acquisition_formatted)")
-                        gaugeMicroPill(String(format: "回报 %.1f×", gauge.roi_multiple))
+                            HStack(spacing: 5.5) {
+                                gaugeMicroPill("24h 省 +\(gauge.today_saved_formatted)")
+                                gaugeMicroPill("获取投入 ~\(gauge.reused_acquisition_formatted)")
+                                gaugeMicroPill(String(format: "回报 %.1f×", gauge.roi_multiple))
+                            }
+                        }
                     }
+                    .padding(.horizontal, 11.5)
+                    .padding(.vertical, 9.5)
                 }
             }
-            .padding(.horizontal, 11.5)
-            .padding(.vertical, 9.5)
             .liquidDroplet(cornerRadius: 16, emphasized: isHovering, activeRim: true)
             .scaleEffect(isHovering ? 1.012 : 1.0)
             .animation(.easeOut(duration: 0.14), value: isHovering)
@@ -1411,9 +1515,11 @@ struct TokenGasGaugeCard: View {
 
     private func gaugeMicroPill(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 9.5, weight: .medium, design: .rounded).monospacedDigit())
+            .font(.system(size: compact ? 9.2 : 9.5, weight: .medium, design: .rounded).monospacedDigit())
             .foregroundColor(GlassPalette.secondaryLabel)
-            .padding(.horizontal, 6.5)
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+            .padding(.horizontal, compact ? 5.5 : 6.5)
             .padding(.vertical, 1.5)
             .background(
                 Capsule()
@@ -1430,6 +1536,7 @@ struct TimeGasGaugeCard: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var isHovering = false
     let gauge: TimeGaugeSnapshot
+    var compact: Bool = false
     let action: () -> Void
 
     private var clampedFill: CGFloat {
@@ -1445,14 +1552,18 @@ struct TimeGasGaugeCard: View {
 
     private var heroSubtitleText: String {
         if gauge.compared == 0 {
-            return "排查耗时待命中结算"
+            return compact ? "待命中结算" : "排查耗时待命中结算"
+        }
+        if compact {
+            let prefix = gauge.total_net_ms >= 0 ? "累计净省" : "对比差额"
+            return "\(prefix) · \(gauge.compared)次"
         }
         return gauge.total_net_ms >= 0 ? "排查耗时累计净省" : "排查耗时对比差额"
     }
 
     private var todayPillText: String {
         if gauge.today_net_ms > 0 {
-            return "24h 省 +\(gauge.today_net_formatted)"
+            return compact ? "24h +\(gauge.today_net_formatted)" : "24h 省 +\(gauge.today_net_formatted)"
         }
         if gauge.today_net_ms < 0 {
             return "24h \(gauge.today_net_formatted)"
@@ -1460,78 +1571,129 @@ struct TimeGasGaugeCard: View {
         return "24h 0秒"
     }
 
+    private func arcDial(size: CGFloat, lineWidth: CGFloat, iconSize: CGFloat) -> some View {
+        ZStack {
+            Circle()
+                .trim(from: 0.16, to: 0.84)
+                .stroke(
+                    GlassPalette.recessedChannelFill(colorScheme),
+                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                )
+                .rotationEffect(.degrees(90))
+
+            Circle()
+                .trim(from: 0.16, to: 0.16 + 0.68 * clampedFill)
+                .stroke(
+                    LinearGradient(
+                        colors: colorScheme == .dark
+                            ? [Color.white.opacity(0.55), Color.white]
+                            : [Color.black.opacity(0.45), Color.black.opacity(0.88)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    ),
+                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                )
+                .rotationEffect(.degrees(90))
+                .animation(.spring(response: 0.5, dampingFraction: 0.8), value: clampedFill)
+
+            VStack(spacing: 0.5) {
+                Image(systemName: "stopwatch")
+                    .font(.system(size: iconSize, weight: .semibold))
+                    .foregroundColor(GlassPalette.primaryLabel)
+                Text(String(format: "%.1f×", gauge.speedup_multiple))
+                    .font(.system(size: compact ? 8.0 : 8.5, weight: .semibold, design: .rounded).monospacedDigit())
+                    .foregroundColor(GlassPalette.secondaryLabel)
+            }
+        }
+        .frame(width: size, height: size)
+    }
+
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 12) {
-                // 240° Automotive / Apple Watch Style Arc Time Gauge
-                ZStack {
-                    Circle()
-                        .trim(from: 0.16, to: 0.84)
-                        .stroke(
-                            GlassPalette.recessedChannelFill(colorScheme),
-                            style: StrokeStyle(lineWidth: 5.5, lineCap: .round)
-                        )
-                        .rotationEffect(.degrees(90))
+            Group {
+                if compact {
+                    VStack(alignment: .leading, spacing: 6.5) {
+                        HStack(spacing: 4) {
+                            Text("节省排查时间表盘")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(GlassPalette.secondaryLabel)
+                                .lineLimit(1)
+                            Spacer(minLength: 2)
+                            Text("目标 \(gauge.next_milestone_formatted)")
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundColor(GlassPalette.tertiaryLabel)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
+                        }
 
-                    Circle()
-                        .trim(from: 0.16, to: 0.16 + 0.68 * clampedFill)
-                        .stroke(
-                            LinearGradient(
-                                colors: colorScheme == .dark
-                                    ? [Color.white.opacity(0.55), Color.white]
-                                    : [Color.black.opacity(0.45), Color.black.opacity(0.88)],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            ),
-                            style: StrokeStyle(lineWidth: 5.5, lineCap: .round)
-                        )
-                        .rotationEffect(.degrees(90))
-                        .animation(.spring(response: 0.5, dampingFraction: 0.8), value: clampedFill)
+                        HStack(spacing: 9.5) {
+                            arcDial(size: 42, lineWidth: 5.0, iconSize: 12.0)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(heroValueText)
+                                    .font(.system(size: 19, weight: .bold, design: .rounded).monospacedDigit())
+                                    .foregroundColor(GlassPalette.primaryLabel)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                                Text(heroSubtitleText)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundColor(GlassPalette.secondaryLabel)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
+                            Spacer(minLength: 0)
+                        }
 
-                    VStack(spacing: 0.5) {
-                        Image(systemName: "stopwatch")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(GlassPalette.primaryLabel)
-                        Text(String(format: "%.1f×", gauge.speedup_multiple))
-                            .font(.system(size: 8.5, weight: .semibold, design: .rounded).monospacedDigit())
-                            .foregroundColor(GlassPalette.secondaryLabel)
+                        HStack(spacing: 4.5) {
+                            gaugeMicroPill(todayPillText)
+                            gaugeMicroPill("原需 ~\(gauge.total_baseline_formatted)")
+                            Spacer(minLength: 0)
+                        }
                     }
-                }
-                .frame(width: 48, height: 48)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10.5)
+                    .padding(.vertical, 9.5)
+                } else {
+                    HStack(spacing: 12) {
+                        arcDial(size: 48, lineWidth: 5.5, iconSize: 13)
 
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 5) {
-                        Text("经验复用节省排查时间表盘")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundColor(GlassPalette.secondaryLabel)
-                        Spacer()
-                        Text("目标 \(gauge.next_milestone_formatted)")
-                            .font(.system(size: 9.5, design: .monospaced))
-                            .foregroundColor(GlassPalette.tertiaryLabel)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
-                    }
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 5) {
+                                Text("经验复用节省排查时间表盘")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(GlassPalette.secondaryLabel)
+                                Spacer()
+                                Text("目标 \(gauge.next_milestone_formatted)")
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundColor(GlassPalette.tertiaryLabel)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
+                            }
 
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(heroValueText)
-                            .font(.system(size: 20, weight: .bold, design: .rounded).monospacedDigit())
-                            .foregroundColor(GlassPalette.primaryLabel)
-                        Text(heroSubtitleText)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundColor(GlassPalette.secondaryLabel)
-                        Spacer()
-                    }
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text(heroValueText)
+                                    .font(.system(size: 20, weight: .bold, design: .rounded).monospacedDigit())
+                                    .foregroundColor(GlassPalette.primaryLabel)
+                                Text(heroSubtitleText)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(GlassPalette.secondaryLabel)
+                                Spacer()
+                            }
 
-                    HStack(spacing: 5.5) {
-                        gaugeMicroPill(todayPillText)
-                        gaugeMicroPill("原需 ~\(gauge.total_baseline_formatted)")
-                        gaugeMicroPill(String(format: "提速 %.1f× · %d次", gauge.speedup_multiple, gauge.compared))
+                            HStack(spacing: 5.5) {
+                                gaugeMicroPill(todayPillText)
+                                gaugeMicroPill("原需 ~\(gauge.total_baseline_formatted)")
+                                gaugeMicroPill(String(format: "提速 %.1f× · %d次", gauge.speedup_multiple, gauge.compared))
+                            }
+                        }
                     }
+                    .padding(.horizontal, 11.5)
+                    .padding(.vertical, 9.5)
                 }
             }
-            .padding(.horizontal, 11.5)
-            .padding(.vertical, 9.5)
             .liquidDroplet(cornerRadius: 16, emphasized: isHovering, activeRim: true)
             .scaleEffect(isHovering ? 1.012 : 1.0)
             .animation(.easeOut(duration: 0.14), value: isHovering)
@@ -1546,9 +1708,11 @@ struct TimeGasGaugeCard: View {
 
     private func gaugeMicroPill(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 9.5, weight: .medium, design: .rounded).monospacedDigit())
+            .font(.system(size: compact ? 9.2 : 9.5, weight: .medium, design: .rounded).monospacedDigit())
             .foregroundColor(GlassPalette.secondaryLabel)
-            .padding(.horizontal, 6.5)
+            .lineLimit(1)
+            .minimumScaleFactor(0.85)
+            .padding(.horizontal, compact ? 5.5 : 6.5)
             .padding(.vertical, 1.5)
             .background(
                 Capsule()
@@ -2951,6 +3115,213 @@ struct KnowledgeCatalogView: View {
     }
 }
 
+struct TeamsRelayGuideView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject var vm: DashboardViewModel
+
+    private var machineName: String {
+        vm.snapshot?.machine_name ?? Host.current().localizedName ?? "My-Mac"
+    }
+
+    private var agentSetupPrompt: String {
+        """
+        请帮我在本机（\(machineName)）打通 NooMesh 的 Teams 远程接力：
+        1. 先运行 `python3 ~/local-learning-runtime/tools/llr.py relay-status` 和 `inbox-status` 查看当前状态，并确认 `az account show` 已登录。
+        2. 告诉我需要粘贴哪几个参数（Power Automate Workflows 的交互卡片 Webhook URL、`Environment ID`、`Flow ID`，以及可选的聊天消息读取 Reader Webhook URL；如果我有另一台已打通的 Mac，可直接复用同一套 URL/ID 并按 `--machine-name "\(machineName)"` 区分机器）。
+        3. 等我提供后，用安全标准输入方式配置 `relay-config --away-only --away-idle 60 --auto-on-stop --approve` 与 `inbox-config --poll-seconds 6 --allow-new-sessions --approve`，最后执行 `notify-test` 验证连通。
+        """
+    }
+
+    private var cliSetupSnippet: String {
+        """
+        # 1) 登录企业身份（供轮询卡片回复换取 Power Automate 令牌）
+        az login
+
+        # 2) 复制交互卡片 Workflows Webhook URL 到剪贴板后执行：
+        pbpaste | python3 ~/local-learning-runtime/tools/llr.py relay-config \\
+          --webhook-stdin --env-id "<ENV_ID>" --flow-id "<FLOW_ID>" \\
+          --machine-name "\(machineName)" --away-only --away-idle 60 --auto-on-stop --approve
+
+        # 3) （可选）复制聊天读取 Reader Webhook URL 到剪贴板后执行，开启手机主动发令：
+        pbpaste | python3 ~/local-learning-runtime/tools/llr.py inbox-config \\
+          --reader-stdin --machine-name "\(machineName)" --poll-seconds 6 --allow-new-sessions --approve
+
+        # 4) 发送测试消息验证连通
+        python3 ~/local-learning-runtime/tools/llr.py notify-test
+        """
+    }
+
+    var body: some View {
+        let host = vm.snapshot?.host
+        let connected = host?.isTeamsConnected ?? false
+        let relayOn = host?.isRelayEnabled ?? false
+        let inboxOn = host?.teams_inbox ?? false
+        let notifyOn = host?.isNotifyEnabled ?? false
+        let awayIdle = host?.teams_away_idle_seconds ?? 60
+        let pollSec = host?.teams_poll_seconds ?? 8
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                LiquidCapsuleButton(
+                    title: "返回概览",
+                    systemImage: "chevron.left",
+                    disabled: false,
+                    action: { vm.showList(.overview) }
+                )
+                Spacer()
+                Text("Teams 远程接力")
+                    .font(.headline)
+            }
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(connected ? GlassPalette.onlineDot : GlassPalette.standbyDot)
+                                .frame(width: 7, height: 7)
+                                .shadow(color: connected ? GlassPalette.onlineDot.opacity(0.6) : .clear, radius: 3)
+                            Text(connected ? "本机已打通 · \(machineName)" : "本机尚未打通 · \(machineName)")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(GlassPalette.primaryLabel)
+                            Spacer()
+                        }
+
+                        Text(
+                            connected
+                                ? "离开电脑或锁屏时，任务完成与关键决策会自动推送到手机 Teams，手机回复即可直接续跑原会话；在电脑前敲字时自动静默免打扰。"
+                                : "打通后，离开电脑时可在手机 Teams 接收交互卡片、点选决策或主动发消息遥控本机 VS Code / Codex 会话。"
+                        )
+                        .font(.system(size: 11))
+                        .foregroundColor(GlassPalette.secondaryLabel)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                        Rectangle()
+                            .fill(Color.white.opacity(colorScheme == .dark ? 0.10 : 0.45))
+                            .frame(height: 0.6)
+
+                        channelRow(
+                            title: "双向交互卡片 (relay-config)",
+                            enabled: relayOn,
+                            detail: relayOn
+                                ? ((host?.teams_away_only ?? false)
+                                    ? "已启用 · 离席 \(awayIdle)s 或锁屏时推送，在岗自动静默"
+                                    : "已启用 · 回合完成或待决策时推送 Adaptive Card")
+                                : "未配置 · 支持手机点选按钮或输入文字直接续跑原会话"
+                        )
+                        channelRow(
+                            title: "手机主动发令收件箱 (inbox-config)",
+                            enabled: inboxOn,
+                            detail: inboxOn
+                                ? "已启用 · 每 \(pollSec)s 轮询，支持发 @\(machineName) #会话号 指令 或 /new"
+                                : "未配置 · 无需等电脑先发卡片，随时从手机发消息唤醒会话"
+                        )
+                        channelRow(
+                            title: "单向完成通知 (notify-config)",
+                            enabled: notifyOn,
+                            detail: notifyOn ? "已启用 · 长任务完成摘要提醒" : "可选 · 仅单向推送任务完成通知"
+                        )
+                    }
+                    .padding(12)
+                    .liquidDroplet(cornerRadius: 16, emphasized: connected, activeRim: connected, interactiveHover: false)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "laptopcomputer.and.iphone")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(GlassPalette.secondaryLabel)
+                            Text(connected ? "如何在另一台新 Mac 上打通" : "如何打通本机 Teams 远程接力")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(GlassPalette.primaryLabel)
+                            Spacer()
+                        }
+
+                        stepItem(
+                            num: "1",
+                            title: "已有另一台打通的 Mac？可直接共用同一套流程",
+                            body: "多台 Mac 无需重复创建 Power Automate 流程：直接复用同一套 Workflows Webhook URL、ENV_ID 和 FLOW_ID，把 --machine-name 设为新机器名即可自动按机器隔离路由。"
+                        )
+                        stepItem(
+                            num: "2",
+                            title: "首次从零创建：配置 Teams Workflows + az login",
+                            body: "终端运行 az login；在 Teams 打开 Workflows 新建「收到 Webhook 请求 → 发送卡片并等待回复（发给自己）」，复制生成的 Webhook URL 及地址栏里的 environments/<ENV_ID>/flows/<FLOW_ID>（如需手机主动发令，再建一个读取聊天最新消息返回 JSON 的 Reader 流程）。"
+                        )
+                        stepItem(
+                            num: "3",
+                            title: "写入本机私密配置（绿点自动亮起）",
+                            body: "点击下方按钮复制提示词发给 VS Code Copilot / Codex 让 Agent 引导代配，或复制命令模板在终端通过 pbpaste 写入（密钥仅以 0600 权限保存在 ~/.local-learning-runtime/，不进 Git 与终端历史）。"
+                        )
+
+                        HStack(spacing: 7) {
+                            LiquidCapsuleButton(
+                                title: "复制提示词让 Agent 代配",
+                                systemImage: "sparkles",
+                                disabled: false,
+                                action: {
+                                    vm.copyText(agentSetupPrompt, toast: "已复制配网提示词，可直接粘贴给新机器的 Agent")
+                                }
+                            )
+                            LiquidCapsuleButton(
+                                title: "复制终端配置命令",
+                                systemImage: "terminal",
+                                disabled: false,
+                                action: {
+                                    vm.copyText(cliSetupSnippet, toast: "已复制终端配置命令模板到剪贴板")
+                                }
+                            )
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.top, 2)
+                    }
+                    .padding(12)
+                    .liquidDroplet(cornerRadius: 16, interactiveHover: false)
+                }
+                .padding(.vertical, 2)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func channelRow(title: String, enabled: Bool, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 7) {
+            Circle()
+                .fill(enabled ? GlassPalette.onlineDot : GlassPalette.standbyDot)
+                .frame(width: 6, height: 6)
+                .padding(.top, 4.5)
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(GlassPalette.primaryLabel)
+                Text(detail)
+                    .font(.system(size: 10))
+                    .foregroundColor(GlassPalette.secondaryLabel)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func stepItem(num: String, title: String, body: String) -> some View {
+        HStack(alignment: .top, spacing: 7.5) {
+            Text(num)
+                .font(.system(size: 10, weight: .bold, design: .rounded))
+                .foregroundColor(GlassPalette.primaryLabel)
+                .frame(width: 17, height: 17)
+                .background(Circle().fill(GlassPalette.microCapsuleFill(colorScheme)))
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(GlassPalette.primaryLabel)
+                Text(body)
+                    .font(.system(size: 10))
+                    .foregroundColor(GlassPalette.secondaryLabel)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
 struct DashboardPopoverView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var vm: DashboardViewModel
@@ -2984,6 +3355,9 @@ struct DashboardPopoverView: View {
         case .time:
             InvestigationTimeView(vm: vm)
                 .transition(.move(edge: .trailing).combined(with: .opacity))
+        case .teams:
+            TeamsRelayGuideView(vm: vm)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
         case .catalog(let kind):
             KnowledgeCatalogView(vm: vm, kind: kind)
                 .id(kind)
@@ -2993,11 +3367,13 @@ struct DashboardPopoverView: View {
                 headerSection
                 if let snap = vm.snapshot {
                     frequentKnowledgeSection(snap)
-                    VStack(spacing: 8) {
-                        TokenGasGaugeCard(gauge: snap.gas_gauge, action: { vm.openHitsBreakdown() })
-                        if let tg = snap.time_gauge {
-                            TimeGasGaugeCard(gauge: tg, action: { vm.showList(.time) })
+                    if let tg = snap.time_gauge {
+                        HStack(spacing: 8) {
+                            TokenGasGaugeCard(gauge: snap.gas_gauge, compact: true, action: { vm.openHitsBreakdown() })
+                            TimeGasGaugeCard(gauge: tg, compact: true, action: { vm.showList(.time) })
                         }
+                    } else {
+                        TokenGasGaugeCard(gauge: snap.gas_gauge, action: { vm.openHitsBreakdown() })
                     }
                     LiquidSegmentedBar(
                         selection: $vm.selectedTab,
@@ -3125,19 +3501,27 @@ struct DashboardPopoverView: View {
                         dotColor: host.online ? GlassPalette.onlineDot : GlassPalette.standbyDot,
                         label: host.online ? "Host 在线" : "Host 按需休眠"
                     )
-                    if host.teams_away_only || host.teams_inbox {
-                        ServiceStatusItem(
-                            symbol: "iphone",
-                            dotColor: nil,
-                            label: "Teams 远程接力"
-                        )
-                    }
+                    .help(host.online ? "本地共享守护进程在线运行中" : "Host 当前按需休眠，有会话请求时毫秒级自动唤醒")
+
+                    ServiceStatusItem(
+                        symbol: "iphone",
+                        dotColor: host.isTeamsConnected ? GlassPalette.onlineDot : GlassPalette.standbyDot,
+                        label: host.isTeamsConnected ? "Teams 远程接力" : "Teams 未打通",
+                        action: { vm.showList(.teams) }
+                    )
+                    .help(
+                        host.isTeamsConnected
+                            ? "Teams 远程接力已打通 · 点击查看通道状态或新机器打通方法"
+                            : "本机尚未打通 Teams 远程接力 · 点击查看如何打通"
+                    )
+
                     if host.auto_dream {
                         ServiceStatusItem(
                             symbol: "moon",
                             dotColor: nil,
                             label: "空闲自动整理"
                         )
+                        .help("Host 空闲满 10 分钟休眠前自动巡检：零模型刷新软漂移源码锚点、修复主题死链并同步排查耗时账本")
                     }
                     Spacer()
                 }
