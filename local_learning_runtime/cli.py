@@ -320,7 +320,7 @@ def parser() -> argparse.ArgumentParser:
     pruned.add_argument("--approve", action="store_true")
     pruned.add_argument("--vacuum", action="store_true")
     policy = commands.add_parser("authorize-local")
-    policy.add_argument("--workspace", action="append", required=True)
+    policy.add_argument("--workspace", action="append", default=[])
     policy.add_argument("--auto-dream-source", dest="auto_dream_source",
                         action="store_true", default=None)
     policy.add_argument("--no-auto-dream-source", dest="auto_dream_source",

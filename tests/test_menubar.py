@@ -1090,6 +1090,28 @@ class MenuBarDashboardTests(unittest.TestCase):
         self.assertFalse(host2["teams_connected"])
         self.assertFalse(host2["teams_relay"])
 
+    def test_host_snapshot_reports_auto_dream_toggle_and_metadata(self):
+        from local_learning_runtime.cli import dispatch, parser
+
+        host_on = menubar_snapshot(self.store)["host"]
+        self.assertTrue(host_on["auto_dream"])
+        self.assertEqual(host_on["dream_interval_seconds"], 43200)
+        self.assertEqual(host_on["last_dream_ago"], "尚无记录")
+        self.assertIn("demo/android", host_on["authorized_workspaces"])
+
+        # Toggle auto-dream off without repeating --workspace flags
+        off_args = parser().parse_args(["authorize-local", "--no-auto-dream-source", "--approve"])
+        dispatch(self.store, off_args)
+        host_off = menubar_snapshot(self.store)["host"]
+        self.assertFalse(host_off["auto_dream"])
+        self.assertIn("demo/android", host_off["authorized_workspaces"])
+
+        # Toggle auto-dream back on
+        on_args = parser().parse_args(["authorize-local", "--auto-dream-source", "--approve"])
+        dispatch(self.store, on_args)
+        host_back = menubar_snapshot(self.store)["host"]
+        self.assertTrue(host_back["auto_dream"])
+
 
 if __name__ == "__main__":
     unittest.main()
