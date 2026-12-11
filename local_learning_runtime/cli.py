@@ -24,8 +24,9 @@ from .discovery import discover, discover_workspace_candidates, register_alias
 from .learning import (authorize, ingest, status, graph, search, register_runner, run_registered,
                        import_debugger_log, forget_workspace, prune_noise)
 from .learning import retry_milestone
-from .clients import (hook, install_copilot, install_codex, install_codex_hooks,
-                      codex_notify, setup_client, doctor, prompt_workspace_selections)
+from .clients import (CLIENT_DISPLAY_NAMES, hook, install_copilot, install_codex,
+                      install_codex_hooks, codex_notify, normalize_installer_client,
+                      setup_client, doctor, prompt_workspace_selections)
 from .mcp import serve
 from .inbox import (claim_proactive_message, configure_inbox, inbox_status,
                     poll_proactive_inbox, register_live_session, set_session_display_title)
@@ -95,7 +96,12 @@ def parser() -> argparse.ArgumentParser:
     setup.add_argument("workspace", nargs="?", default=None)
     setup.add_argument("--root", type=Path, default=None)
     setup.add_argument("--platform", choices=["android", "ios", "generic"], default=None)
-    setup.add_argument("--client", choices=["copilot", "codex", "codex-hooks"], required=True)
+    setup.add_argument(
+        "--client",
+        choices=["copilot", "vscode-copilot", "codex", "codex-hooks"],
+        required=True,
+        help="Target client: vscode-copilot / copilot (VS Code Copilot & Copilot CLI), codex, or codex-hooks",
+    )
     setup.add_argument("--profile", type=Path)
     setup.add_argument("--local-first-readonly", action="store_true")
     setup.add_argument("--auto-dream-source", "--auto-dream", dest="auto_dream_source",
@@ -347,7 +353,11 @@ def parser() -> argparse.ArgumentParser:
     lifecycle.add_argument("--client", choices=["copilot", "vscode-local", "codex-hooks"], required=True)
     lifecycle.add_argument("--event", required=True)
     installation = commands.add_parser("install-client")
-    installation.add_argument("client", choices=["copilot", "codex", "codex-hooks"])
+    installation.add_argument(
+        "client",
+        choices=["copilot", "vscode-copilot", "codex", "codex-hooks"],
+        help="Target client: vscode-copilot / copilot (VS Code Copilot & Copilot CLI), codex, or codex-hooks",
+    )
     installation.add_argument("--runtime-root", type=Path, required=True)
     installation.add_argument("--profile", type=Path, required=True)
     installation.add_argument("--approve", action="store_true")
@@ -677,8 +687,9 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
         require(len(raw) <= 256_000, "Hook input too large")
         return hook(store, args.client, args.event, json.loads(raw))
     if args.command == "install-client":
+        canonical_client = normalize_installer_client(args.client)
         installer = {"copilot": install_copilot, "codex": install_codex,
-                     "codex-hooks": install_codex_hooks}[args.client]
+                     "codex-hooks": install_codex_hooks}[canonical_client]
         return installer(store, args.runtime_root, args.profile, args.approve)
     if args.command == "notify":
         return codex_notify(store, json.loads(args.payload))
@@ -866,8 +877,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
             finally:
                 store.close()
+            canonical_client = normalize_installer_client(args.client)
             selection = prompt_workspace_selections(
-                discovery, default_auto_dream=args.auto_dream_source,
+                discovery,
+                default_auto_dream=args.auto_dream_source,
+                client_label=CLIENT_DISPLAY_NAMES[canonical_client],
             )
             chosen = selection["workspaces"]
             setup_argv = ["--home", str(args.home), "setup"]

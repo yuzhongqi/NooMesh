@@ -66,18 +66,19 @@ Copy the prompt below and paste it directly into **VS Code Copilot Chat**, **Cod
 Install and configure NooMesh (https://github.com/yuzhongqi/NooMesh.git) on this machine by executing these exact steps:
 
 1. Clone https://github.com/yuzhongqi/NooMesh.git into "$HOME/Developer/NooMesh" (or run `git -C "$HOME/Developer/NooMesh" pull --ff-only` if it already exists).
-2. Create an isolated Python 3.9+ virtual environment at "$HOME/.local/share/noomesh/venv", upgrade `pip setuptools wheel`, and install "$HOME/Developer/NooMesh" (`pip install .`). If an older host daemon is running, stop it cleanly with `$HOME/.local/share/noomesh/venv/bin/llr host-stop || true`.
+2. Create an isolated Python 3.9+ virtual environment at "$HOME/.local/share/noomesh/venv", upgrade `pip setuptools wheel`, and install "$HOME/Developer/NooMesh" in editable mode (`pip install -e "$HOME/Developer/NooMesh"`, so `adapters/` and instant one-click self-updates work seamlessly). If an older host daemon is running, stop it cleanly with `$HOME/.local/share/noomesh/venv/bin/llr host-stop || true`.
 3. Discover candidate workspaces without registering anything yet:
    `$HOME/.local/share/noomesh/venv/bin/llr workspace-candidates --cwd "$(pwd)"`
-   Then ALWAYS ask me which workspace(s) I want to register before running `llr setup` (never silently auto-register an unconfirmed directory or assume a previously registered workspace):
+   Then ALWAYS ask me which client(s) and workspace(s) I want to configure before running `llr setup` (never silently auto-register an unconfirmed directory or assume a previously registered workspace):
+   - Label client choices clearly as **VS Code Copilot / Copilot CLI** (`--client vscode-copilot`, alias of `--client copilot`) and **Codex** (`--client codex` / `--client codex-hooks`), rather than bare "Copilot".
    - Show any already-registered workspaces and detected candidate repositories (excluding NooMesh itself unless I choose it).
    - Let me pick one or more detected repositories (confirming each `<project>/<platform>` ID and `platform` in `generic`, `android`, or `ios`), enter custom repository path(s), keep existing workspaces only, or skip workspace registration for now and add workspaces later.
 4. Wire the local client adapters and register ONLY the workspace(s) I confirmed using `$HOME/.local/share/noomesh/venv/bin/llr`:
-   - If I chose to skip adding new workspaces (or keep existing ones only), wire each detected client without a workspace:
-     `$HOME/.local/share/noomesh/venv/bin/llr setup --client <copilot|codex|codex-hooks> --auto-dream-source --approve`
+   - If I chose to skip adding new workspaces (or keep existing ones only), wire each chosen/detected client without a workspace:
+     `$HOME/.local/share/noomesh/venv/bin/llr setup --client <vscode-copilot|codex|codex-hooks> --auto-dream-source --approve`
    - If I selected one or more workspaces, pass the first via `llr setup "<workspace_id>" --root "<repo_root>" --platform "<platform>" --client <client> --auto-dream-source --approve` and register any additional chosen workspaces with:
      `$HOME/.local/share/noomesh/venv/bin/llr register "<workspace_id>" --root "<repo_root>" --platform "<platform>" --authorize --auto-dream-source --approve`
-   - Wire `--client copilot` if `~/.copilot` exists (or VS Code Copilot is used), and `--client codex` (plus `--client codex-hooks` if `~/.codex/hooks.json` has no conflicting custom hooks) if `~/.codex` exists. Use `--replace-existing` only if upgrading an existing `local_learning` / NooMesh entry from a previous venv path.
+   - Wire `--client vscode-copilot` (equivalent to `--client copilot`) for **VS Code Copilot / Copilot CLI** (`~/.copilot`), and `--client codex` (plus `--client codex-hooks` if `~/.codex/hooks.json` has no conflicting custom hooks) for **Codex** (`~/.codex`). Use `--replace-existing` only if upgrading an existing `local_learning` / NooMesh entry from a previous venv path.
 5. If running on macOS (`uname -s == Darwin`) with Xcode / CommandLineTools Swift (`xcrun swiftc`), build and launch the native Liquid Glass Menu Bar HUD with login auto-start:
    `$HOME/.local/share/noomesh/venv/bin/llr menubar-start --install-login-agent --approve`
 6. Run `$HOME/.local/share/noomesh/venv/bin/llr host-status` and `$HOME/.local/share/noomesh/venv/bin/llr doctor`, report the registered workspace(s) (or note how to register one later via `llr register ... --authorize --auto-dream-source --approve`), state home, MCP config path, and menu bar PID, and remind me to reload my IDE window once so the newly registered `local_learning` MCP server and lifecycle hooks take effect.
@@ -94,13 +95,13 @@ cd "$HOME/Developer/NooMesh"
 
 python3 -m venv "$HOME/.local/share/noomesh/venv"
 "$HOME/.local/share/noomesh/venv/bin/python" -m pip install --upgrade pip setuptools wheel
-"$HOME/.local/share/noomesh/venv/bin/python" -m pip install .
+"$HOME/.local/share/noomesh/venv/bin/python" -m pip install -e "$HOME/Developer/NooMesh"
 
-# Interactive setup: inspect candidate repos and pick 0, 1, or multiple workspaces yourself
-"$HOME/.local/share/noomesh/venv/bin/llr" setup --client copilot --interactive --approve
+# Interactive setup for VS Code Copilot / Copilot CLI (or --client codex / codex-hooks)
+"$HOME/.local/share/noomesh/venv/bin/llr" setup --client vscode-copilot --interactive --approve
 
 # Or install globally first without registering any workspace yet (register projects later):
-# "$HOME/.local/share/noomesh/venv/bin/llr" setup --client copilot --auto-dream-source --approve
+# "$HOME/.local/share/noomesh/venv/bin/llr" setup --client vscode-copilot --auto-dream-source --approve
 # "$HOME/.local/share/noomesh/venv/bin/llr" register my-app/generic --root /abs/path/to/repo --platform generic --authorize --auto-dream-source --approve
 
 # On macOS: compile & launch the top-right Liquid Glass Menu Bar HUD + login LaunchAgent
@@ -293,11 +294,11 @@ flowchart TD
 ### Everyday CLI Commands
 
 ```sh
-# Workspace & client lifecycle
+# Workspace & client lifecycle (vscode-copilot / copilot for VS Code Copilot & Copilot CLI)
 llr workspace-candidates --cwd <path>
-llr setup --client <copilot|codex|codex-hooks> --interactive --approve
-llr setup --client <copilot|codex|codex-hooks> --auto-dream-source --approve
-llr setup <workspace> --root <path> --platform <android|ios|generic> --client <copilot|codex|codex-hooks> --auto-dream-source --approve
+llr setup --client <vscode-copilot|copilot|codex|codex-hooks> --interactive --approve
+llr setup --client <vscode-copilot|copilot|codex|codex-hooks> --auto-dream-source --approve
+llr setup <workspace> --root <path> --platform <android|ios|generic> --client <vscode-copilot|copilot|codex|codex-hooks> --auto-dream-source --approve
 llr register <workspace> --root <path> --platform <android|ios|generic> --authorize --auto-dream-source --approve
 llr register-alias --workspace <workspace> --root <monorepo_parent> --require-platform --approve
 llr host-status

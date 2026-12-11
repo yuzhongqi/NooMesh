@@ -531,6 +531,19 @@ class AgentTests(unittest.TestCase):
         self.assertIn("extra/generic", reg_out["authorized_workspaces"])
         self.assertTrue(reg_out["auto_dream_source"])
 
+    def test_vscode_copilot_client_alias_and_display_name(self):
+        from local_learning_runtime.cli import dispatch, parser
+        profile = self.root / "vscode-copilot-profile"
+        args = parser().parse_args([
+            "setup", "--client", "vscode-copilot", "--profile", str(profile),
+            "--auto-dream-source", "--approve",
+        ])
+        out = dispatch(self.store, args)
+        self.assertEqual(out["client"], "copilot")
+        self.assertEqual(out["client_display_name"], "VS Code Copilot / Copilot CLI")
+        self.assertTrue((profile / "hooks" / "local-learning-runtime.json").is_file())
+        self.assertTrue((profile / "mcp-config.json").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
