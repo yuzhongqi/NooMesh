@@ -767,6 +767,18 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
     inbox_enabled = bool(inbox_cfg.get("reader_url") and inbox_cfg.get("enabled", True))
     notify_enabled = bool(notif_cfg.get("webhook_url") and notif_cfg.get("enabled", True))
 
+    dream_receipt = store.db.execute(
+        "SELECT max(created_at) FROM client_receipts WHERE event='autoDream'"
+    ).fetchone()
+    dream_event = store.db.execute(
+        "SELECT max(occurred_at) FROM memory_events WHERE session='dream-pass'"
+    ).fetchone()
+    dream_candidates = [ts for ts in (
+        dream_receipt[0] if dream_receipt else None,
+        dream_event[0] if dream_event else None,
+    ) if ts]
+    last_dream_at = max(dream_candidates) if dream_candidates else None
+
     return {
         "schema": "llr.menubar.v1",
         "updated_at": clock.isoformat(),
@@ -778,6 +790,10 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
             "online": host_info["online"],
             "pid": host_info["pid"],
             "auto_dream": bool(policy.get("auto_dream_source", False)),
+            "dream_interval_seconds": int(policy.get("dream_interval_seconds", 43200)),
+            "last_dream_at": last_dream_at,
+            "last_dream_ago": relative_time_zh(last_dream_at, clock) if last_dream_at else "尚无记录",
+            "authorized_workspaces": list(policy.get("workspaces", [])),
             "teams_away_only": bool(relay_enabled and relay_cfg.get("away_only")),
             "teams_inbox": inbox_enabled,
             "teams_relay": relay_enabled,

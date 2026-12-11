@@ -11,6 +11,10 @@ struct HostStatusSnapshot: Decodable, Equatable {
     let online: Bool
     let pid: Int?
     let auto_dream: Bool
+    let dream_interval_seconds: Int?
+    let last_dream_at: String?
+    let last_dream_ago: String?
+    let authorized_workspaces: [String]?
     let teams_away_only: Bool
     let teams_inbox: Bool
     let teams_relay: Bool?
@@ -279,7 +283,7 @@ struct KnowledgeCatalog: Decodable {
 }
 
 enum DashboardList: Equatable {
-    case overview, hits, time, teams, catalog(KnowledgeCategory)
+    case overview, hits, time, teams, dream, catalog(KnowledgeCategory)
 
     var backTitle: String {
         switch self {
@@ -287,6 +291,7 @@ enum DashboardList: Equatable {
         case .hits: return "返回 24h 明细"
         case .time: return "返回时间明细"
         case .teams: return "返回 Teams 接力"
+        case .dream: return "返回空闲自动整理"
         case .catalog(let kind): return "返回\(kind.title)"
         }
     }
@@ -695,6 +700,32 @@ final class DashboardViewModel: ObservableObject {
                 self?.isBusyAction = false
                 self?.showTemporaryToast("已完成离线锚点巡检与整理")
                 self?.refreshNow()
+            }
+        }
+    }
+
+    func setAutoDream(enabled: Bool) {
+        guard !isBusyAction else { return }
+        isBusyAction = true
+        toastMessage = enabled ? "正在开启空闲自动整理…" : "正在关闭空闲自动整理…"
+        let localCLI = cli
+        let ws = snapshot?.primary_workspace
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var args = ["authorize-local"]
+            if let ws = ws, !ws.isEmpty {
+                args += ["--workspace", ws]
+            }
+            args += [enabled ? "--auto-dream-source" : "--no-auto-dream-source", "--approve"]
+            let data = localCLI.executeJSON(args)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isBusyAction = false
+                if data != nil {
+                    self.showTemporaryToast(enabled ? "已开启空闲自动整理 🌙" : "已关闭空闲自动整理")
+                    self.refreshNow()
+                } else {
+                    self.showTemporaryToast("切换空闲自动整理状态失败")
+                }
             }
         }
     }
@@ -1311,6 +1342,8 @@ struct ServiceStatusItem: View {
     let symbol: String?
     let dotColor: Color?
     let label: String
+    var symbolColor: Color? = nil
+    var symbolGlow: Bool = false
     var action: (() -> Void)? = nil
 
     private var pillContent: some View {
@@ -1324,7 +1357,11 @@ struct ServiceStatusItem: View {
             if let sym = symbol {
                 Image(systemName: sym)
                     .font(.system(size: 9.5, weight: .medium))
-                    .foregroundColor(GlassPalette.secondaryLabel)
+                    .foregroundColor(symbolColor ?? GlassPalette.secondaryLabel)
+                    .shadow(
+                        color: symbolGlow ? (symbolColor ?? GlassPalette.secondaryLabel).opacity(0.5) : .clear,
+                        radius: 2.5, x: 0, y: 0
+                    )
             }
             Text(label)
                 .font(.system(size: 10.5, weight: action != nil && isHovering ? .medium : .regular))
@@ -3322,6 +3359,190 @@ struct TeamsRelayGuideView: View {
     }
 }
 
+struct AutoDreamGuideView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject var vm: DashboardViewModel
+
+    private static let moonLitColor = Color(red: 0.96, green: 0.72, blue: 0.16)
+
+    private var intervalLabel: String {
+        let secs = vm.snapshot?.host.dream_interval_seconds ?? 43200
+        if secs >= 3600 {
+            let hours = secs / 3600
+            let mins = (secs % 3600) / 60
+            return mins > 0 ? "\(hours) 小时 \(mins) 分" : "\(hours) 小时"
+        }
+        return "\(max(1, secs / 60)) 分钟"
+    }
+
+    private var cliEnableSnippet: String {
+        let ws = vm.snapshot?.primary_workspace ?? "<workspace_id>"
+        return """
+        # 开启空闲自动整理（Host 空闲 10 分钟休眠前自动执行，0 模型调用）
+        "$HOME/.local/share/noomesh/venv/bin/llr" authorize-local \\
+          --workspace "\(ws)" --auto-dream-source --approve
+
+        # 手动立即执行一次离线整理
+        "$HOME/.local/share/noomesh/venv/bin/llr" dream-pass \\
+          --workspace "\(ws)" --apply --approve
+        """
+    }
+
+    var body: some View {
+        let host = vm.snapshot?.host
+        let enabled = host?.auto_dream ?? false
+        let lastAgo = host?.last_dream_ago ?? "尚无记录"
+        let workspaces = host?.authorized_workspaces ?? []
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                LiquidCapsuleButton(
+                    title: "返回概览",
+                    systemImage: "chevron.left",
+                    disabled: false,
+                    action: { vm.showList(.overview) }
+                )
+                Spacer()
+                Text("空闲自动整理")
+                    .font(.headline)
+            }
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 9) {
+                        HStack(spacing: 7) {
+                            Image(systemName: enabled ? "moon.fill" : "moon")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(enabled ? Self.moonLitColor : GlassPalette.secondaryLabel)
+                                .shadow(
+                                    color: enabled ? Self.moonLitColor.opacity(0.45) : .clear,
+                                    radius: 3
+                                )
+                            Text(enabled ? "已开启 · 🌙 已点亮" : "未开启 · 灰色月亮状态")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(GlassPalette.primaryLabel)
+                            Spacer()
+                        }
+
+                        Text(
+                            enabled
+                                ? "Host 空闲满 10 分钟休眠前会自动运行一次零模型离线巡检：为软漂移源码锚点刷新哈希、清理主题死链，并同步排查耗时账本。"
+                                : "开启后，Host 空闲休眠前会自动做零模型离线巡检与源码锚点刷新，让经验库随代码演进保持新鲜不腐烂。"
+                        )
+                        .font(.system(size: 11))
+                        .foregroundColor(GlassPalette.secondaryLabel)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                        Rectangle()
+                            .fill(Color.white.opacity(colorScheme == .dark ? 0.10 : 0.45))
+                            .frame(height: 0.6)
+
+                        infoRow(title: "巡检冷却间隔", value: intervalLabel)
+                        infoRow(title: "最近一次整理", value: lastAgo)
+                        infoRow(
+                            title: "生效工作区",
+                            value: workspaces.isEmpty ? "暂无已授权工作区" : workspaces.joined(separator: " · ")
+                        )
+
+                        HStack(spacing: 8) {
+                            LiquidCapsuleButton(
+                                title: enabled ? "关闭自动整理" : "一键点亮开启",
+                                systemImage: enabled ? "moon" : "moon.fill",
+                                disabled: vm.isBusyAction,
+                                action: { vm.setAutoDream(enabled: !enabled) }
+                            )
+                            LiquidCapsuleButton(
+                                title: "立即整理一次",
+                                systemImage: "arrow.triangle.2.circlepath",
+                                disabled: vm.isBusyAction,
+                                action: { vm.runDreamPass() }
+                            )
+                            Spacer()
+                        }
+                        .padding(.top, 2)
+                    }
+                    .padding(12)
+                    .liquidDroplet(cornerRadius: 14)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("空闲自动整理会做什么（0 模型调用）")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(GlassPalette.primaryLabel)
+                        bulletRow(num: "1", title: "软漂移源码自动重锚定",
+                                  body: "当锚定文件改了无关代码但关键符号仍在（SOFT_DRIFT），自动刷新 SHA256 防止误判过期。")
+                        bulletRow(num: "2", title: "L1 主题死链与膨胀巡检",
+                                  body: "清理已删除或废弃节点的引用，保持渐进式 L0~L3 上下文干净紧凑。")
+                        bulletRow(num: "3", title: "排障翻盘与耗时账本同步",
+                                  body: "汇总近期 fail → pass 排障记录并结算 Hook 排查时间统计。")
+                    }
+                    .padding(12)
+                    .liquidDroplet(cornerRadius: 14)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("CLI 命令行开关")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(GlassPalette.primaryLabel)
+                            Spacer()
+                            LiquidCapsuleButton(
+                                title: "复制命令",
+                                systemImage: "doc.on.doc",
+                                disabled: false,
+                                action: { vm.copyText(cliEnableSnippet, toast: "已复制空闲自动整理 CLI 命令") }
+                            )
+                        }
+                        Text(cliEnableSnippet)
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundColor(GlassPalette.secondaryLabel)
+                            .textSelection(.enabled)
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(GlassPalette.microCapsuleFill(colorScheme))
+                            )
+                    }
+                    .padding(12)
+                    .liquidDroplet(cornerRadius: 14)
+                }
+            }
+        }
+    }
+
+    private func infoRow(title: String, value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(title)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundColor(GlassPalette.secondaryLabel)
+            Spacer()
+            Text(value)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundColor(GlassPalette.primaryLabel)
+                .multilineTextAlignment(.trailing)
+        }
+    }
+
+    private func bulletRow(num: String, title: String, body: String) -> some View {
+        HStack(alignment: .top, spacing: 7.5) {
+            Text(num)
+                .font(.system(size: 10, weight: .bold, design: .rounded))
+                .foregroundColor(GlassPalette.primaryLabel)
+                .frame(width: 17, height: 17)
+                .background(Circle().fill(GlassPalette.microCapsuleFill(colorScheme)))
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(GlassPalette.primaryLabel)
+                Text(body)
+                    .font(.system(size: 10))
+                    .foregroundColor(GlassPalette.secondaryLabel)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
 struct DashboardPopoverView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var vm: DashboardViewModel
@@ -3357,6 +3578,9 @@ struct DashboardPopoverView: View {
                 .transition(.move(edge: .trailing).combined(with: .opacity))
         case .teams:
             TeamsRelayGuideView(vm: vm)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+        case .dream:
+            AutoDreamGuideView(vm: vm)
                 .transition(.move(edge: .trailing).combined(with: .opacity))
         case .catalog(let kind):
             KnowledgeCatalogView(vm: vm, kind: kind)
@@ -3515,14 +3739,19 @@ struct DashboardPopoverView: View {
                             : "本机尚未打通 Teams 远程接力 · 点击查看如何打通"
                     )
 
-                    if host.auto_dream {
-                        ServiceStatusItem(
-                            symbol: "moon",
-                            dotColor: nil,
-                            label: "空闲自动整理"
-                        )
-                        .help("Host 空闲满 10 分钟休眠前自动巡检：零模型刷新软漂移源码锚点、修复主题死链并同步排查耗时账本")
-                    }
+                    ServiceStatusItem(
+                        symbol: host.auto_dream ? "moon.fill" : "moon",
+                        dotColor: nil,
+                        label: "空闲自动整理",
+                        symbolColor: host.auto_dream ? Color(red: 0.96, green: 0.72, blue: 0.16) : nil,
+                        symbolGlow: host.auto_dream,
+                        action: { vm.showList(.dream) }
+                    )
+                    .help(
+                        host.auto_dream
+                            ? "空闲自动整理已开启（🌙 点亮）· 点击查看详情、开关或立即整理"
+                            : "空闲自动整理未开启 · 点击一键点亮开启或查看说明"
+                    )
                     Spacer()
                 }
             }
