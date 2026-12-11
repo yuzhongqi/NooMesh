@@ -797,6 +797,10 @@ def install_copilot(store: Store, root: Path, profile: Path, approve: bool,
     mcp_path.write_text(json.dumps(mcp_config, indent=2), encoding="utf-8")
     mcp_path.chmod(0o600)
     ext_template = root.resolve() / "adapters" / "teams-remote-extension.mjs"
+    if not ext_template.is_file():
+        fallback_ext = Path.home() / "Developer" / "NooMesh" / "adapters" / "teams-remote-extension.mjs"
+        if fallback_ext.is_file():
+            ext_template = fallback_ext
     ext_target = profile.expanduser() / "extensions" / "teams-remote" / "extension.mjs"
     if ext_template.is_file():
         ext_target.parent.mkdir(parents=True, exist_ok=True)
@@ -873,6 +877,22 @@ def launcher_at(root: Path) -> Path:
     return installed
 
 
+CLIENT_ALIASES = {
+    "vscode-copilot": "copilot",
+}
+CLIENT_DISPLAY_NAMES = {
+    "copilot": "VS Code Copilot / Copilot CLI",
+    "codex": "Codex",
+    "codex-hooks": "Codex Hooks",
+}
+
+
+def normalize_installer_client(client: str) -> str:
+    canonical_client = CLIENT_ALIASES.get(client, client)
+    require(canonical_client in ("copilot", "codex", "codex-hooks"), "Unsupported installer client")
+    return canonical_client
+
+
 def setup_client(store: Store, workspace: Optional[str], root: Optional[Path],
                  platform: Optional[str], client: str, profile: Optional[Path],
                  approve: bool, local_first: bool = False,
@@ -880,7 +900,7 @@ def setup_client(store: Store, workspace: Optional[str], root: Optional[Path],
                  workspaces: Optional[List[Dict[str, Any]]] = None,
                  replace_existing: bool = False) -> Dict[str, Any]:
     require(approve, "Explicit approval required to register a project and install client adapter")
-    require(client in ("copilot", "codex", "codex-hooks"), "Unsupported installer client")
+    canonical_client = normalize_installer_client(client)
     has_any_single = any(value is not None for value in (workspace, root, platform))
     has_all_single = all(value is not None for value in (workspace, root, platform))
     require(not has_any_single or has_all_single,
@@ -901,19 +921,21 @@ def setup_client(store: Store, workspace: Optional[str], root: Optional[Path],
         registered_out.append(reg)
         workspace_ids.append(reg["workspace"])
     auth = authorize(store, workspace_ids, True, auto_dream_source=auto_dream_source)
-    target = profile or Path.home() / (".copilot" if client == "copilot" else ".codex")
+    target = profile or Path.home() / (".copilot" if canonical_client == "copilot" else ".codex")
     runtime_root = Path(__file__).resolve().parents[1]
     installer = {"copilot": install_copilot, "codex": install_codex,
-                 "codex-hooks": install_codex_hooks}[client]
+                 "codex-hooks": install_codex_hooks}[canonical_client]
     result = installer(store, runtime_root, target, True, replace_existing=replace_existing)
     if local_first:
-        require(client == "codex-hooks", "Zero-model native gate only available through supported Codex hooks")
+        require(canonical_client == "codex-hooks", "Zero-model native gate only available through supported Codex hooks")
         path = store.home / "automation.json"
         policy = json.loads(path.read_text())
         policy["local_first_readonly"] = True
         path.write_text(canonical(policy))
     primary_ws = workspace_ids[0] if len(workspace_ids) == 1 else workspace
     result.update({
+        "client": canonical_client,
+        "client_display_name": CLIENT_DISPLAY_NAMES[canonical_client],
         "workspace": primary_ws,
         "registered_workspaces": registered_out,
         "authorized_workspaces": auth["workspaces"],
@@ -929,11 +951,14 @@ def setup_client(store: Store, workspace: Optional[str], root: Optional[Path],
 def prompt_workspace_selections(discovery: Dict[str, Any],
                                 input_fn: Callable[[str], str] = input,
                                 out: TextIO = sys.stderr,
-                                default_auto_dream: Optional[bool] = None) -> Dict[str, Any]:
+                                default_auto_dream: Optional[bool] = None,
+                                client_label: Optional[str] = None) -> Dict[str, Any]:
     registered = discovery.get("registered_workspaces", [])
     candidates = discovery.get("candidates", [])
     out.write("\nNooMesh Interactive Workspace Setup\n")
     out.write("-----------------------------------\n")
+    if client_label:
+        out.write(f"Target client: {client_label}\n")
     if registered:
         out.write("Already registered workspaces:\n")
         for item in registered:

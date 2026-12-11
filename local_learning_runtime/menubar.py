@@ -1664,6 +1664,10 @@ def open_live_portal(store: Store, workspace: Optional[str] = None,
 def swift_source_path(runtime_root: Optional[Path] = None) -> Path:
     base = (runtime_root or Path(__file__).resolve().parents[1]).resolve()
     src = base / "adapters" / "macos_menubar" / "NooMeshMenuBar.swift"
+    if not src.is_file() and runtime_root is None:
+        fallback = Path.home() / "Developer" / "NooMesh" / "adapters" / "macos_menubar" / "NooMeshMenuBar.swift"
+        if fallback.is_file():
+            return fallback
     require(src.is_file(), f"Menu bar Swift source missing: {src}")
     return src
 
