@@ -1,5 +1,6 @@
 """Privacy-safe Teams Workflows webhook notifier for turn and mission completion."""
 
+import ipaddress
 import json
 import os
 import plistlib
@@ -75,6 +76,84 @@ def detect_user_presence(away_idle_seconds: int = 60) -> Dict[str, Any]:
         "away_idle_seconds": away_idle_seconds,
         "user_away": user_away,
     }
+
+
+def detect_local_network() -> Dict[str, Any]:
+    """Inspect primary outbound IPv4 address locally (zero wire packets) to detect NAT/private LAN."""
+    local_ip: Optional[str] = None
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("192.0.2.1", 80))
+            local_ip = sock.getsockname()[0]
+    except OSError:
+        local_ip = None
+    has_public_ip = False
+    if local_ip:
+        try:
+            has_public_ip = bool(ipaddress.ip_address(local_ip).is_global)
+        except ValueError:
+            has_public_ip = False
+    return {
+        "local_ip": local_ip,
+        "has_public_ip": has_public_ip,
+        "is_private_lan": not has_public_ip,
+    }
+
+
+def is_loopback_webhook(url: Optional[str]) -> bool:
+    if not isinstance(url, str) or not url.strip():
+        return False
+    host = (urllib.parse.urlparse(url.strip()).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def load_teams_network_override(store: Store) -> bool:
+    policy_path = store.home / "automation.json"
+    if not policy_path.is_file():
+        return False
+    try:
+        data = json.loads(policy_path.read_text(encoding="utf-8"))
+        return bool(isinstance(data, dict) and data.get("teams_allow_private_network", False))
+    except (OSError, ValueError):
+        return False
+
+
+def evaluate_teams_network_gate(store: Store, target_url: Optional[str] = None) -> Dict[str, Any]:
+    net = detect_local_network()
+    allow_private = load_teams_network_override(store)
+    if is_loopback_webhook(target_url):
+        paused = False
+    else:
+        paused = (not net["has_public_ip"]) and (not allow_private)
+    ip_label = net["local_ip"] or "无直连公网地址"
+    reason = (
+        f"检测到本机处于家庭/路由器内网（当前 IP: {ip_label}，无公网 IP）："
+        "手机在 Teams 发消息时微软云端无法主动推送到本机，只能靠电脑短连接高频反向轮询 "
+        "Power Platform（强制走企业 VPN Private 隧道），全天空转新建上万次连接，叠加晚高峰或大流量下载时极易造成隧道拥塞与断连，"
+        "因此内网环境下默认自动关闭全部 Teams 消息收发。"
+    ) if paused else ""
+    return {
+        "has_public_ip": net["has_public_ip"],
+        "local_ip": net["local_ip"],
+        "allow_private_network": allow_private,
+        "paused_private_network": paused,
+        "reason": reason,
+    }
+
+
+def configure_teams_network(store: Store, allow_private_network: Optional[bool],
+                            approve: bool) -> Dict[str, Any]:
+    if allow_private_network is None:
+        return evaluate_teams_network_gate(store)
+    require(approve, "Explicit approval required to update Teams private-network policy")
+    policy_path = store.home / "automation.json"
+    data = json.loads(policy_path.read_text(encoding="utf-8")) if policy_path.is_file() else {}
+    if not isinstance(data, dict):
+        data = {}
+    data["teams_allow_private_network"] = bool(allow_private_network)
+    policy_path.write_text(canonical(data), encoding="utf-8")
+    policy_path.chmod(0o600)
+    return evaluate_teams_network_gate(store)
 
 
 def validate_webhook_url(url: str) -> Dict[str, str]:
@@ -182,12 +261,24 @@ def notifier_status(store: Store) -> Dict[str, Any]:
             "workspace": parsed_body.get("workspace"),
         }
     if not cfg:
+        gate = evaluate_teams_network_gate(store)
         return {"configured": False, "enabled": False,
+                "paused_private_network": False,
+                "allow_private_network": gate["allow_private_network"],
+                "local_ip": gate["local_ip"],
                 "machine_name": default_machine_name(), "last_delivery": last_delivery}
+    cfg_enabled = bool(cfg.get("enabled", False))
+    gate = evaluate_teams_network_gate(store, cfg.get("webhook_url"))
+    paused = bool(cfg_enabled and gate["paused_private_network"])
     return {
         "configured": True,
         "kind": cfg.get("kind", "teams_workflows"),
-        "enabled": bool(cfg.get("enabled", False)),
+        "enabled": bool(cfg_enabled and not paused),
+        "configured_enabled": cfg_enabled,
+        "paused_private_network": paused,
+        "allow_private_network": gate["allow_private_network"],
+        "local_ip": gate["local_ip"],
+        "pause_reason": gate["reason"] if paused else "",
         "machine_name": cfg.get("machine_name") or default_machine_name(),
         "host": cfg.get("host"),
         "masked_url": cfg.get("masked_url"),
@@ -358,13 +449,18 @@ def maybe_notify_turn_end(store: Store, client: str, session: str,
     if client in ("copilot", "codex", "codex-hooks"):
         from .relay import load_relay_config
         relay_cfg = load_relay_config(store)
-        if (relay_cfg and relay_cfg.get("enabled", True) and relay_cfg.get("auto_on_stop", True)
-                and store.db.execute("SELECT 1 FROM state WHERE key=?",
-                                     ("relay_session:" + session[:64],)).fetchone()):
-            return {"status": "DELEGATED_TO_INTERACTIVE_RELAY"}
+        if relay_cfg and relay_cfg.get("enabled", True) and relay_cfg.get("auto_on_stop", True):
+            relay_gate = evaluate_teams_network_gate(store, relay_cfg.get("webhook_url"))
+            if (not relay_gate["paused_private_network"]
+                    and store.db.execute("SELECT 1 FROM state WHERE key=?",
+                                         ("relay_session:" + session[:64],)).fetchone()):
+                return {"status": "DELEGATED_TO_INTERACTIVE_RELAY"}
     cfg = load_notifier_config(store)
     if not cfg or not cfg.get("enabled", False):
         return {"status": "DISABLED"}
+    gate = evaluate_teams_network_gate(store, cfg.get("webhook_url"))
+    if gate["paused_private_network"]:
+        return {"status": "PAUSED_PRIVATE_NETWORK", "local_ip": gate["local_ip"], "reason": gate["reason"]}
     presence = None
     if cfg.get("away_only", False):
         presence = detect_user_presence(int(cfg.get("away_idle_seconds", 60)))
@@ -416,6 +512,9 @@ def maybe_notify_mission(store: Store, mission_id: str, sync: bool = False) -> D
     cfg = load_notifier_config(store)
     if not cfg or not cfg.get("enabled", False):
         return {"status": "DISABLED"}
+    gate = evaluate_teams_network_gate(store, cfg.get("webhook_url"))
+    if gate["paused_private_network"]:
+        return {"status": "PAUSED_PRIVATE_NETWORK", "local_ip": gate["local_ip"], "reason": gate["reason"]}
     row = store.db.execute("SELECT workspace,state,body FROM missions WHERE id=?",
                            (mission_id,)).fetchone()
     if row is None or row["state"] not in ("COMPLETED", "PARTIAL", "BUDGET_EXHAUSTED", "WAITING_USER"):

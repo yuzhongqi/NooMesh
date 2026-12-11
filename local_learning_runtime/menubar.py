@@ -21,7 +21,7 @@ from .inbox import load_inbox_config
 from .investigation import time_gauge_summary, time_report, time_summary
 from .knowledge import export_portal
 from .lifecycle import parsed
-from .notifier import default_machine_name, load_notifier_config
+from .notifier import default_machine_name, evaluate_teams_network_gate, load_notifier_config
 from .relay import load_relay_config
 from .tokens import build_token_profiles, evaluate_hit_events, fallback_profile, format_tokens
 
@@ -763,9 +763,22 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
     last_hit_ts = parsed(last_hit_at)
     just_hit = bool(last_hit_ts and (clock - last_hit_ts).total_seconds() <= 20)
 
-    relay_enabled = bool(relay_cfg.get("webhook_url") and relay_cfg.get("enabled", True))
-    inbox_enabled = bool(inbox_cfg.get("reader_url") and inbox_cfg.get("enabled", True))
-    notify_enabled = bool(notif_cfg.get("webhook_url") and notif_cfg.get("enabled", True))
+    relay_configured = bool(relay_cfg.get("webhook_url") and relay_cfg.get("enabled", True))
+    inbox_configured = bool(inbox_cfg.get("reader_url") and inbox_cfg.get("enabled", True))
+    notify_configured = bool(notif_cfg.get("webhook_url") and notif_cfg.get("enabled", True))
+    any_teams_configured = bool(relay_configured or inbox_configured or notify_configured)
+
+    sample_teams_url = (
+        (relay_cfg.get("webhook_url") if relay_configured else None)
+        or (inbox_cfg.get("reader_url") if inbox_configured else None)
+        or (notif_cfg.get("webhook_url") if notify_configured else None)
+    )
+    teams_gate = evaluate_teams_network_gate(store, sample_teams_url)
+    teams_paused_private_ip = bool(any_teams_configured and teams_gate["paused_private_network"])
+
+    relay_enabled = bool(relay_configured and not teams_paused_private_ip)
+    inbox_enabled = bool(inbox_configured and not teams_paused_private_ip)
+    notify_enabled = bool(notify_configured and not teams_paused_private_ip)
 
     dream_receipt = store.db.execute(
         "SELECT max(created_at) FROM client_receipts WHERE event='autoDream'"
@@ -794,11 +807,20 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
             "last_dream_at": last_dream_at,
             "last_dream_ago": relative_time_zh(last_dream_at, clock) if last_dream_at else "尚无记录",
             "authorized_workspaces": list(policy.get("workspaces", [])),
-            "teams_away_only": bool(relay_enabled and relay_cfg.get("away_only")),
+            "teams_away_only": bool(relay_configured and relay_cfg.get("away_only")),
             "teams_inbox": inbox_enabled,
             "teams_relay": relay_enabled,
             "teams_notify": notify_enabled,
+            "teams_inbox_configured": inbox_configured,
+            "teams_relay_configured": relay_configured,
+            "teams_notify_configured": notify_configured,
+            "teams_configured": any_teams_configured,
             "teams_connected": bool(relay_enabled or inbox_enabled or notify_enabled),
+            "teams_paused_private_ip": teams_paused_private_ip,
+            "teams_allow_private_network": bool(teams_gate["allow_private_network"]),
+            "teams_has_public_ip": bool(teams_gate["has_public_ip"]),
+            "teams_local_ip": teams_gate["local_ip"],
+            "teams_pause_reason": teams_gate["reason"] if teams_paused_private_ip else "",
             "teams_away_idle_seconds": int(relay_cfg.get("away_idle_seconds", 60)),
             "teams_poll_seconds": int(inbox_cfg.get("poll_seconds", 8)),
         },

@@ -16,7 +16,8 @@ from .gateway_transport import NoRedirect
 from .learning import privacy_key
 from .lifecycle import parsed
 from .notifier import (_acquire_flow_bearer_token, default_machine_name,
-                       detect_user_presence, format_duration, validate_webhook_url)
+                       detect_user_presence, evaluate_teams_network_gate,
+                       format_duration, validate_webhook_url)
 from .privacy import sanitize
 
 FLOW_API_HOST = "api.flow.microsoft.com"
@@ -122,11 +123,24 @@ def configure_relay(store: Store, approve: bool,
 def relay_status(store: Store) -> Dict[str, Any]:
     cfg = load_relay_config(store)
     if not cfg:
-        return {"configured": False, "enabled": False, "machine_name": default_machine_name()}
+        gate = evaluate_teams_network_gate(store)
+        return {"configured": False, "enabled": False,
+                "paused_private_network": False,
+                "allow_private_network": gate["allow_private_network"],
+                "local_ip": gate["local_ip"],
+                "machine_name": default_machine_name()}
     checked = validate_webhook_url(cfg["webhook_url"])
+    cfg_enabled = bool(cfg.get("enabled", True))
+    gate = evaluate_teams_network_gate(store, cfg["webhook_url"])
+    paused = bool(cfg_enabled and gate["paused_private_network"])
     return {
         "configured": True,
-        "enabled": bool(cfg.get("enabled", True)),
+        "enabled": bool(cfg_enabled and not paused),
+        "configured_enabled": cfg_enabled,
+        "paused_private_network": paused,
+        "allow_private_network": gate["allow_private_network"],
+        "local_ip": gate["local_ip"],
+        "pause_reason": gate["reason"] if paused else "",
         "machine_name": cfg.get("machine_name") or default_machine_name(),
         "auto_on_stop": bool(cfg.get("auto_on_stop", True)),
         "away_only": bool(cfg.get("away_only", False)),
@@ -218,6 +232,11 @@ def send_interactive_relay(store: Store, session: str, heading: str,
     cfg = load_relay_config(store)
     require(cfg is not None and cfg.get("enabled", True), "Interactive Teams relay is not enabled")
     require(turn_source in ("local", "teams"), "turn_source must be local or teams")
+    gate = evaluate_teams_network_gate(store, cfg.get("webhook_url"))
+    if gate["paused_private_network"]:
+        if force:
+            raise RuntimeErrorBase(gate["reason"])
+        return {"status": "PAUSED_PRIVATE_NETWORK", "local_ip": gate["local_ip"], "reason": gate["reason"]}
     if not force and turn_source == "local":
         presence = None
         if cfg.get("away_only", False):
@@ -400,6 +419,8 @@ def maybe_start_codex_relay(store: Store, session: str, workspace: Optional[str]
                             payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     cfg = load_relay_config(store)
     if not cfg or not cfg.get("enabled", True) or not cfg.get("auto_on_stop", True):
+        return None
+    if evaluate_teams_network_gate(store, cfg.get("webhook_url"))["paused_private_network"]:
         return None
     with store.transaction():
         store.db.execute(

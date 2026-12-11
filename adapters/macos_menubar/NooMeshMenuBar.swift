@@ -19,20 +19,77 @@ struct HostStatusSnapshot: Decodable, Equatable {
     let teams_inbox: Bool
     let teams_relay: Bool?
     let teams_notify: Bool?
+    let teams_inbox_configured: Bool?
+    let teams_relay_configured: Bool?
+    let teams_notify_configured: Bool?
+    let teams_configured: Bool?
     let teams_connected: Bool?
+    let teams_paused_private_ip: Bool?
+    let teams_allow_private_network: Bool?
+    let teams_has_public_ip: Bool?
+    let teams_local_ip: String?
+    let teams_pause_reason: String?
     let teams_away_idle_seconds: Int?
     let teams_poll_seconds: Int?
 
+    var isTeamsPausedPrivateIP: Bool {
+        teams_paused_private_ip ?? false
+    }
+
     var isTeamsConnected: Bool {
-        teams_connected ?? (teams_away_only || teams_inbox || (teams_relay ?? false) || (teams_notify ?? false))
+        if isTeamsPausedPrivateIP { return false }
+        return teams_connected ?? (teams_away_only || teams_inbox || (teams_relay ?? false) || (teams_notify ?? false))
+    }
+
+    var isTeamsConfigured: Bool {
+        teams_configured ?? (isTeamsConnected || isTeamsPausedPrivateIP)
     }
 
     var isRelayEnabled: Bool {
-        teams_relay ?? teams_away_only
+        if isTeamsPausedPrivateIP { return false }
+        return teams_relay ?? teams_away_only
+    }
+
+    var isRelayConfigured: Bool {
+        teams_relay_configured ?? isRelayEnabled
+    }
+
+    var isInboxConfigured: Bool {
+        teams_inbox_configured ?? teams_inbox
     }
 
     var isNotifyEnabled: Bool {
-        teams_notify ?? false
+        if isTeamsPausedPrivateIP { return false }
+        return teams_notify ?? false
+    }
+
+    var isNotifyConfigured: Bool {
+        teams_notify_configured ?? isNotifyEnabled
+    }
+
+    var isTeamsAllowPrivateNetwork: Bool {
+        teams_allow_private_network ?? false
+    }
+
+    var hasPublicIP: Bool {
+        teams_has_public_ip ?? true
+    }
+
+    var teamsPillLabel: String {
+        if isTeamsPausedPrivateIP {
+            return "Teams 已暂停"
+        }
+        return isTeamsConnected ? "Teams 远程接力" : "Teams 未打通"
+    }
+
+    var teamsPillHelp: String {
+        if isTeamsPausedPrivateIP {
+            let ipPart = teams_local_ip.map { "（内网 IP \($0)）" } ?? ""
+            return "本机处于路由器内网无公网 IP\(ipPart)，已自动关闭 Teams 消息功能 · 点击查看原因或临时开启"
+        }
+        return isTeamsConnected
+            ? "Teams 远程接力已打通 · 点击查看通道状态或内网自动保护设置"
+            : "本机尚未打通 Teams 远程接力 · 点击查看如何打通"
     }
 }
 
@@ -725,6 +782,29 @@ final class DashboardViewModel: ObservableObject {
                     self.refreshNow()
                 } else {
                     self.showTemporaryToast("切换空闲自动整理状态失败")
+                }
+            }
+        }
+    }
+
+    func setTeamsAllowPrivateNetwork(allowed: Bool) {
+        guard !isBusyAction else { return }
+        isBusyAction = true
+        toastMessage = allowed ? "正在临时强制开启 Teams 远程接力…" : "正在恢复内网无公网 IP 自动关闭…"
+        let localCLI = cli
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let flag = allowed ? "--allow-private-ip" : "--auto-pause-private-ip"
+            let data = localCLI.executeJSON(["teams-network", flag, "--approve"])
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isBusyAction = false
+                if data != nil {
+                    self.showTemporaryToast(
+                        allowed ? "已临时强制开启 Teams 远程接力 📱" : "已恢复内网无公网 IP 自动关闭保护"
+                    )
+                    self.refreshNow()
+                } else {
+                    self.showTemporaryToast("切换 Teams 内网保护策略失败")
                 }
             }
         }
@@ -3191,11 +3271,42 @@ struct TeamsRelayGuideView: View {
     var body: some View {
         let host = vm.snapshot?.host
         let connected = host?.isTeamsConnected ?? false
+        let configured = host?.isTeamsConfigured ?? false
+        let pausedPrivateIP = host?.isTeamsPausedPrivateIP ?? false
+        let allowPrivateIP = host?.isTeamsAllowPrivateNetwork ?? false
+        let hasPublicIP = host?.hasPublicIP ?? true
+        let localIP = host?.teams_local_ip ?? "路由器内网"
         let relayOn = host?.isRelayEnabled ?? false
+        let relayConfigured = host?.isRelayConfigured ?? false
         let inboxOn = host?.teams_inbox ?? false
+        let inboxConfigured = host?.isInboxConfigured ?? false
         let notifyOn = host?.isNotifyEnabled ?? false
+        let notifyConfigured = host?.isNotifyConfigured ?? false
         let awayIdle = host?.teams_away_idle_seconds ?? 60
         let pollSec = host?.teams_poll_seconds ?? 8
+
+        let statusTitle: String = {
+            if pausedPrivateIP {
+                return "内网无公网 IP · 已自动关闭 (\(machineName))"
+            }
+            if connected && !hasPublicIP && allowPrivateIP {
+                return "本机已强制开启（内网环境）· \(machineName)"
+            }
+            return connected ? "本机已打通 · \(machineName)" : "本机尚未打通 · \(machineName)"
+        }()
+
+        let statusSummary: String = {
+            if pausedPrivateIP {
+                return "因为你的 Mac 在家里/路由器内网里没有公网 IP（当前 \(localIP)），手机在 Teams 发消息时微软云端无法主动推送到电脑，只能靠本机每隔 \(pollSec)s 短连接反向轮询 Power Platform。该接口强制走企业 VPN（Global Secure Access）Private 隧道，全天空转会新建上万次隧道连接，叠加晚高峰或大流量下载时极易触发单隧道流上限与队头阻塞导致 VPN 断连，因此已自动关闭全部 Teams 消息功能（已保存的本机密钥配置完整保留）。"
+            }
+            if connected && !hasPublicIP && allowPrivateIP {
+                return "当前本机处于路由器内网（\(localIP)，无公网 IP），已手动绕过内网保护强制开启 Teams 远程接力。回到电脑前办公时建议恢复内网自动关闭，避免后台轮询持续占用企业 VPN Private 隧道导致断连。"
+            }
+            if connected {
+                return "离开电脑或锁屏时，任务完成与关键决策会自动推送到手机 Teams，手机回复即可直接续跑原会话；在电脑前敲字时自动静默免打扰。"
+            }
+            return "打通后，离开电脑时可在手机 Teams 接收交互卡片、点选决策或主动发消息遥控本机 VS Code / Codex 会话。"
+        }()
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -3218,20 +3329,25 @@ struct TeamsRelayGuideView: View {
                                 .fill(connected ? GlassPalette.onlineDot : GlassPalette.standbyDot)
                                 .frame(width: 7, height: 7)
                                 .shadow(color: connected ? GlassPalette.onlineDot.opacity(0.6) : .clear, radius: 3)
-                            Text(connected ? "本机已打通 · \(machineName)" : "本机尚未打通 · \(machineName)")
+                            Text(statusTitle)
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundColor(GlassPalette.primaryLabel)
+                                .lineLimit(1)
                             Spacer()
+                            if !hasPublicIP, let ip = host?.teams_local_ip, !ip.isEmpty {
+                                Text("内网 \(ip)")
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                    .foregroundColor(GlassPalette.secondaryLabel)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(GlassPalette.microCapsuleFill(colorScheme)))
+                            }
                         }
 
-                        Text(
-                            connected
-                                ? "离开电脑或锁屏时，任务完成与关键决策会自动推送到手机 Teams，手机回复即可直接续跑原会话；在电脑前敲字时自动静默免打扰。"
-                                : "打通后，离开电脑时可在手机 Teams 接收交互卡片、点选决策或主动发消息遥控本机 VS Code / Codex 会话。"
-                        )
-                        .font(.system(size: 11))
-                        .foregroundColor(GlassPalette.secondaryLabel)
-                        .fixedSize(horizontal: false, vertical: true)
+                        Text(statusSummary)
+                            .font(.system(size: 11))
+                            .foregroundColor(GlassPalette.secondaryLabel)
+                            .fixedSize(horizontal: false, vertical: true)
 
                         Rectangle()
                             .fill(Color.white.opacity(colorScheme == .dark ? 0.10 : 0.45))
@@ -3244,20 +3360,45 @@ struct TeamsRelayGuideView: View {
                                 ? ((host?.teams_away_only ?? false)
                                     ? "已启用 · 离席 \(awayIdle)s 或锁屏时推送，在岗自动静默"
                                     : "已启用 · 回合完成或待决策时推送 Adaptive Card")
-                                : "未配置 · 支持手机点选按钮或输入文字直接续跑原会话"
+                                : (pausedPrivateIP && relayConfigured
+                                    ? "已随内网无公网 IP 自动关闭 · 原配置已保留（离席 \(awayIdle)s 推送）"
+                                    : "未配置 · 支持手机点选按钮或输入文字直接续跑原会话")
                         )
                         channelRow(
                             title: "手机主动发令收件箱 (inbox-config)",
                             enabled: inboxOn,
                             detail: inboxOn
                                 ? "已启用 · 每 \(pollSec)s 轮询，支持发 @\(machineName) #会话号 指令 或 /new"
-                                : "未配置 · 无需等电脑先发卡片，随时从手机发消息唤醒会话"
+                                : (pausedPrivateIP && inboxConfigured
+                                    ? "已随内网无公网 IP 自动关闭 · 停止每 \(pollSec)s 短连接轮询以保护企业 VPN 隧道"
+                                    : "未配置 · 无需等电脑先发卡片，随时从手机发消息唤醒会话")
                         )
                         channelRow(
                             title: "单向完成通知 (notify-config)",
                             enabled: notifyOn,
-                            detail: notifyOn ? "已启用 · 长任务完成摘要提醒" : "可选 · 仅单向推送任务完成通知"
+                            detail: notifyOn
+                                ? "已启用 · 长任务完成摘要提醒"
+                                : (pausedPrivateIP && notifyConfigured
+                                    ? "已随内网无公网 IP 自动关闭 · 原配置已保留"
+                                    : "可选 · 仅单向推送任务完成通知")
                         )
+
+                        if configured && !hasPublicIP {
+                            HStack(spacing: 8) {
+                                LiquidCapsuleButton(
+                                    title: pausedPrivateIP ? "外出时临时强制开启" : "恢复内网自动关闭",
+                                    systemImage: pausedPrivateIP ? "play.fill" : "pause.fill",
+                                    disabled: vm.isBusyAction,
+                                    action: { vm.setTeamsAllowPrivateNetwork(allowed: pausedPrivateIP) }
+                                )
+                                Text(pausedPrivateIP ? "离席外出需手机远控时可临时打开" : "在电脑前建议关闭以保护 VPN 稳定")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(GlassPalette.tertiaryLabel)
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.top, 2)
+                        }
                     }
                     .padding(12)
                     .liquidDroplet(cornerRadius: 16, emphasized: connected, activeRim: connected, interactiveHover: false)
@@ -3267,7 +3408,7 @@ struct TeamsRelayGuideView: View {
                             Image(systemName: "laptopcomputer.and.iphone")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundColor(GlassPalette.secondaryLabel)
-                            Text(connected ? "如何在另一台新 Mac 上打通" : "如何打通本机 Teams 远程接力")
+                            Text(configured ? "如何在另一台新 Mac 上打通" : "如何打通本机 Teams 远程接力")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(GlassPalette.primaryLabel)
                             Spacer()
@@ -3730,14 +3871,10 @@ struct DashboardPopoverView: View {
                     ServiceStatusItem(
                         symbol: "iphone",
                         dotColor: host.isTeamsConnected ? GlassPalette.onlineDot : GlassPalette.standbyDot,
-                        label: host.isTeamsConnected ? "Teams 远程接力" : "Teams 未打通",
+                        label: host.teamsPillLabel,
                         action: { vm.showList(.teams) }
                     )
-                    .help(
-                        host.isTeamsConnected
-                            ? "Teams 远程接力已打通 · 点击查看通道状态或新机器打通方法"
-                            : "本机尚未打通 Teams 远程接力 · 点击查看如何打通"
-                    )
+                    .help(host.teamsPillHelp)
 
                     ServiceStatusItem(
                         symbol: host.auto_dream ? "moon.fill" : "moon",

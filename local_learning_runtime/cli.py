@@ -36,7 +36,8 @@ from .menubar import (menubar_hits_detail, menubar_item_detail, menubar_list, me
 from .memos import invalidate_memo, propose_memo
 from .investigation import ENDPOINTS, mark_time, record_time, sync_hook_investigation_time, time_report
 from .tokens import record_token_baseline
-from .notifier import configure_notifier, notifier_status, send_test_notification
+from .notifier import (configure_notifier, configure_teams_network,
+                       notifier_status, send_test_notification)
 from .probes import android_node
 from .relay import (cancel_interactive_run, configure_relay, poll_interactive_run,
                     relay_status, send_interactive_relay, set_codex_remote_turn)
@@ -185,6 +186,12 @@ def parser() -> argparse.ArgumentParser:
     inbox_cfg.add_argument("--approve", action="store_true")
     commands.add_parser("inbox-status")
     commands.add_parser("inbox-poll")
+    teams_net = commands.add_parser("teams-network")
+    teams_net.add_argument("--allow-private-ip", dest="allow_private_network",
+                           action="store_true", default=None)
+    teams_net.add_argument("--auto-pause-private-ip", dest="allow_private_network",
+                           action="store_false")
+    teams_net.add_argument("--approve", action="store_true")
     inbox_claim_cmd = commands.add_parser("inbox-claim")
     inbox_claim_cmd.add_argument("--session", required=True)
     inbox_hb = commands.add_parser("inbox-heartbeat")
@@ -591,6 +598,8 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
         return inbox_status(store)
     if args.command == "inbox-poll":
         return poll_proactive_inbox(store)
+    if args.command == "teams-network":
+        return configure_teams_network(store, args.allow_private_network, args.approve)
     if args.command == "inbox-claim":
         return claim_proactive_message(store, args.session)
     if args.command == "inbox-heartbeat":
@@ -929,16 +938,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     output["workspace"] = None
                     output["registered_workspaces"] = reg_list
                     output["authorized_workspaces"] = auth_list
-        elif args.command in ("workspace-candidates",
+        elif args.command in ("workspace-candidates", "teams-network",
                               "menubar-snapshot", "menubar-hits", "menubar-list", "menubar-item", "menubar-status",
                               "menubar-time", "time-start", "time-pause", "time-record",
                               "menubar-start", "menubar-stop", "menubar-update", "menubar-open-portal", "session-title",
                               "bundle-export", "bundle-import", "bundle-conflicts"):
             store = Store(args.home)
+            need_wake_host = False
             try:
                 output = dispatch(store, args)
+                if args.command == "teams-network" and args.allow_private_network is True:
+                    from .inbox import load_inbox_config
+                    icfg = load_inbox_config(store)
+                    need_wake_host = bool(icfg and icfg.get("enabled", True))
             finally:
                 store.close()
+            if need_wake_host:
+                ensure_host(args.home)
         else:
             payload = {"argv": ["--home", str(args.home)] + arguments}
             if args.command == "hook":
