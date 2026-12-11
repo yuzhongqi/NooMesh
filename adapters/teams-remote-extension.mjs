@@ -180,6 +180,12 @@ const session = await joinSession({
                     update_message: "✅ 选择已发回当前 VS Code Session！",
                     force: true,
                 });
+                if (sent.status !== "WAITING" || !sent.run_id) {
+                    return {
+                        resultType: "failure",
+                        textResultForLlm: JSON.stringify(sent),
+                    };
+                }
                 const runId = sent.run_id;
                 const deadline = Date.now() + timeoutSec * 1000;
                 while (Date.now() < deadline) {

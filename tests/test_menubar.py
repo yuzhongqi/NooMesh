@@ -1059,35 +1059,123 @@ class MenuBarDashboardTests(unittest.TestCase):
         self.assertEqual(rows[0]["active_ms"], 35_000)
         self.assertTrue(rows[0]["proof"].startswith("hook:"))
 
-    def test_host_snapshot_reports_teams_connected_and_disabled_states(self):
-        from local_learning_runtime.relay import configure_relay
+    def test_host_snapshot_reports_teams_connected_private_ip_pause_and_override(self):
+        from local_learning_runtime.cli import dispatch, parser
+        from local_learning_runtime.inbox import configure_inbox, poll_proactive_inbox
+        from local_learning_runtime.notifier import configure_notifier, maybe_notify_mission
+        from local_learning_runtime.relay import configure_relay, send_interactive_relay
 
         host0 = menubar_snapshot(self.store)["host"]
         self.assertFalse(host0["teams_connected"])
+        self.assertFalse(host0["teams_configured"])
+        self.assertFalse(host0["teams_paused_private_ip"])
         self.assertFalse(host0["teams_relay"])
         self.assertFalse(host0["teams_inbox"])
         self.assertFalse(host0["teams_notify"])
 
-        # Configure interactive relay (even with away_only=False, teams_connected must be True!)
+        cloud_relay_url = (
+            "https://example.api.powerplatform.com/powerautomate/automations/direct/"
+            "workflows/abc/triggers/manual/paths/invoke"
+        )
+        cloud_inbox_url = (
+            "https://example.api.powerplatform.com/powerautomate/automations/direct/"
+            "workflows/reader/triggers/manual/paths/invoke"
+        )
         configure_relay(
             self.store,
             approve=True,
-            webhook_url="https://example.api.powerplatform.com/powerautomate/automations/direct/workflows/abc/triggers/manual/paths/invoke",
+            webhook_url=cloud_relay_url,
             environment_id="env-1",
             flow_id="flow-1",
             away_only=False,
             away_idle_seconds=45,
         )
-        host1 = menubar_snapshot(self.store)["host"]
-        self.assertTrue(host1["teams_connected"])
-        self.assertTrue(host1["teams_relay"])
-        self.assertFalse(host1["teams_away_only"])
-        self.assertEqual(host1["teams_away_idle_seconds"], 45)
+        configure_inbox(
+            self.store,
+            approve=True,
+            reader_url=cloud_inbox_url,
+            poll_seconds=6,
+        )
+        configure_notifier(
+            self.store,
+            approve=True,
+            webhook_url=cloud_relay_url,
+            min_duration_seconds=30,
+        )
 
-        # Disabling relay drops teams_connected back to False
+        # 1) On router/home private IP (no public IP), all cloud Teams channels auto-pause by default
+        with patch("local_learning_runtime.notifier.detect_local_network", return_value={
+            "local_ip": "192.168.110.157",
+            "has_public_ip": False,
+            "is_private_lan": True,
+        }):
+            host_priv = menubar_snapshot(self.store)["host"]
+            self.assertTrue(host_priv["teams_configured"])
+            self.assertTrue(host_priv["teams_relay_configured"])
+            self.assertTrue(host_priv["teams_inbox_configured"])
+            self.assertTrue(host_priv["teams_notify_configured"])
+            self.assertTrue(host_priv["teams_paused_private_ip"])
+            self.assertFalse(host_priv["teams_connected"])
+            self.assertFalse(host_priv["teams_relay"])
+            self.assertFalse(host_priv["teams_inbox"])
+            self.assertFalse(host_priv["teams_notify"])
+            self.assertEqual(host_priv["teams_local_ip"], "192.168.110.157")
+            self.assertIn("无公网 IP", host_priv["teams_pause_reason"])
+            self.assertIn("Private 隧道", host_priv["teams_pause_reason"])
+
+            # Verify runtime execution of inbox poll, relay send, and mission notifier are all blocked cleanly
+            self.assertEqual(poll_proactive_inbox(self.store)["status"], "PAUSED_PRIVATE_NETWORK")
+            self.assertEqual(
+                send_interactive_relay(self.store, "s1", "Done", "Summary")["status"],
+                "PAUSED_PRIVATE_NETWORK",
+            )
+            self.assertEqual(
+                maybe_notify_mission(self.store, "nonexistent", sync=True)["status"],
+                "PAUSED_PRIVATE_NETWORK",
+            )
+
+            # 2) One-click manual override enables Teams channels while behind router NAT
+            allow_args = parser().parse_args(["teams-network", "--allow-private-ip", "--approve"])
+            dispatch(self.store, allow_args)
+            host_forced = menubar_snapshot(self.store)["host"]
+            self.assertTrue(host_forced["teams_allow_private_network"])
+            self.assertFalse(host_forced["teams_paused_private_ip"])
+            self.assertTrue(host_forced["teams_connected"])
+            self.assertTrue(host_forced["teams_relay"])
+            self.assertTrue(host_forced["teams_inbox"])
+            self.assertTrue(host_forced["teams_notify"])
+            self.assertEqual(host_forced["teams_away_idle_seconds"], 45)
+            self.assertIn("demo/android", host_forced["authorized_workspaces"])
+
+            # 3) Restoring auto-pause returns to paused state without losing saved channel configs
+            pause_args = parser().parse_args(["teams-network", "--auto-pause-private-ip", "--approve"])
+            dispatch(self.store, pause_args)
+            host_restored = menubar_snapshot(self.store)["host"]
+            self.assertFalse(host_restored["teams_allow_private_network"])
+            self.assertTrue(host_restored["teams_paused_private_ip"])
+            self.assertFalse(host_restored["teams_connected"])
+            self.assertTrue(host_restored["teams_configured"])
+
+        # 4) On a public routable IP, Teams connects automatically without requiring override
+        with patch("local_learning_runtime.notifier.detect_local_network", return_value={
+            "local_ip": "20.190.151.10",
+            "has_public_ip": True,
+            "is_private_lan": False,
+        }):
+            host_pub = menubar_snapshot(self.store)["host"]
+            self.assertFalse(host_pub["teams_paused_private_ip"])
+            self.assertTrue(host_pub["teams_connected"])
+            self.assertTrue(host_pub["teams_relay"])
+            self.assertFalse(host_pub["teams_away_only"])
+
+        # 5) Disabling all channels drops teams_configured and teams_paused_private_ip back to False
         configure_relay(self.store, approve=True, enabled=False)
+        configure_inbox(self.store, approve=True, enabled=False)
+        configure_notifier(self.store, approve=True, enabled=False)
         host2 = menubar_snapshot(self.store)["host"]
         self.assertFalse(host2["teams_connected"])
+        self.assertFalse(host2["teams_configured"])
+        self.assertFalse(host2["teams_paused_private_ip"])
         self.assertFalse(host2["teams_relay"])
 
     def test_host_snapshot_reports_auto_dream_toggle_and_metadata(self):

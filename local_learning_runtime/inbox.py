@@ -19,7 +19,7 @@ from .gateway_transport import NoRedirect
 from .learning import privacy_key, tokenize
 from .lifecycle import parsed
 from .notifier import (_deliver_sync, build_teams_payload, default_machine_name,
-                       load_notifier_config, validate_webhook_url)
+                       evaluate_teams_network_gate, load_notifier_config, validate_webhook_url)
 from .privacy import sanitize
 from .relay import _cached_bearer_token, load_relay_config, send_interactive_relay
 
@@ -170,11 +170,24 @@ def inbox_status(store: Store) -> Dict[str, Any]:
     cursor_row = store.db.execute("SELECT value FROM state WHERE key='inbox_last_msg_id'").fetchone()
     live = active_live_sessions(store)
     if not cfg:
-        return {"configured": False, "enabled": False, "live_sessions": len(live)}
+        gate = evaluate_teams_network_gate(store)
+        return {"configured": False, "enabled": False,
+                "paused_private_network": False,
+                "allow_private_network": gate["allow_private_network"],
+                "local_ip": gate["local_ip"],
+                "live_sessions": len(live)}
     checked = validate_webhook_url(cfg["reader_url"])
+    cfg_enabled = bool(cfg.get("enabled", True))
+    gate = evaluate_teams_network_gate(store, cfg["reader_url"])
+    paused = bool(cfg_enabled and gate["paused_private_network"])
     return {
         "configured": True,
-        "enabled": bool(cfg.get("enabled", True)),
+        "enabled": bool(cfg_enabled and not paused),
+        "configured_enabled": cfg_enabled,
+        "paused_private_network": paused,
+        "allow_private_network": gate["allow_private_network"],
+        "local_ip": gate["local_ip"],
+        "pause_reason": gate["reason"] if paused else "",
         "machine_name": cfg.get("machine_name") or default_machine_name(),
         "masked_url": checked["masked_url"],
         "poll_seconds": int(cfg.get("poll_seconds", 8)),
@@ -391,6 +404,15 @@ def poll_proactive_inbox(store: Store, messages_override: Optional[List[Dict[str
     cfg = load_inbox_config(store)
     if not cfg or not cfg.get("enabled", True):
         return {"status": "DISABLED", "processed": []}
+    if messages_override is None:
+        gate = evaluate_teams_network_gate(store, cfg.get("reader_url"))
+        if gate["paused_private_network"]:
+            return {
+                "status": "PAUSED_PRIVATE_NETWORK",
+                "local_ip": gate["local_ip"],
+                "reason": gate["reason"],
+                "processed": [],
+            }
     messages = (messages_override if messages_override is not None
                 else fetch_chat_messages(store, cfg["reader_url"], top=5))
     # Sort chronologically by numeric Teams message ID (or string fallback)

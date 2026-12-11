@@ -216,11 +216,14 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
                 update_message="✅ 选择已发回当前 Session！",
                 force=True,
             )
-            result = wait_for_interactive_run(
-                store, sent["run_id"],
-                timeout_seconds=int(args.get("timeout_seconds", 900)),
-                poll_interval=0.2,
-            )
+            if sent.get("status") != "WAITING" or not sent.get("run_id"):
+                result = sent
+            else:
+                result = wait_for_interactive_run(
+                    store, sent["run_id"],
+                    timeout_seconds=int(args.get("timeout_seconds", 900)),
+                    poll_interval=0.2,
+                )
         elif params["name"] in ("local_learning_validators", "local_learning_validate"):
             found = discover(store, Path(args["cwd"]), args["session"], args.get("platform"))
             require(found["status"] == "DISCOVERED", "Validator workspace discovery: " + found["status"])

@@ -53,6 +53,7 @@ Most coding-agent "memory" features are invisible, single-vendor prose scratchpa
   - **Presence-Aware Continuation (`--away-only`)**: Queries macOS `IOConsoleUsers` screen-lock state and `HIDIdleTime` so local turns stay silent while you are actively typing at your Mac, and seamlessly switch to Microsoft Teams Adaptive Cards (`PostCardAndWaitForResponse` with Entra ID `az` Bearer auth) when your screen locks or goes idle.
   - **Mid-Turn Mobile Decisions**: Send radio-button + free-text Adaptive Cards mid-turn from VS Code (`ask_teams_choice`) or any MCP client (`local_learning_ask_choice`) and resume execution immediately upon mobile reply.
   - **Proactive Chat Router & Multi-Mac Isolation (`llr inbox-*`)**: Type plain messages directly into your private Teams `Workflows` chat (`@MachineName`, `#sessionPrefix`, `/sessions`, `/new`) to steer matching idle sessions or spawn bounded sessions across multiple Macs sharing one Teams account.
+  - **Private-LAN / VPN Tunnel Guard (`llr teams-network`)**: Automatically pauses cloud Teams channels when the Mac sits behind router NAT without a public IP (preventing continuous Power Platform short-connection polling from saturating Global Secure Access `Private` tunnels), with a clear explanation and one-click temporary override in the Menu Bar HUD.
 - **Zero-Dependency, Private-by-Default Core & Bounded Missions**
   - Pure Python 3.9+ standard library (`dependencies = []`), `0700` private state home (`~/.local-learning-runtime`), deterministic HMAC secret/PII redaction, and approval-gated active-learning missions with hard-capped model budget reservations.
 
@@ -338,6 +339,8 @@ llr session-title --session <session_id> --title "<Phenomenon>: <Root cause / ta
 pbpaste | llr relay-config --webhook-stdin --env-id "<ENV_ID>" --flow-id "<FLOW_ID>" \
   --machine-name "MacStudio" --away-only --away-idle 60 --auto-on-stop --approve
 pbpaste | llr inbox-config --reader-stdin --poll-seconds 6 --default-cwd "<path>" --allow-new-sessions --approve
+llr teams-network --allow-private-ip --approve       # Temporarily force-enable while behind router NAT
+llr teams-network --auto-pause-private-ip --approve  # Restore default private-IP auto-pause
 ```
 
 ### Exposed MCP Tools (`local_learning` server)

@@ -157,8 +157,16 @@ class AgentServer(socketserver.ThreadingUnixStreamServer):
             row = None
             try:
                 from .inbox import load_inbox_config, poll_proactive_inbox
+                from .notifier import evaluate_teams_network_gate
                 inbox_cfg = load_inbox_config(store)
-                inbox_enabled = bool(inbox_cfg and inbox_cfg.get("enabled", True))
+                inbox_gate = evaluate_teams_network_gate(
+                    store, inbox_cfg.get("reader_url") if inbox_cfg else None
+                )
+                inbox_enabled = bool(
+                    inbox_cfg
+                    and inbox_cfg.get("enabled", True)
+                    and not inbox_gate["paused_private_network"]
+                )
                 if inbox_enabled:
                     poll_every = max(3, int(inbox_cfg.get("poll_seconds", 8)))
                     if time.monotonic() - self.last_inbox_poll >= poll_every:
