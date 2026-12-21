@@ -1567,6 +1567,7 @@ struct LiquidDropletModifier: ViewModifier {
                     GlassPalette.specularRimGradient(colorScheme, active: activeRim),
                     lineWidth: activeRim ? 1.0 : 0.8
                 )
+                .allowsHitTesting(false)
             )
             .onContinuousHover { phase in
                 guard interactiveHover else { return }
@@ -2475,6 +2476,7 @@ struct KnowledgeKindTag: View {
                         GlassPalette.specularRimGradient(colorScheme, active: isHovering),
                         lineWidth: isHovering ? 0.85 : 0.55
                     )
+                    .allowsHitTesting(false)
             )
             .contentShape(Capsule())
         }
