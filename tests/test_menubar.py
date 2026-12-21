@@ -1200,6 +1200,72 @@ class MenuBarDashboardTests(unittest.TestCase):
         host_back = menubar_snapshot(self.store)["host"]
         self.assertTrue(host_back["auto_dream"])
 
+    def test_menubar_workspace_add_lights_up_first_handles_duplicates_and_collisions(self):
+        fresh_home = self.root / "fresh-state"
+        fresh_store = Store(fresh_home)
+        try:
+            snap0 = menubar_snapshot(fresh_store)
+            self.assertEqual(snap0["totals"]["workspaces"], 0)
+            self.assertEqual(snap0["workspaces"], [])
+
+            # 1) First folder drop lights up the workspace ("已点亮工作区：...") and auto-detects Android
+            team_a_app = self.root / "team-a" / "mobile-app"
+            (team_a_app / "app" / "src" / "main").mkdir(parents=True)
+            (team_a_app / "app" / "src" / "main" / "AndroidManifest.xml").write_text("<manifest/>")
+            fresh_store.close()
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc1 = main(["--home", str(fresh_home), "menubar-workspace-add", "--root", str(team_a_app), "--approve"])
+            self.assertEqual(rc1, 0)
+            out1 = json.loads(buf.getvalue())
+            self.assertEqual(out1["status"], "ADDED")
+            self.assertEqual(out1["total_workspaces"], 1)
+            self.assertIn("已点亮工作区：mobile-app/android", out1["message"])
+
+            # 2) Dropping the same folder again is idempotent
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = main(["--home", str(fresh_home), "menubar-workspace-add", "--root", str(team_a_app), "--approve"])
+            self.assertEqual(rc2, 0)
+            out2 = json.loads(buf2.getvalue())
+            self.assertEqual(out2["status"], "ALREADY_REGISTERED")
+            self.assertEqual(out2["total_workspaces"], 1)
+
+            # 3) Dropping another checkout with the same leaf folder name disambiguates cleanly
+            team_b_app = self.root / "team-b" / "mobile-app"
+            (team_b_app / "app" / "src" / "main").mkdir(parents=True)
+            (team_b_app / "app" / "src" / "main" / "AndroidManifest.xml").write_text("<manifest/>")
+            buf3 = io.StringIO()
+            with redirect_stdout(buf3):
+                rc3 = main(["--home", str(fresh_home), "menubar-workspace-add", "--root", str(team_b_app), "--approve"])
+            self.assertEqual(rc3, 0)
+            out3 = json.loads(buf3.getvalue())
+            self.assertEqual(out3["status"], "ADDED")
+            self.assertEqual(out3["added"][0]["workspace"], "team-b-mobile-app/android")
+            self.assertEqual(out3["total_workspaces"], 2)
+
+            # 4) Dropping a regular file returns structured FAILED (exit code 2) for toast display
+            some_file = team_a_app / "README.md"
+            some_file.write_text("hi\n")
+            buf4 = io.StringIO()
+            with redirect_stdout(buf4):
+                rc4 = main(["--home", str(fresh_home), "menubar-workspace-add", "--root", str(some_file), "--approve"])
+            self.assertEqual(rc4, 2)
+            out4 = json.loads(buf4.getvalue())
+            self.assertEqual(out4["status"], "FAILED")
+            self.assertIn("请拖入项目文件夹", out4["message"])
+
+            fresh_store = Store(fresh_home)
+            snap_after = menubar_snapshot(fresh_store)
+            self.assertEqual(snap_after["totals"]["workspaces"], 2)
+            ws_ids = [w["id"] for w in snap_after["workspaces"]]
+            self.assertIn("mobile-app/android", ws_ids)
+            self.assertIn("team-b-mobile-app/android", ws_ids)
+            self.assertTrue(all(w["authorized"] and w["exists"] for w in snap_after["workspaces"]))
+        finally:
+            fresh_store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

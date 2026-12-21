@@ -100,8 +100,23 @@ struct TotalsSnapshot: Decodable, Equatable {
     let claims: Int
     let solutions: Int
     let themes: Int
+    let workspaces: Int?
     let open_sessions: Int
     let active_sessions: Int
+}
+
+struct WorkspaceSummaryItem: Decodable, Identifiable, Equatable {
+    let id: String
+    let root: String
+    let platform: String
+    let exists: Bool
+    let authorized: Bool
+    let is_primary: Bool
+    let memos: Int
+    let claims: Int
+    let solutions: Int
+    let total_knowledge: Int
+    let open_sessions: Int
 }
 
 struct GasGaugeSnapshot: Decodable, Equatable {
@@ -202,12 +217,34 @@ struct MenuBarSnapshot: Decodable, Equatable {
     let last_hit_ago: String
     let host: HostStatusSnapshot
     let totals: TotalsSnapshot
+    let workspaces: [WorkspaceSummaryItem]?
     let gas_gauge: GasGaugeSnapshot
     let time_gauge: TimeGaugeSnapshot?
     let investigation_time: InvestigationSummary?
     let frequent_knowledge: [FrequentKnowledgeItem]
     var live_sessions: [LiveSessionItem]
     let recent_activity: [ActivityFeedItem]
+
+    var resolvedWorkspaces: [WorkspaceSummaryItem] {
+        if let workspaces = workspaces {
+            return workspaces
+        }
+        return (host.authorized_workspaces ?? []).map { wsId in
+            WorkspaceSummaryItem(
+                id: wsId,
+                root: "",
+                platform: wsId.components(separatedBy: "/").last ?? "generic",
+                exists: true,
+                authorized: true,
+                is_primary: wsId == primary_workspace,
+                memos: 0,
+                claims: 0,
+                solutions: 0,
+                total_knowledge: 0,
+                open_sessions: 0
+            )
+        }
+    }
 
     func hasSameVisibleContent(as other: MenuBarSnapshot?) -> Bool {
         guard let other = other else { return false }
@@ -217,6 +254,7 @@ struct MenuBarSnapshot: Decodable, Equatable {
             && last_hit_ago == other.last_hit_ago
             && host == other.host
             && totals == other.totals
+            && workspaces == other.workspaces
             && gas_gauge == other.gas_gauge
             && time_gauge == other.time_gauge
             && investigation_time == other.investigation_time
@@ -340,7 +378,7 @@ struct KnowledgeCatalog: Decodable {
 }
 
 enum DashboardList: Equatable {
-    case overview, hits, time, teams, dream, catalog(KnowledgeCategory)
+    case overview, hits, time, teams, dream, workspaces, catalog(KnowledgeCategory)
 
     var backTitle: String {
         switch self {
@@ -349,6 +387,7 @@ enum DashboardList: Equatable {
         case .time: return "返回时间明细"
         case .teams: return "返回 Teams 接力"
         case .dream: return "返回空闲自动整理"
+        case .workspaces: return "返回工作区列表"
         case .catalog(let kind): return "返回\(kind.title)"
         }
     }
@@ -536,6 +575,70 @@ struct MenuBarUpdateResponse: Decodable {
     let relaunch_required: Bool?
     let relaunch_argv: [String]?
     let message: String
+}
+
+struct WorkspaceAddResponse: Decodable {
+    struct Entry: Decodable {
+        let workspace: String
+        let root: String
+        let platform: String
+    }
+
+    let status: String
+    let added: [Entry]?
+    let already_registered: [Entry]?
+    let total_workspaces: Int?
+    let message: String
+}
+
+private func extractDroppedFileURLs(
+    from providers: [NSItemProvider],
+    completion: @escaping ([URL]) -> Void
+) -> Bool {
+    let matching = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+    guard !matching.isEmpty else { return false }
+    let lock = NSLock()
+    var collected: [URL] = []
+    let group = DispatchGroup()
+
+    for provider in matching {
+        group.enter()
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            defer { group.leave() }
+            var rawURL: URL? = nil
+            if let url = item as? URL {
+                rawURL = url
+            } else if let nsurl = item as? NSURL {
+                rawURL = nsurl as URL
+            } else if let data = item as? Data {
+                rawURL = URL(dataRepresentation: data, relativeTo: nil)
+            } else if let str = item as? String {
+                rawURL = str.hasPrefix("file://") ? URL(string: str) : URL(fileURLWithPath: str)
+            }
+            if let resolved = rawURL.map({ (($0 as NSURL).filePathURL ?? $0).standardizedFileURL }) {
+                lock.lock()
+                collected.append(resolved)
+                lock.unlock()
+            }
+        }
+    }
+
+    group.notify(queue: .main) {
+        completion(collected)
+    }
+    return true
+}
+
+private func abbreviateHomePath(_ rawPath: String) -> String {
+    guard !rawPath.isEmpty else { return "" }
+    let home = NSHomeDirectory()
+    if rawPath == home {
+        return "~"
+    }
+    if rawPath.hasPrefix(home + "/") {
+        return "~" + String(rawPath.dropFirst(home.count))
+    }
+    return rawPath
 }
 
 // MARK: - CLI Configuration
@@ -941,6 +1044,73 @@ final class DashboardViewModel: ObservableObject {
                     self.showTemporaryToast("导入失败：请确认本机已注册对应工作区")
                 }
             }
+        }
+    }
+
+    func pickAndAddWorkspaces() {
+        guard !isBusyAction else { return }
+        onSuspendAutoDismiss?(true)
+        let openPanel = NSOpenPanel()
+        openPanel.title = "选择要接入 NooMesh 的项目文件夹"
+        openPanel.message = "NooMesh 将自动识别平台类型（Android / iOS / 通用）并开启本地经验保护"
+        openPanel.prompt = "添加并点亮"
+        openPanel.canChooseFiles = false
+        openPanel.canChooseDirectories = true
+        openPanel.allowsMultipleSelection = true
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        let response = openPanel.runModal()
+        onSuspendAutoDismiss?(false)
+        guard response == .OK, !openPanel.urls.isEmpty else { return }
+        addWorkspaces(urls: openPanel.urls)
+    }
+
+    func handleWorkspaceDrop(_ providers: [NSItemProvider]) -> Bool {
+        extractDroppedFileURLs(from: providers) { [weak self] urls in
+            guard let self = self, !urls.isEmpty else { return }
+            if urls.count == 1 && urls[0].pathExtension.lowercased() == "noomesh" {
+                self.importBundleFile(at: urls[0])
+                return
+            }
+            self.addWorkspaces(urls: urls)
+        }
+    }
+
+    func addWorkspaces(urls: [URL]) {
+        guard !isBusyAction, !urls.isEmpty else { return }
+        isBusyAction = true
+        let folderName = urls.count == 1 ? urls[0].lastPathComponent : "\(urls.count) 个文件夹"
+        toastMessage = "正在接入工作区 \(folderName)…"
+        let localCLI = cli
+        var args = ["menubar-workspace-add"]
+        for url in urls {
+            args += ["--root", url.path]
+        }
+        args.append("--approve")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let data = localCLI.executeJSON(args)
+            let decoded: WorkspaceAddResponse? = data.flatMap {
+                try? JSONDecoder().decode(WorkspaceAddResponse.self, from: $0)
+            }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isBusyAction = false
+                if let resp = decoded {
+                    self.showTemporaryToast(resp.message)
+                    self.refreshDashboardAndList()
+                } else {
+                    self.showTemporaryToast("添加工作区失败，请确认拖入的是有效的项目文件夹")
+                }
+            }
+        }
+    }
+
+    func revealWorkspaceInFinder(_ path: String) {
+        guard !path.isEmpty else { return }
+        let url = URL(fileURLWithPath: path)
+        if FileManager.default.fileExists(atPath: path) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            showTemporaryToast("该目录当前在磁盘上不存在")
         }
     }
 
@@ -1424,10 +1594,13 @@ struct ServiceStatusItem: View {
     let label: String
     var symbolColor: Color? = nil
     var symbolGlow: Bool = false
+    var isDropTargeted: Bool = false
+    var showChevron: Bool = true
     var action: (() -> Void)? = nil
 
     private var pillContent: some View {
-        HStack(spacing: 4.5) {
+        let highlighted = isDropTargeted || (action != nil && isHovering)
+        return HStack(spacing: 4) {
             if let dot = dotColor {
                 Circle()
                     .fill(dot)
@@ -1437,38 +1610,50 @@ struct ServiceStatusItem: View {
             if let sym = symbol {
                 Image(systemName: sym)
                     .font(.system(size: 9.5, weight: .medium))
-                    .foregroundColor(symbolColor ?? GlassPalette.secondaryLabel)
+                    .foregroundColor(
+                        isDropTargeted
+                            ? Color(nsColor: .controlAccentColor)
+                            : (symbolColor ?? GlassPalette.secondaryLabel)
+                    )
                     .shadow(
                         color: symbolGlow ? (symbolColor ?? GlassPalette.secondaryLabel).opacity(0.5) : .clear,
                         radius: 2.5, x: 0, y: 0
                     )
             }
             Text(label)
-                .font(.system(size: 10.5, weight: action != nil && isHovering ? .medium : .regular))
-                .foregroundColor(action != nil && isHovering ? GlassPalette.primaryLabel : GlassPalette.secondaryLabel)
-            if action != nil {
+                .font(.system(size: 10.5, weight: highlighted ? .medium : .regular))
+                .foregroundColor(highlighted ? GlassPalette.primaryLabel : GlassPalette.secondaryLabel)
+                .lineLimit(1)
+            if action != nil && showChevron {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 7.5, weight: .semibold))
-                    .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
+                    .foregroundColor(highlighted ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
             }
         }
-        .padding(.horizontal, 8)
+        .fixedSize(horizontal: true, vertical: false)
+        .padding(.horizontal, 7.5)
         .padding(.vertical, 3.5)
         .background(
             Capsule()
                 .fill(
-                    action != nil && isHovering
-                        ? (colorScheme == .dark ? Color.white.opacity(0.16) : Color.white.opacity(0.72))
-                        : GlassPalette.microCapsuleFill(colorScheme)
+                    isDropTargeted
+                        ? Color(nsColor: .controlAccentColor).opacity(colorScheme == .dark ? 0.28 : 0.18)
+                        : (action != nil && isHovering
+                            ? (colorScheme == .dark ? Color.white.opacity(0.16) : Color.white.opacity(0.72))
+                            : GlassPalette.microCapsuleFill(colorScheme))
                 )
         )
         .overlay(
             Capsule()
                 .strokeBorder(
-                    GlassPalette.specularRimGradient(colorScheme, active: action != nil && isHovering),
-                    lineWidth: 0.65
+                    isDropTargeted
+                        ? AnyShapeStyle(Color(nsColor: .controlAccentColor).opacity(0.85))
+                        : AnyShapeStyle(GlassPalette.specularRimGradient(colorScheme, active: action != nil && isHovering)),
+                    lineWidth: isDropTargeted ? 1.15 : 0.65
                 )
         )
+        .scaleEffect(isDropTargeted ? 1.03 : 1.0)
+        .animation(.easeOut(duration: 0.14), value: isDropTargeted)
     }
 
     var body: some View {
@@ -3684,9 +3869,267 @@ struct AutoDreamGuideView: View {
     }
 }
 
+struct WorkspaceDropAddCard: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovering = false
+    @State private var isDropTargeted = false
+    let disabled: Bool
+    let onPickFolder: () -> Void
+    let onDropProviders: ([NSItemProvider]) -> Bool
+
+    private static let litFolderColor = Color(red: 0.22, green: 0.68, blue: 0.98)
+
+    var body: some View {
+        let active = isDropTargeted || (isHovering && !disabled)
+        Button(action: onPickFolder) {
+            HStack(spacing: 10) {
+                ZStack {
+                    Circle()
+                        .fill(
+                            isDropTargeted
+                                ? Self.litFolderColor.opacity(colorScheme == .dark ? 0.26 : 0.18)
+                                : GlassPalette.microCapsuleFill(colorScheme)
+                        )
+                        .frame(width: 32, height: 32)
+                    Image(systemName: isDropTargeted ? "folder.fill.badge.plus" : "folder.badge.plus")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(isDropTargeted ? Self.litFolderColor : GlassPalette.primaryLabel)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isDropTargeted ? "松开鼠标即可接入工作区" : "添加工作区")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(GlassPalette.primaryLabel)
+                    Text("将项目文件夹直接拖入此区域，或点击从访达选择（自动识别 Android / iOS / 通用）")
+                        .font(.system(size: 10))
+                        .foregroundColor(GlassPalette.secondaryLabel)
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "plus.circle.fill")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(active ? Self.litFolderColor : GlassPalette.tertiaryLabel)
+            }
+            .padding(11.5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(
+                        isDropTargeted
+                            ? AnyShapeStyle(Self.litFolderColor.opacity(colorScheme == .dark ? 0.18 : 0.12))
+                            : AnyShapeStyle(GlassPalette.bodyGradient(colorScheme, emphasized: active))
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(
+                        isDropTargeted ? Self.litFolderColor : GlassPalette.secondaryLabel.opacity(active ? 0.55 : 0.32),
+                        style: StrokeStyle(lineWidth: isDropTargeted ? 1.3 : 1.0, dash: [5, 3.5])
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .scaleEffect(isDropTargeted ? 1.012 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: isDropTargeted)
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.55 : 1.0)
+        .onHover { isHovering = $0 }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted, perform: onDropProviders)
+        .help("拖入文件夹或点击选择目录以添加新工作区")
+    }
+}
+
+struct WorkspaceListView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject var vm: DashboardViewModel
+
+    static let litFolderColor = Color(red: 0.22, green: 0.68, blue: 0.98)
+
+    private func platformLabel(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "android": return "Android"
+        case "ios": return "iOS"
+        default: return "通用"
+        }
+    }
+
+    var body: some View {
+        let workspaces = vm.snapshot?.resolvedWorkspaces ?? []
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                LiquidCapsuleButton(
+                    title: "返回概览",
+                    systemImage: "chevron.left",
+                    disabled: false,
+                    action: { vm.showList(.overview) }
+                )
+                Spacer()
+                Text("工作区 (\(workspaces.count))")
+                    .font(.headline)
+            }
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 8.5) {
+                    if workspaces.isEmpty {
+                        VStack(spacing: 7) {
+                            Image(systemName: "folder.badge.plus")
+                                .font(.system(size: 24, weight: .light))
+                                .foregroundColor(GlassPalette.tertiaryLabel)
+                            Text("尚未接入本地工作区")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(GlassPalette.primaryLabel)
+                            Text("将任意代码仓库文件夹拖入下方区域，NooMesh 将自动点亮本地经验库。")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(GlassPalette.secondaryLabel)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 18)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 22)
+                    } else {
+                        ForEach(workspaces) { item in
+                            workspaceCard(item)
+                        }
+                    }
+
+                    WorkspaceDropAddCard(
+                        disabled: vm.isBusyAction,
+                        onPickFolder: { vm.pickAndAddWorkspaces() },
+                        onDropProviders: { providers in vm.handleWorkspaceDrop(providers) }
+                    )
+                    .padding(.top, 2)
+                }
+                .padding(.vertical, 2)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func workspaceCard(_ item: WorkspaceSummaryItem) -> some View {
+        let isHealthy = item.exists && item.authorized
+        return VStack(alignment: .leading, spacing: 6.5) {
+            HStack(spacing: 6.5) {
+                Image(systemName: item.exists ? "folder.fill" : "folder.badge.questionmark")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(
+                        isHealthy
+                            ? Self.litFolderColor
+                            : (item.exists ? GlassPalette.secondaryLabel : Color(nsColor: .systemOrange))
+                    )
+                    .shadow(color: isHealthy ? Self.litFolderColor.opacity(0.42) : .clear, radius: 2.5)
+
+                Text(item.id)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(GlassPalette.primaryLabel)
+                    .lineLimit(1)
+
+                Text(platformLabel(item.platform))
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundColor(GlassPalette.secondaryLabel)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(GlassPalette.microCapsuleFill(colorScheme)))
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(GlassPalette.specularRimGradient(colorScheme), lineWidth: 0.5)
+                    )
+
+                if item.open_sessions > 0 {
+                    HStack(spacing: 3.5) {
+                        Circle()
+                            .fill(GlassPalette.onlineDot)
+                            .frame(width: 5.5, height: 5.5)
+                        Text("会话 ×\(item.open_sessions)")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundColor(GlassPalette.primaryLabel)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(GlassPalette.microCapsuleFill(colorScheme)))
+                } else if item.is_primary {
+                    Text("主工作区")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundColor(GlassPalette.secondaryLabel)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(GlassPalette.microCapsuleFill(colorScheme)))
+                }
+
+                Spacer(minLength: 4)
+
+                if !item.root.isEmpty {
+                    Button(action: {
+                        vm.copyText(item.root, toast: "已复制工作区路径")
+                    }) {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(GlassPalette.secondaryLabel)
+                            .frame(width: 22, height: 22)
+                            .background(Circle().fill(GlassPalette.microCapsuleFill(colorScheme)))
+                    }
+                    .buttonStyle(.plain)
+                    .help("复制目录路径")
+
+                    Button(action: {
+                        vm.revealWorkspaceInFinder(item.root)
+                    }) {
+                        Image(systemName: "arrow.up.forward.app")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(GlassPalette.secondaryLabel)
+                            .frame(width: 22, height: 22)
+                            .background(Circle().fill(GlassPalette.microCapsuleFill(colorScheme)))
+                    }
+                    .buttonStyle(.plain)
+                    .help("在访达中定位该目录")
+                }
+            }
+
+            if !item.root.isEmpty {
+                Text(abbreviateHomePath(item.root))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(GlassPalette.secondaryLabel)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+            }
+
+            HStack(spacing: 8) {
+                if item.total_knowledge > 0 {
+                    Text("经验 \(item.memos) · 实证 \(item.claims) · 契约 \(item.solutions)")
+                        .font(.system(size: 10))
+                        .foregroundColor(GlassPalette.secondaryLabel)
+                } else {
+                    Text("已接入 · 会话排障与验证后自动沉淀本地经验")
+                        .font(.system(size: 10))
+                        .foregroundColor(GlassPalette.tertiaryLabel)
+                }
+                Spacer()
+                Text(
+                    !item.exists
+                        ? "目录缺失"
+                        : (item.authorized ? "已点亮生效" : "未授权")
+                )
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(
+                    !item.exists
+                        ? Color(nsColor: .systemOrange)
+                        : (item.authorized ? GlassPalette.onlineDot : GlassPalette.tertiaryLabel)
+                )
+            }
+        }
+        .padding(11.5)
+        .liquidDroplet(cornerRadius: 14, emphasized: item.is_primary, activeRim: item.open_sessions > 0)
+    }
+}
+
 struct DashboardPopoverView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var vm: DashboardViewModel
+    @State private var isWorkspacePillDropTargeted = false
 
     var body: some View {
         VStack(spacing: 11) {
@@ -3722,6 +4165,9 @@ struct DashboardPopoverView: View {
                 .transition(.move(edge: .trailing).combined(with: .opacity))
         case .dream:
             AutoDreamGuideView(vm: vm)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+        case .workspaces:
+            WorkspaceListView(vm: vm)
                 .transition(.move(edge: .trailing).combined(with: .opacity))
         case .catalog(let kind):
             KnowledgeCatalogView(vm: vm, kind: kind)
@@ -3860,7 +4306,19 @@ struct DashboardPopoverView: View {
             }
 
             if let host = vm.snapshot?.host {
-                HStack(spacing: 6) {
+                let workspaces = vm.snapshot?.resolvedWorkspaces ?? []
+                let wsCount = workspaces.count
+                let hasWorkspaces = wsCount > 0
+                let wsLabel: String = {
+                    if isWorkspacePillDropTargeted {
+                        return hasWorkspaces ? "松开添加" : "松开点亮"
+                    }
+                    if wsCount == 0 { return "添加工作区" }
+                    if wsCount == 1 { return "工作区" }
+                    return "工作区 · \(wsCount)"
+                }()
+
+                HStack(spacing: 5.5) {
                     ServiceStatusItem(
                         symbol: nil,
                         dotColor: host.online ? GlassPalette.onlineDot : GlassPalette.standbyDot,
@@ -3889,7 +4347,37 @@ struct DashboardPopoverView: View {
                             ? "空闲自动整理已开启（🌙 点亮）· 点击查看详情、开关或立即整理"
                             : "空闲自动整理未开启 · 点击一键点亮开启或查看说明"
                     )
-                    Spacer()
+
+                    ServiceStatusItem(
+                        symbol: isWorkspacePillDropTargeted
+                            ? "folder.fill.badge.plus"
+                            : (hasWorkspaces ? "folder.fill" : "folder.badge.plus"),
+                        dotColor: nil,
+                        label: wsLabel,
+                        symbolColor: hasWorkspaces ? WorkspaceListView.litFolderColor : nil,
+                        symbolGlow: hasWorkspaces,
+                        isDropTargeted: isWorkspacePillDropTargeted,
+                        showChevron: hasWorkspaces,
+                        action: {
+                            if hasWorkspaces {
+                                vm.showList(.workspaces)
+                            } else {
+                                vm.pickAndAddWorkspaces()
+                            }
+                        }
+                    )
+                    .onDrop(of: [.fileURL], isTargeted: $isWorkspacePillDropTargeted) { providers in
+                        vm.handleWorkspaceDrop(providers)
+                    }
+                    .help(
+                        wsCount == 0
+                            ? "直接拖入项目文件夹到此按钮一键点亮工作区，或点击选择目录"
+                            : (wsCount == 1
+                                ? "已点亮工作区 (\(workspaces[0].id)) · 点击查看详情或继续拖入文件夹添加更多工作区"
+                                : "已点亮 \(wsCount) 个工作区 · 点击打开工作区列表，或直接拖入文件夹继续添加")
+                    )
+
+                    Spacer(minLength: 0)
                 }
             }
         }
@@ -4030,7 +4518,7 @@ struct DashboardPopoverView: View {
 // MARK: - Floating Liquid Glass Panel & AppKit Status Bar Controller
 
 enum DashboardPanelMetrics {
-    static let width: CGFloat = 426
+    static let width: CGFloat = 476
     static let preferredHeight: CGFloat = 880
     static let minHeight: CGFloat = 480
     static let topGap: CGFloat = 6
@@ -4209,17 +4697,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func installDismissMonitors() {
         removeDismissMonitors()
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        ) { [weak self] _ in
+            matching: [.leftMouseDown, .leftMouseUp, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] event in
+            let eventType = event.type
             Task { @MainActor [weak self] in
                 guard let self = self, self.panel.isVisible, !self.suspendAutoDismiss else { return }
                 let mouseLoc = NSEvent.mouseLocation
                 if let btnFrame = self.statusItem.button?.window?.frame, btnFrame.contains(mouseLoc) {
                     return
                 }
-                if !self.panel.frame.contains(mouseLoc) {
-                    self.closePanel()
+                if self.panel.frame.contains(mouseLoc) {
+                    return
                 }
+                if eventType == .leftMouseDown {
+                    // Defer closing on outside leftMouseDown so the user can grab a folder in Finder
+                    // and drag-drop it directly onto the open NooMesh panel without the panel vanishing.
+                    let baselineDragCount = NSPasteboard(name: .drag).changeCount
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                        guard let self = self, self.panel.isVisible, !self.suspendAutoDismiss else { return }
+                        if (NSEvent.pressedMouseButtons & 1) != 0,
+                           NSPasteboard(name: .drag).changeCount == baselineDragCount,
+                           !self.panel.frame.contains(NSEvent.mouseLocation) {
+                            self.closePanel()
+                        }
+                    }
+                    return
+                }
+                self.closePanel()
             }
         }
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -4253,6 +4757,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowDidResignKey(_ notification: Notification) {
         guard !suspendAutoDismiss else { return }
+        if (NSEvent.pressedMouseButtons & 1) != 0 {
+            return
+        }
         closePanel()
     }
 
