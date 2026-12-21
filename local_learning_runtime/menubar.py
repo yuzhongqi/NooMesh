@@ -13,9 +13,9 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .core import (RuntimeErrorBase, Store, canonical, file_digest, now,
+from .core import (RuntimeErrorBase, Store, canonical, file_digest, identifier, now,
                    require, require_private_location, verify_anchor, workspace_file)
 from .inbox import load_inbox_config
 from .investigation import time_gauge_summary, time_report, time_summary
@@ -792,6 +792,45 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
     ) if ts]
     last_dream_at = max(dream_candidates) if dream_candidates else None
 
+    authorized_list = list(policy.get("workspaces", []))
+    authorized_set = set(authorized_list)
+    ws_item_counts: Dict[str, Dict[str, int]] = {}
+    for kind in _CARD_LIFECYCLE:
+        for ws_id, _subj, _meta in _card_entries(lookup, kind):
+            bucket = ws_item_counts.setdefault(ws_id, {"memo": 0, "claim": 0, "solution": 0})
+            bucket[kind] += 1
+    ws_live_counts: Dict[str, int] = {}
+    for row in live_rows:
+        hb = parsed(row["heartbeat_at"])
+        if hb and (clock - hb).total_seconds() <= 90 and row["workspace"]:
+            ws_live_counts[row["workspace"]] = ws_live_counts.get(row["workspace"], 0) + 1
+
+    workspaces_out: List[Dict[str, Any]] = []
+    for row in store.db.execute("SELECT id, root, platform FROM workspaces ORDER BY id"):
+        ws_id = row["id"]
+        root_str = row["root"]
+        counts = ws_item_counts.get(ws_id, {"memo": 0, "claim": 0, "solution": 0})
+        total_k = counts["memo"] + counts["claim"] + counts["solution"]
+        workspaces_out.append({
+            "id": ws_id,
+            "root": root_str,
+            "platform": row["platform"],
+            "exists": Path(root_str).is_dir(),
+            "authorized": ws_id in authorized_set,
+            "is_primary": ws_id == primary_ws,
+            "memos": counts["memo"],
+            "claims": counts["claim"],
+            "solutions": counts["solution"],
+            "total_knowledge": total_k,
+            "open_sessions": ws_live_counts.get(ws_id, 0),
+        })
+    workspaces_out.sort(key=lambda w: (
+        0 if w["is_primary"] else 1,
+        -w["open_sessions"],
+        0 if w["exists"] else 1,
+        w["id"].casefold(),
+    ))
+
     return {
         "schema": "llr.menubar.v1",
         "updated_at": clock.isoformat(),
@@ -806,7 +845,7 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
             "dream_interval_seconds": int(policy.get("dream_interval_seconds", 43200)),
             "last_dream_at": last_dream_at,
             "last_dream_ago": relative_time_zh(last_dream_at, clock) if last_dream_at else "尚无记录",
-            "authorized_workspaces": list(policy.get("workspaces", [])),
+            "authorized_workspaces": authorized_list,
             "teams_away_only": bool(relay_configured and relay_cfg.get("away_only")),
             "teams_inbox": inbox_enabled,
             "teams_relay": relay_enabled,
@@ -831,9 +870,11 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
             "claims": card_counts["claim"],
             "solutions": card_counts["solution"],
             "themes": custom_themes,
+            "workspaces": len(workspaces_out),
             "open_sessions": len(sessions_out),
             "active_sessions": active_running_count,
         },
+        "workspaces": workspaces_out,
         "gas_gauge": tok_eval["gas_gauge"],
         "time_gauge": time_gauge_summary(store, (clock - timedelta(hours=24)).isoformat()),
         "investigation_time": time_summary(store),
@@ -1697,6 +1738,138 @@ def open_live_portal(store: Store, workspace: Optional[str] = None,
         subprocess.Popen(["/usr/bin/open", str(index_html)],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return {"status": "PORTAL_READY", "workspace": target_ws, "html": str(index_html)}
+
+
+def _unique_workspace_id(store: Store, root: Path, platform: str) -> str:
+    from .discovery import suggest_workspace_id
+    base = suggest_workspace_id(root, platform)
+    existing_ids = {row["id"] for row in store.db.execute("SELECT id FROM workspaces")}
+    if base not in existing_ids:
+        return base
+    leaf_slug = base.split("/", 1)[0]
+    parent_slug = re.sub(r"[^a-z0-9._-]+", "-", root.parent.name.lower()).strip("-._")
+    if parent_slug and parent_slug[0].isalnum() and parent_slug != leaf_slug:
+        parent_candidate = f"{parent_slug[:72]}-{leaf_slug[:80]}/{platform}"
+        try:
+            identifier(parent_candidate, "Workspace")
+            if parent_candidate not in existing_ids:
+                return parent_candidate
+        except (RuntimeErrorBase, ValueError):
+            pass
+    idx = 2
+    while f"{leaf_slug[:148]}-{idx}/{platform}" in existing_ids:
+        idx += 1
+    candidate = f"{leaf_slug[:148]}-{idx}/{platform}"
+    identifier(candidate, "Workspace")
+    return candidate
+
+
+def menubar_add_workspaces(store: Store, roots: Sequence[Path],
+                           approve: bool) -> Dict[str, Any]:
+    require(approve, "Explicit approval required to register workspace")
+    from .discovery import _is_non_project_dir, infer_repo_platform
+    from .learning import authorize
+
+    total_before = store.db.execute("SELECT count(*) FROM workspaces").fetchone()[0]
+    if not roots:
+        return {
+            "schema": "llr.menubar_workspace_add.v1",
+            "status": "FAILED",
+            "added": [],
+            "already_registered": [],
+            "authorized_workspaces": [],
+            "total_workspaces": total_before,
+            "message": "未收到要添加的目录路径",
+        }
+
+    resolved_roots: List[Path] = []
+    seen_paths = set()
+    for raw in roots:
+        resolved = Path(raw).expanduser().resolve()
+        if not resolved.exists():
+            return {
+                "schema": "llr.menubar_workspace_add.v1",
+                "status": "FAILED",
+                "added": [],
+                "already_registered": [],
+                "authorized_workspaces": [],
+                "total_workspaces": total_before,
+                "message": f"目录不存在：{resolved.name or str(resolved)}",
+            }
+        if not resolved.is_dir():
+            return {
+                "schema": "llr.menubar_workspace_add.v1",
+                "status": "FAILED",
+                "added": [],
+                "already_registered": [],
+                "authorized_workspaces": [],
+                "total_workspaces": total_before,
+                "message": f"请拖入项目文件夹（不支持单个文件：{resolved.name}）",
+            }
+        if _is_non_project_dir(resolved):
+            return {
+                "schema": "llr.menubar_workspace_add.v1",
+                "status": "FAILED",
+                "added": [],
+                "already_registered": [],
+                "authorized_workspaces": [],
+                "total_workspaces": total_before,
+                "message": "不能将系统根目录、主目录或 NooMesh 私有目录设为工作区",
+            }
+        key = str(resolved)
+        if key not in seen_paths:
+            seen_paths.add(key)
+            resolved_roots.append(resolved)
+
+    existing_by_root = {
+        str(Path(row["root"]).expanduser().resolve()): dict(row)
+        for row in store.db.execute("SELECT id, root, platform FROM workspaces")
+    }
+    added_out: List[Dict[str, Any]] = []
+    already_out: List[Dict[str, Any]] = []
+    ws_ids_to_auth: List[str] = []
+
+    for resolved in resolved_roots:
+        key = str(resolved)
+        if key in existing_by_root:
+            row = existing_by_root[key]
+            ws_ids_to_auth.append(row["id"])
+            already_out.append({
+                "workspace": row["id"],
+                "root": key,
+                "platform": row["platform"],
+            })
+        else:
+            platform, _ = infer_repo_platform(resolved)
+            ws_id = _unique_workspace_id(store, resolved, platform)
+            reg = store.register(ws_id, resolved, platform)
+            existing_by_root[key] = {"id": ws_id, "root": key, "platform": platform}
+            ws_ids_to_auth.append(ws_id)
+            added_out.append(reg)
+
+    auth = authorize(store, ws_ids_to_auth, True)
+    total_after = store.db.execute("SELECT count(*) FROM workspaces").fetchone()[0]
+
+    if len(added_out) == 1 and total_before == 0:
+        message = f"已点亮工作区：{added_out[0]['workspace']}"
+    elif len(added_out) == 1:
+        message = f"已添加工作区：{added_out[0]['workspace']}"
+    elif len(added_out) > 1:
+        message = f"已添加 {len(added_out)} 个工作区（当前共 {total_after} 个）"
+    elif len(already_out) == 1:
+        message = f"工作区已就绪：{already_out[0]['workspace']}"
+    else:
+        message = f"所选 {len(already_out)} 个工作区均已就绪"
+
+    return {
+        "schema": "llr.menubar_workspace_add.v1",
+        "status": "ADDED" if added_out else "ALREADY_REGISTERED",
+        "added": added_out,
+        "already_registered": already_out,
+        "authorized_workspaces": auth["workspaces"],
+        "total_workspaces": total_after,
+        "message": message,
+    }
 
 
 def swift_source_path(runtime_root: Optional[Path] = None) -> Path:

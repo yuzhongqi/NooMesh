@@ -30,9 +30,9 @@ from .clients import (CLIENT_DISPLAY_NAMES, hook, install_copilot, install_codex
 from .mcp import serve
 from .inbox import (claim_proactive_message, configure_inbox, inbox_status,
                     poll_proactive_inbox, register_live_session, set_session_display_title)
-from .menubar import (menubar_hits_detail, menubar_item_detail, menubar_list, menubar_snapshot,
-                      open_live_portal, probe_menubar_running, start_menubar, stop_menubar,
-                      update_noomesh)
+from .menubar import (menubar_add_workspaces, menubar_hits_detail, menubar_item_detail,
+                      menubar_list, menubar_snapshot, open_live_portal,
+                      probe_menubar_running, start_menubar, stop_menubar, update_noomesh)
 from .memos import invalidate_memo, propose_memo
 from .investigation import ENDPOINTS, mark_time, record_time, sync_hook_investigation_time, time_report
 from .tokens import record_token_baseline
@@ -446,6 +446,9 @@ def parser() -> argparse.ArgumentParser:
     mb_portal = commands.add_parser("menubar-open-portal")
     mb_portal.add_argument("--workspace")
     mb_portal.add_argument("--no-open", action="store_true")
+    mb_ws_add = commands.add_parser("menubar-workspace-add")
+    mb_ws_add.add_argument("--root", type=Path, action="append", required=True)
+    mb_ws_add.add_argument("--approve", action="store_true")
     sess_title = commands.add_parser("session-title")
     sess_title.add_argument("--session", required=True)
     sess_title.add_argument("--title", required=True)
@@ -777,6 +780,8 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
                               rebuild_menubar=not args.no_rebuild_menubar)
     if args.command == "menubar-open-portal":
         return open_live_portal(store, workspace=args.workspace, open_browser=not args.no_open)
+    if args.command == "menubar-workspace-add":
+        return menubar_add_workspaces(store, args.root, args.approve)
     if args.command == "session-title":
         return set_session_display_title(store, args.session, args.title)
     if args.command == "bundle-export":
@@ -941,7 +946,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif args.command in ("workspace-candidates", "teams-network",
                               "menubar-snapshot", "menubar-hits", "menubar-list", "menubar-item", "menubar-status",
                               "menubar-time", "time-start", "time-pause", "time-record",
-                              "menubar-start", "menubar-stop", "menubar-update", "menubar-open-portal", "session-title",
+                              "menubar-start", "menubar-stop", "menubar-update", "menubar-open-portal",
+                              "menubar-workspace-add", "session-title",
                               "bundle-export", "bundle-import", "bundle-conflicts"):
             store = Store(args.home)
             need_wake_host = False
