@@ -709,6 +709,7 @@ final class DashboardViewModel: ObservableObject {
     @Published var isLoadingDetail: Bool = false
     @Published var detailError: String? = nil
     @Published var listScreen: DashboardList = .overview
+    @Published var inspectedKindInfo: KnowledgeKindInfo? = nil
     @Published var catalogRevision = 0
     @Published private(set) var evidenceOrigin: SelectedKnowledgeRef?
     @Published var hitsSubTab: Int = 0
@@ -1224,7 +1225,20 @@ final class DashboardViewModel: ObservableObject {
         showTemporaryToast("已复制 24h 知识命中报告到剪贴板")
     }
 
+    func showKindDefinition(_ kind: String) {
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+            inspectedKindInfo = KnowledgeKindInfo.from(kind)
+        }
+    }
+
+    func dismissKindDefinition() {
+        withAnimation(.spring(response: 0.22, dampingFraction: 0.90)) {
+            inspectedKindInfo = nil
+        }
+    }
+
     func resetDetailWithoutAnimation() {
+        inspectedKindInfo = nil
         evidenceOrigin = nil
         selectedRef = nil
         detailError = nil
@@ -1553,6 +1567,7 @@ struct LiquidDropletModifier: ViewModifier {
                     GlassPalette.specularRimGradient(colorScheme, active: activeRim),
                     lineWidth: activeRim ? 1.0 : 0.8
                 )
+                .allowsHitTesting(false)
             )
             .onContinuousHover { phase in
                 guard interactiveHover else { return }
@@ -2146,43 +2161,332 @@ struct LiquidSegmentedBar: View {
     }
 }
 
-struct KnowledgeKindTag: View {
-    @Environment(\.colorScheme) private var colorScheme
-    let kind: String
+struct KnowledgeKindInfo: Identifiable, Equatable {
+    struct DetailRow: Identifiable, Equatable {
+        let id: String
+        let title: String
+        let body: String
+    }
 
-    private var meta: (String, String) {
-        switch kind {
-        case "memo":
-            return ("book", "经验")
-        case "solution":
-            return ("gearshape", "机器任务")
-        case "candidate":
-            return ("questionmark.circle", "待验证")
-        case "legacy":
-            return ("clock.arrow.circlepath", "历史经验")
+    let id: String
+    let symbol: String
+    let label: String
+    let subtitle: String
+    let summary: String
+    let details: [DetailRow]
+    let priorityNote: String
+
+    static let orderedKinds: [String] = ["memo", "claim", "solution", "candidate", "legacy"]
+
+    static func normalizedKind(_ rawKind: String) -> String {
+        switch rawKind {
+        case "memo", "solution", "candidate", "legacy":
+            return rawKind
         default:
-            return ("checkmark.seal", "实证")
+            return "claim"
         }
     }
 
-    var body: some View {
-        HStack(spacing: 3) {
-            Image(systemName: meta.0)
-                .font(.system(size: 8.5, weight: .medium))
-            Text(meta.1)
-                .font(.system(size: 9.5, weight: .medium))
+    static func from(_ rawKind: String) -> KnowledgeKindInfo {
+        switch normalizedKind(rawKind) {
+        case "memo":
+            return KnowledgeKindInfo(
+                id: "memo",
+                symbol: "book",
+                label: "经验",
+                subtitle: "Rule / Trap Memo · llr.memo.v1",
+                summary: "记录架构边界、踩坑原因与可操作结论的规则备忘录，召回后作为护栏注入给 Agent 阅读遵循。",
+                details: [
+                    DetailRow(id: "structure", title: "核心结构", body: "When（触发场景）+ Rule（应遵循规则）+ Trap（常见误区）。"),
+                    DetailRow(id: "verify", title: "验证方式", body: "绑定源码路径、SHA-256 指纹与关键符号；源码变动时自动提醒漂移或熔断。"),
+                    DetailRow(id: "usage", title: "适用场景", body: "初始化顺序、隐含约束、避坑教训等需要模型理解并遵守的工程经验。"),
+                ],
+                priorityNote: "已验证知识 · 与实证同级召回"
+            )
+        case "solution":
+            return KnowledgeKindInfo(
+                id: "solution",
+                symbol: "gearshape",
+                label: "机器任务",
+                subtitle: "零模型 P/R/Q 契约 · llr.solution.v1",
+                summary: "将可重复的确定性检查或受控流程编译成机器直接执行的程序化契约，命中后本地运行，无需调用大模型。",
+                details: [
+                    DetailRow(id: "structure", title: "核心结构", body: "P 前置条件（文件指纹 / 枚举参数）→ R 有界步骤 → Q 后置校验与边界。"),
+                    DetailRow(id: "verify", title: "验证方式", body: "仅允许白名单只读检查或已授权校验器执行，禁止任意脚本与越界操作。"),
+                    DetailRow(id: "usage", title: "适用场景", body: "配置基线核对、高频重复诊断等可完全程序化的确定性任务（0 模型调用）。"),
+                ],
+                priorityNote: "已验证知识 · 召回优先级最高"
+            )
+        case "candidate":
+            return KnowledgeKindInfo(
+                id: "candidate",
+                symbol: "questionmark.circle",
+                label: "待验证",
+                subtitle: "Unverified Candidate",
+                summary: "从会话排查或检索回执中捕获的候选线索，尚未完成源码符号锚点或确定性断言验证。",
+                details: [
+                    DetailRow(id: "status", title: "当前状态", body: "仅作只读线索展示，不会自动晋升为正式经验，也不计入 Token 节省账本。"),
+                    DetailRow(id: "next", title: "如何转正", body: "补齐源码锚点或通过本地校验器验证后，发布为「经验」或「实证」。"),
+                ],
+                priorityNote: "未验证线索 · 仅供对照参考"
+            )
+        case "legacy":
+            return KnowledgeKindInfo(
+                id: "legacy",
+                symbol: "clock.arrow.circlepath",
+                label: "历史经验",
+                subtitle: "Unverified Legacy Intake",
+                summary: "从外部历史知识图谱导入的存档记录，仅保留历史来源说明，导入行为本身不授予验证背书。",
+                details: [
+                    DetailRow(id: "status", title: "当前状态", body: "召回优先级低于已验证条目，不计入 Token 节省统计。"),
+                    DetailRow(id: "next", title: "使用提醒", body: "复用前请对照当前分支源码重新核实，或沉淀为新的「经验 / 实证」。"),
+                ],
+                priorityNote: "未验证存档 · 复用前需核实"
+            )
+        default:
+            return KnowledgeKindInfo(
+                id: "claim",
+                symbol: "checkmark.seal",
+                label: "实证",
+                subtitle: "Evidence-Backed Claim",
+                summary: "在明确条件范围内，针对不可变证据通过本地确定性断言（如 JSON / UI 校验）验证通过的客观事实基线。",
+                details: [
+                    DetailRow(id: "structure", title: "核心结构", body: "源码锚点 + 严格适用条件（Conditions）+ 不可变证据与断言结果。"),
+                    DetailRow(id: "verify", title: "验证方式", body: "必须由注册的确定性谓词机械校验通过才能发布，不能仅靠纯文字总结。"),
+                    DetailRow(id: "usage", title: "适用场景", body: "配置文件基线、接口事实、已验证环境状态，避免后续会话重复翻查源码。"),
+                ],
+                priorityNote: "已验证知识 · 客观事实基线"
+            )
         }
-        .foregroundColor(GlassPalette.secondaryLabel)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(
-            Capsule()
-                .fill(GlassPalette.microCapsuleFill(colorScheme))
-        )
-        .overlay(
-            Capsule()
-                .strokeBorder(GlassPalette.specularRimGradient(colorScheme), lineWidth: 0.55)
-        )
+    }
+}
+
+private struct ShowKindDefinitionActionKey: EnvironmentKey {
+    static let defaultValue: (String) -> Void = { _ in }
+}
+
+extension EnvironmentValues {
+    var showKindDefinition: (String) -> Void {
+        get { self[ShowKindDefinitionActionKey.self] }
+        set { self[ShowKindDefinitionActionKey.self] = newValue }
+    }
+}
+
+struct KindDefinitionOverlayView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let info: KnowledgeKindInfo
+    let onSelectKind: (String) -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(colorScheme == .dark ? 0.42 : 0.18)
+                .ignoresSafeArea()
+                .onTapGesture { onDismiss() }
+
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(alignment: .top, spacing: 9) {
+                    ZStack {
+                        Circle()
+                            .fill(GlassPalette.microCapsuleFill(colorScheme))
+                            .frame(width: 30, height: 30)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(
+                                        GlassPalette.specularRimGradient(colorScheme, active: true),
+                                        lineWidth: 0.7
+                                    )
+                            )
+                        Image(systemName: info.symbol)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(GlassPalette.primaryLabel)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(info.label)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(GlassPalette.primaryLabel)
+                            Text(info.priorityNote)
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundColor(GlassPalette.secondaryLabel)
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 2)
+                                .background(
+                                    Capsule()
+                                        .fill(GlassPalette.recessedChannelFill(colorScheme))
+                                )
+                        }
+                        Text(info.subtitle)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(GlassPalette.tertiaryLabel)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Button(action: onDismiss) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(GlassPalette.secondaryLabel)
+                            .frame(width: 22, height: 22)
+                            .background(
+                                Circle()
+                                    .fill(GlassPalette.microCapsuleFill(colorScheme))
+                            )
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(GlassPalette.specularRimGradient(colorScheme), lineWidth: 0.55)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("关闭定义说明 (Esc)")
+                }
+
+                Text(info.summary)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(GlassPalette.primaryLabel)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .lineSpacing(2)
+
+                VStack(alignment: .leading, spacing: 7) {
+                    ForEach(info.details) { row in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(row.title)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(GlassPalette.secondaryLabel)
+                            Text(row.body)
+                                .font(.system(size: 11))
+                                .foregroundColor(GlassPalette.primaryLabel)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .lineSpacing(1.5)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(10)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(GlassPalette.recessedChannelFill(colorScheme))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(
+                            Color.white.opacity(colorScheme == .dark ? 0.10 : 0.40),
+                            lineWidth: 0.55
+                        )
+                )
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("点击切换对比其他标签")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundColor(GlassPalette.tertiaryLabel)
+                    HStack(spacing: 5) {
+                        ForEach(KnowledgeKindInfo.orderedKinds, id: \.self) { kindId in
+                            let candidate = KnowledgeKindInfo.from(kindId)
+                            let isSelected = candidate.id == info.id
+                            Button(action: { onSelectKind(kindId) }) {
+                                HStack(spacing: 3) {
+                                    Image(systemName: candidate.symbol)
+                                        .font(.system(size: 8.5, weight: .medium))
+                                    Text(candidate.label)
+                                        .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                                        .fixedSize()
+                                }
+                                .foregroundColor(isSelected ? GlassPalette.primaryLabel : GlassPalette.secondaryLabel)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3.5)
+                                .background(
+                                    Capsule()
+                                        .fill(
+                                            isSelected
+                                                ? (colorScheme == .dark ? Color.white.opacity(0.22) : Color.white.opacity(0.92))
+                                                : GlassPalette.microCapsuleFill(colorScheme)
+                                        )
+                                )
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(
+                                            GlassPalette.specularRimGradient(colorScheme, active: isSelected),
+                                            lineWidth: isSelected ? 0.9 : 0.55
+                                        )
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .padding(14)
+            .background(
+                ZStack {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(.regularMaterial)
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(GlassPalette.bodyGradient(colorScheme, emphasized: true))
+                }
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(GlassPalette.specularRimGradient(colorScheme, active: true), lineWidth: 0.9)
+            )
+            .shadow(
+                color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.18),
+                radius: 18, x: 0, y: 8
+            )
+            .padding(.horizontal, 16)
+            .transition(.opacity.combined(with: .scale(scale: 0.96)))
+        }
+    }
+}
+
+struct KnowledgeKindTag: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.showKindDefinition) private var showKindDefinition
+    @State private var isHovering = false
+    let kind: String
+
+    private var info: KnowledgeKindInfo {
+        KnowledgeKindInfo.from(kind)
+    }
+
+    var body: some View {
+        Button(action: {
+            showKindDefinition(kind)
+        }) {
+            HStack(spacing: 3) {
+                Image(systemName: info.symbol)
+                    .font(.system(size: 8.5, weight: .medium))
+                Text(info.label)
+                    .font(.system(size: 9.5, weight: .medium))
+            }
+            .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.secondaryLabel)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                Capsule()
+                    .fill(
+                        isHovering
+                            ? (colorScheme == .dark ? Color.white.opacity(0.20) : Color.white.opacity(0.88))
+                            : GlassPalette.microCapsuleFill(colorScheme)
+                    )
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        GlassPalette.specularRimGradient(colorScheme, active: isHovering),
+                        lineWidth: isHovering ? 0.85 : 0.55
+                    )
+                    .allowsHitTesting(false)
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isHovering = hovering
+        }
+        .help("点击查看「\(info.label)」定义")
+        .accessibilityLabel("\(info.label) 标签")
+        .accessibilityHint("点击查看「\(info.label)」的具体定义")
     }
 }
 
@@ -2194,61 +2498,60 @@ struct SessionKnowledgeRowButton: View {
     let onSelect: (String, String, String?, String) -> Void
 
     var body: some View {
-        Button(action: {
+        HStack(alignment: .top, spacing: 5.5) {
+            KnowledgeKindTag(kind: item.kind)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title)
+                    .font(.system(size: 11))
+                    .foregroundColor(GlassPalette.primaryLabel)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let source = item.source {
+                    Text(source)
+                        .font(.system(size: 9.5))
+                        .foregroundColor(GlassPalette.tertiaryLabel)
+                }
+            }
+            Spacer(minLength: 4)
+            HStack(spacing: 4.5) {
+                if let saved = item.saved_formatted {
+                    Text("省 ~\(saved)")
+                        .font(.system(size: 9.5, weight: .medium, design: .rounded).monospacedDigit())
+                        .foregroundColor(GlassPalette.secondaryLabel)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            Capsule()
+                                .fill(GlassPalette.microCapsuleFill(colorScheme))
+                        )
+                }
+                Text(item.time_ago)
+                    .font(.system(size: 10))
+                    .foregroundColor(GlassPalette.tertiaryLabel)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
+            }
+            .padding(.top, 1)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3.5)
+        .background(
+            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                .fill(
+                    isHovering
+                        ? (colorScheme == .dark ? Color.white.opacity(0.11) : Color.white.opacity(0.62))
+                        : Color.clear
+                )
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+        .onTapGesture {
             let ws = (item.workspace?.isEmpty == false) ? item.workspace : fallbackWorkspace
             onSelect(item.kind, item.subject, ws, item.title)
-        }) {
-            HStack(alignment: .top, spacing: 5.5) {
-                KnowledgeKindTag(kind: item.kind)
-                    .padding(.top, 1)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(item.title)
-                        .font(.system(size: 11))
-                        .foregroundColor(GlassPalette.primaryLabel)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let source = item.source {
-                        Text(source)
-                            .font(.system(size: 9.5))
-                            .foregroundColor(GlassPalette.tertiaryLabel)
-                    }
-                }
-                Spacer(minLength: 4)
-                HStack(spacing: 4.5) {
-                    if let saved = item.saved_formatted {
-                        Text("省 ~\(saved)")
-                            .font(.system(size: 9.5, weight: .medium, design: .rounded).monospacedDigit())
-                            .foregroundColor(GlassPalette.secondaryLabel)
-                            .padding(.horizontal, 5.5)
-                            .padding(.vertical, 1.5)
-                            .background(
-                                Capsule()
-                                    .fill(GlassPalette.microCapsuleFill(colorScheme))
-                            )
-                    }
-                    Text(item.time_ago)
-                        .font(.system(size: 10))
-                        .foregroundColor(GlassPalette.tertiaryLabel)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
-                }
-                .padding(.top, 1)
-            }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3.5)
-            .background(
-                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                    .fill(
-                        isHovering
-                            ? (colorScheme == .dark ? Color.white.opacity(0.11) : Color.white.opacity(0.62))
-                            : Color.clear
-                    )
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 7.5, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .accessibilityAddTraits(.isButton)
         .onHover { hovering in
             isHovering = hovering
         }
@@ -2361,74 +2664,73 @@ struct ActivityRowView: View {
     var isLearned: Bool { item.event_type == "learned" }
 
     var body: some View {
-        Button(action: {
-            onSelect(item.kind, item.subject, item.workspace, item.title)
-        }) {
-            VStack(alignment: .leading, spacing: 5.5) {
-                HStack(spacing: 5.5) {
-                    HStack(spacing: 3.5) {
-                        Image(systemName: isLearned ? "checkmark.circle.fill" : "arrow.turn.down.right")
-                            .font(.system(size: 9.5, weight: .medium))
-                        Text(item.action)
-                            .font(.system(size: 10.5, weight: .medium))
-                    }
-                    .foregroundColor(GlassPalette.secondaryLabel)
+        VStack(alignment: .leading, spacing: 5.5) {
+            HStack(spacing: 5.5) {
+                HStack(spacing: 3.5) {
+                    Image(systemName: isLearned ? "checkmark.circle.fill" : "arrow.turn.down.right")
+                        .font(.system(size: 9.5, weight: .medium))
+                    Text(item.action)
+                        .font(.system(size: 10.5, weight: .medium))
+                }
+                .foregroundColor(GlassPalette.secondaryLabel)
 
-                    KnowledgeKindTag(kind: item.kind)
+                KnowledgeKindTag(kind: item.kind)
 
-                    if let tokBadge = item.token_badge, !tokBadge.isEmpty {
-                        Text(tokBadge)
-                            .font(.system(size: 9.5, weight: .medium, design: .rounded).monospacedDigit())
-                            .foregroundColor(GlassPalette.primaryLabel)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(
-                                Capsule()
-                                    .fill(GlassPalette.microCapsuleFill(colorScheme))
-                            )
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(GlassPalette.specularRimGradient(colorScheme), lineWidth: 0.5)
-                            )
-                    }
-
-                    Spacer()
-
-                    Text(item.time_ago)
-                        .font(.system(size: 10))
-                        .foregroundColor(GlassPalette.tertiaryLabel)
-
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
+                if let tokBadge = item.token_badge, !tokBadge.isEmpty {
+                    Text(tokBadge)
+                        .font(.system(size: 9.5, weight: .medium, design: .rounded).monospacedDigit())
+                        .foregroundColor(GlassPalette.primaryLabel)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            Capsule()
+                                .fill(GlassPalette.microCapsuleFill(colorScheme))
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(GlassPalette.specularRimGradient(colorScheme), lineWidth: 0.5)
+                        )
                 }
 
-                Text(item.title)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(GlassPalette.primaryLabel)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
+                Spacer()
 
-                if !item.task_title.isEmpty {
-                    HStack(spacing: 4) {
-                        Text(item.session_short)
-                            .font(.system(size: 10, weight: .regular, design: .monospaced))
-                            .foregroundColor(GlassPalette.tertiaryLabel)
-                        Text("·")
-                            .foregroundColor(GlassPalette.tertiaryLabel)
-                        Text(item.task_title)
-                            .font(.system(size: 10.5))
-                            .foregroundColor(GlassPalette.secondaryLabel)
-                            .lineLimit(1)
-                    }
+                Text(item.time_ago)
+                    .font(.system(size: 10))
+                    .foregroundColor(GlassPalette.tertiaryLabel)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
+            }
+
+            Text(item.title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(GlassPalette.primaryLabel)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+
+            if !item.task_title.isEmpty {
+                HStack(spacing: 4) {
+                    Text(item.session_short)
+                        .font(.system(size: 10, weight: .regular, design: .monospaced))
+                        .foregroundColor(GlassPalette.tertiaryLabel)
+                    Text("·")
+                        .foregroundColor(GlassPalette.tertiaryLabel)
+                    Text(item.task_title)
+                        .font(.system(size: 10.5))
+                        .foregroundColor(GlassPalette.secondaryLabel)
+                        .lineLimit(1)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(11)
-            .liquidDroplet(cornerRadius: 15, emphasized: isHovering, activeRim: isHovering)
-            .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(11)
+        .liquidDroplet(cornerRadius: 15, emphasized: isHovering, activeRim: isHovering)
+        .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .onTapGesture {
+            onSelect(item.kind, item.subject, item.workspace, item.title)
+        }
+        .accessibilityAddTraits(.isButton)
         .onHover { hovering in
             isHovering = hovering
         }
@@ -2811,101 +3113,100 @@ struct HitsEventRowButton: View {
     let onSelect: (String, String, String?, String) -> Void
 
     var body: some View {
-        Button(action: {
-            onSelect(item.kind, item.subject, item.workspace, item.title)
-        }) {
-            VStack(alignment: .leading, spacing: 5.5) {
-                HStack(spacing: 5.5) {
-                    Text(item.local_time)
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundColor(GlassPalette.secondaryLabel)
+        VStack(alignment: .leading, spacing: 5.5) {
+            HStack(spacing: 5.5) {
+                Text(item.local_time)
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundColor(GlassPalette.secondaryLabel)
 
-                    Text("(\(item.time_ago))")
-                        .font(.system(size: 9.5))
-                        .foregroundColor(GlassPalette.tertiaryLabel)
+                Text("(\(item.time_ago))")
+                    .font(.system(size: 9.5))
+                    .foregroundColor(GlassPalette.tertiaryLabel)
 
-                    Text(item.channel_label)
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundColor(GlassPalette.secondaryLabel)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(
-                            Capsule()
-                                .fill(GlassPalette.microCapsuleFill(colorScheme))
-                        )
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(GlassPalette.specularRimGradient(colorScheme), lineWidth: 0.5)
-                        )
+                Text(item.channel_label)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundColor(GlassPalette.secondaryLabel)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        Capsule()
+                            .fill(GlassPalette.microCapsuleFill(colorScheme))
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(GlassPalette.specularRimGradient(colorScheme), lineWidth: 0.5)
+                    )
 
-                    KnowledgeKindTag(kind: item.kind)
+                KnowledgeKindTag(kind: item.kind)
 
-                    Text("省 ~\(item.saved_formatted)")
-                        .font(.system(size: 9.5, weight: .semibold, design: .rounded).monospacedDigit())
-                        .foregroundColor(GlassPalette.primaryLabel)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(
-                            Capsule()
-                                .fill(GlassPalette.microCapsuleFill(colorScheme))
-                        )
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(GlassPalette.specularRimGradient(colorScheme, active: true), lineWidth: 0.5)
-                        )
-
-                    Spacer()
-
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
-                }
-
-                Text(item.title)
-                    .font(.system(size: 12, weight: .medium))
+                Text("省 ~\(item.saved_formatted)")
+                    .font(.system(size: 9.5, weight: .semibold, design: .rounded).monospacedDigit())
                     .foregroundColor(GlassPalette.primaryLabel)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        Capsule()
+                            .fill(GlassPalette.microCapsuleFill(colorScheme))
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(GlassPalette.specularRimGradient(colorScheme, active: true), lineWidth: 0.5)
+                    )
 
-                if !item.query.isEmpty {
-                    HStack(spacing: 4.5) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 9))
-                            .foregroundColor(GlassPalette.tertiaryLabel)
-                        Text(item.query)
-                            .font(.system(size: 10.5))
-                            .foregroundColor(GlassPalette.secondaryLabel)
-                            .lineLimit(1)
-                    }
-                }
+                Spacer()
 
-                HStack(spacing: 4) {
-                    Text(item.session_short)
-                        .font(.system(size: 9.5, weight: .regular, design: .monospaced))
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
+            }
+
+            Text(item.title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(GlassPalette.primaryLabel)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+
+            if !item.query.isEmpty {
+                HStack(spacing: 4.5) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 9))
                         .foregroundColor(GlassPalette.tertiaryLabel)
-                    if !item.task_title.isEmpty {
-                        Text("·")
-                            .foregroundColor(GlassPalette.tertiaryLabel)
-                        Text(item.task_title)
-                            .font(.system(size: 10))
-                            .foregroundColor(GlassPalette.secondaryLabel)
-                            .lineLimit(1)
-                    } else if !item.workspace.isEmpty {
-                        Text("·")
-                            .foregroundColor(GlassPalette.tertiaryLabel)
-                        Text(item.workspace)
-                            .font(.system(size: 10))
-                            .foregroundColor(GlassPalette.tertiaryLabel)
-                            .lineLimit(1)
-                    }
+                    Text(item.query)
+                        .font(.system(size: 10.5))
+                        .foregroundColor(GlassPalette.secondaryLabel)
+                        .lineLimit(1)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(10.5)
-            .liquidDroplet(cornerRadius: 15, emphasized: isHovering, activeRim: isHovering)
-            .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+
+            HStack(spacing: 4) {
+                Text(item.session_short)
+                    .font(.system(size: 9.5, weight: .regular, design: .monospaced))
+                    .foregroundColor(GlassPalette.tertiaryLabel)
+                if !item.task_title.isEmpty {
+                    Text("·")
+                        .foregroundColor(GlassPalette.tertiaryLabel)
+                    Text(item.task_title)
+                        .font(.system(size: 10))
+                        .foregroundColor(GlassPalette.secondaryLabel)
+                        .lineLimit(1)
+                } else if !item.workspace.isEmpty {
+                    Text("·")
+                        .foregroundColor(GlassPalette.tertiaryLabel)
+                    Text(item.workspace)
+                        .font(.system(size: 10))
+                        .foregroundColor(GlassPalette.tertiaryLabel)
+                        .lineLimit(1)
+                }
+            }
         }
-        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10.5)
+        .liquidDroplet(cornerRadius: 15, emphasized: isHovering, activeRim: isHovering)
+        .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .onTapGesture {
+            onSelect(item.kind, item.subject, item.workspace, item.title)
+        }
+        .accessibilityAddTraits(.isButton)
         .onHover { hovering in
             isHovering = hovering
         }
@@ -2921,67 +3222,66 @@ struct HitsTopItemRowButton: View {
     let onSelect: (String, String, String?, String) -> Void
 
     var body: some View {
-        Button(action: {
-            onSelect(item.kind, item.subject, item.workspace, item.title)
-        }) {
-            HStack(spacing: 9) {
-                Text("#\(rank)")
-                    .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
-                    .foregroundColor(GlassPalette.secondaryLabel)
-                    .frame(width: 24, height: 24)
-                    .background(
-                        Circle()
-                            .fill(GlassPalette.microCapsuleFill(colorScheme))
-                    )
-                    .overlay(
-                        Circle()
-                            .strokeBorder(GlassPalette.specularRimGradient(colorScheme), lineWidth: 0.5)
-                    )
+        HStack(spacing: 9) {
+            Text("#\(rank)")
+                .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
+                .foregroundColor(GlassPalette.secondaryLabel)
+                .frame(width: 24, height: 24)
+                .background(
+                    Circle()
+                        .fill(GlassPalette.microCapsuleFill(colorScheme))
+                )
+                .overlay(
+                    Circle()
+                        .strokeBorder(GlassPalette.specularRimGradient(colorScheme), lineWidth: 0.5)
+                )
 
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 5.5) {
-                        KnowledgeKindTag(kind: item.kind)
-                        Text(item.workspace)
-                            .font(.system(size: 10))
-                            .foregroundColor(GlassPalette.tertiaryLabel)
-                            .lineLimit(1)
-                        Spacer()
-                        Text("命中 \(item.hit_count) 次 · 省 ~\(item.window_saved_formatted)")
-                            .font(.system(size: 10, weight: .semibold, design: .rounded).monospacedDigit())
-                            .foregroundColor(GlassPalette.primaryLabel)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(
-                                Capsule()
-                                    .fill(GlassPalette.microCapsuleFill(colorScheme))
-                            )
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(GlassPalette.specularRimGradient(colorScheme, active: true), lineWidth: 0.55)
-                            )
-                    }
-
-                    Text(item.title)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(GlassPalette.primaryLabel)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-
-                    Text("首次获取耗 ~\(item.acquisition_formatted) tok · 赋能 \(item.sessions_count) 个会话 · 最近 \(item.last_hit_ago)")
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 5.5) {
+                    KnowledgeKindTag(kind: item.kind)
+                    Text(item.workspace)
                         .font(.system(size: 10))
                         .foregroundColor(GlassPalette.tertiaryLabel)
+                        .lineLimit(1)
+                    Spacer()
+                    Text("命中 \(item.hit_count) 次 · 省 ~\(item.window_saved_formatted)")
+                        .font(.system(size: 10, weight: .semibold, design: .rounded).monospacedDigit())
+                        .foregroundColor(GlassPalette.primaryLabel)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule()
+                                .fill(GlassPalette.microCapsuleFill(colorScheme))
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(GlassPalette.specularRimGradient(colorScheme, active: true), lineWidth: 0.55)
+                        )
                 }
 
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
+                Text(item.title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(GlassPalette.primaryLabel)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+
+                Text("首次获取耗 ~\(item.acquisition_formatted) tok · 赋能 \(item.sessions_count) 个会话 · 最近 \(item.last_hit_ago)")
+                    .font(.system(size: 10))
+                    .foregroundColor(GlassPalette.tertiaryLabel)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(10.5)
-            .liquidDroplet(cornerRadius: 15, emphasized: isHovering, activeRim: isHovering)
-            .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+
+            Image(systemName: "chevron.right")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundColor(isHovering ? GlassPalette.primaryLabel : GlassPalette.tertiaryLabel)
         }
-        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10.5)
+        .liquidDroplet(cornerRadius: 15, emphasized: isHovering, activeRim: isHovering)
+        .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .onTapGesture {
+            onSelect(item.kind, item.subject, item.workspace, item.title)
+        }
+        .accessibilityAddTraits(.isButton)
         .onHover { hovering in
             isHovering = hovering
         }
@@ -4099,9 +4399,27 @@ struct WorkspaceListView: View {
 
             HStack(spacing: 8) {
                 if item.total_knowledge > 0 {
-                    Text("经验 \(item.memos) · 实证 \(item.claims) · 契约 \(item.solutions)")
-                        .font(.system(size: 10))
-                        .foregroundColor(GlassPalette.secondaryLabel)
+                    HStack(spacing: 4) {
+                        Button(action: { vm.showKindDefinition("memo") }) {
+                            Text("经验 \(item.memos)")
+                        }
+                        .buttonStyle(.plain)
+                        .help("点击查看「经验」定义")
+                        Text("·")
+                        Button(action: { vm.showKindDefinition("claim") }) {
+                            Text("实证 \(item.claims)")
+                        }
+                        .buttonStyle(.plain)
+                        .help("点击查看「实证」定义")
+                        Text("·")
+                        Button(action: { vm.showKindDefinition("solution") }) {
+                            Text("机器任务 \(item.solutions)")
+                        }
+                        .buttonStyle(.plain)
+                        .help("点击查看「机器任务」定义")
+                    }
+                    .font(.system(size: 10))
+                    .foregroundColor(GlassPalette.secondaryLabel)
                 } else {
                     Text("已接入 · 会话排障与验证后自动沉淀本地经验")
                         .font(.system(size: 10))
@@ -4132,22 +4450,34 @@ struct DashboardPopoverView: View {
     @State private var isWorkspacePillDropTargeted = false
 
     var body: some View {
-        VStack(spacing: 11) {
-            ZStack {
-                // Keep the originating list mounted so Back preserves its search and scroll position.
-                listContent
-                    .opacity(vm.isShowingDetail ? 0 : 1)
-                    .disabled(vm.isShowingDetail)
-                    .allowsHitTesting(!vm.isShowingDetail)
-                    .accessibilityHidden(vm.isShowingDetail)
-                if vm.isShowingDetail {
-                    KnowledgeDetailView(vm: vm)
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
+        ZStack {
+            VStack(spacing: 11) {
+                ZStack {
+                    // Keep the originating list mounted so Back preserves its search and scroll position.
+                    listContent
+                        .opacity(vm.isShowingDetail ? 0 : 1)
+                        .disabled(vm.isShowingDetail)
+                        .allowsHitTesting(!vm.isShowingDetail)
+                        .accessibilityHidden(vm.isShowingDetail)
+                    if vm.isShowingDetail {
+                        KnowledgeDetailView(vm: vm)
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
                 }
+                footerSection
             }
-            footerSection
+            .padding(15)
+
+            if let kindInfo = vm.inspectedKindInfo {
+                KindDefinitionOverlayView(
+                    info: kindInfo,
+                    onSelectKind: { vm.showKindDefinition($0) },
+                    onDismiss: { vm.dismissKindDefinition() }
+                )
+                .zIndex(20)
+            }
         }
-        .padding(15)
+        .environment(\.showKindDefinition, { vm.showKindDefinition($0) })
         .frame(width: DashboardPanelMetrics.width, height: vm.panelHeight)
         .background(Color.clear)
     }
@@ -4730,7 +5060,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if event.keyCode == 53 { // Escape
                 Task { @MainActor [weak self] in
                     guard let self = self else { return }
-                    if self.viewModel.isShowingDetail {
+                    if self.viewModel.inspectedKindInfo != nil {
+                        self.viewModel.dismissKindDefinition()
+                    } else if self.viewModel.isShowingDetail {
                         self.viewModel.closeKnowledgeDetail()
                     } else if self.viewModel.listScreen != .overview {
                         self.viewModel.showList(.overview)
