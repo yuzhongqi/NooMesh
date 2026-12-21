@@ -945,6 +945,98 @@ class MenuBarDashboardTests(unittest.TestCase):
         self.assertNotEqual(res_upd["before_sha"], res_upd["after_sha"])
         self.assertEqual((work / "README.md").read_text(), "v2\n")
 
+    def test_update_noomesh_switches_non_main_branch_to_main_before_updating(self):
+        import os
+        import subprocess
+        from unittest import mock
+        from local_learning_runtime.menubar import update_noomesh
+
+        git_env = dict(os.environ, GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="t@example.com",
+                       GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="t@example.com")
+        origin = self.root / "origin-switch.git"
+        work = self.root / "work-switch"
+        pusher = self.root / "pusher-switch"
+        subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", str(origin), str(work)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "checkout", "-b", "main"], check=True, capture_output=True)
+        (work / "README.md").write_text("v1\n")
+        subprocess.run(["git", "-C", str(work), "add", "README.md"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "commit", "-m", "v1"], check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "-C", str(work), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+        # Create a feature branch whose upstream is later pruned/gone
+        subprocess.run(["git", "-C", str(work), "checkout", "-b", "feat/old-pr"], check=True, capture_output=True)
+        (work / "FEATURE.txt").write_text("wip\n")
+        subprocess.run(["git", "-C", str(work), "add", "FEATURE.txt"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "commit", "-m", "feat"], check=True, capture_output=True, env=git_env)
+
+        # Dirty worktree on non-main branch must still be refused without switching branches
+        (work / "FEATURE.txt").write_text("dirty\n")
+        res_dirty = update_noomesh(self.store.home, approve=True, repo_root=work, rebuild_menubar=False)
+        self.assertEqual(res_dirty["status"], "DIRTY_WORKTREE")
+        cur_branch = subprocess.run(
+            ["git", "-C", str(work), "rev-parse", "--abbrev-ref", "HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        self.assertEqual(cur_branch, "feat/old-pr")
+        (work / "FEATURE.txt").write_text("wip\n")
+
+        # Push v2 to origin/main from another clone
+        subprocess.run(["git", "clone", str(origin), str(pusher)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(pusher), "checkout", "main"], check=True, capture_output=True)
+        (pusher / "README.md").write_text("v2\n")
+        subprocess.run(["git", "-C", str(pusher), "add", "README.md"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(pusher), "commit", "-m", "v2"], check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "-C", str(pusher), "push", "origin", "main"], check=True, capture_output=True)
+
+        orig_run = subprocess.run
+        def fake_run(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and len(cmd) >= 3 and cmd[1:3] == ["-m", "pip"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return orig_run(cmd, *args, **kwargs)
+
+        # 1) Non-main branch with existing local main -> checks out main and fast-forwards
+        with mock.patch("local_learning_runtime.menubar.subprocess.run", side_effect=fake_run), \
+             mock.patch("local_learning_runtime.host.stop_host") as mock_stop, \
+             mock.patch("local_learning_runtime.host.ensure_host") as mock_ensure:
+            res = update_noomesh(self.store.home, approve=True, repo_root=work, rebuild_menubar=False)
+        self.assertEqual(res["status"], "UPDATED")
+        self.assertEqual(res["branch"], "main")
+        self.assertEqual(res["switched_from_branch"], "feat/old-pr")
+        self.assertEqual(res["commits_pulled"], 1)
+        self.assertTrue(res["host_restarted"])
+        self.assertIn("切换至 main", res["message"])
+        self.assertEqual((work / "README.md").read_text(), "v2\n")
+        mock_stop.assert_called_once()
+        mock_ensure.assert_called_once()
+
+        # 2) Non-main branch when local main is already up-to-date with origin/main -> switches to main and still marks UPDATED
+        subprocess.run(["git", "-C", str(work), "checkout", "feat/old-pr"], check=True, capture_output=True)
+        with mock.patch("local_learning_runtime.menubar.subprocess.run", side_effect=fake_run), \
+             mock.patch("local_learning_runtime.host.stop_host") as mock_stop2, \
+             mock.patch("local_learning_runtime.host.ensure_host") as mock_ensure2:
+            res2 = update_noomesh(self.store.home, approve=True, repo_root=work, rebuild_menubar=False)
+        self.assertEqual(res2["status"], "UPDATED")
+        self.assertEqual(res2["branch"], "main")
+        self.assertEqual(res2["switched_from_branch"], "feat/old-pr")
+        self.assertEqual(res2["commits_pulled"], 0)
+        self.assertNotEqual(res2["before_sha"], res2["after_sha"])
+        self.assertTrue(res2["host_restarted"])
+        mock_stop2.assert_called_once()
+        mock_ensure2.assert_called_once()
+
+        # 3) Non-main branch when local main branch does not exist -> creates tracking main from origin/main
+        subprocess.run(["git", "-C", str(work), "checkout", "feat/old-pr"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "branch", "-D", "main"], check=True, capture_output=True)
+        with mock.patch("local_learning_runtime.menubar.subprocess.run", side_effect=fake_run), \
+             mock.patch("local_learning_runtime.host.stop_host"), \
+             mock.patch("local_learning_runtime.host.ensure_host"):
+            res3 = update_noomesh(self.store.home, approve=True, repo_root=work, rebuild_menubar=False)
+        self.assertEqual(res3["status"], "UPDATED")
+        self.assertEqual(res3["branch"], "main")
+        self.assertEqual(res3["switched_from_branch"], "feat/old-pr")
+        self.assertEqual((work / "README.md").read_text(), "v2\n")
+
     def test_hook_auto_settles_investigation_time_like_gas_gauge(self):
         from datetime import datetime, timezone
 

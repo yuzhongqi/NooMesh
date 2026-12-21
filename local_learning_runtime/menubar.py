@@ -2161,6 +2161,33 @@ def update_noomesh(home: Path, approve: bool, repo_root: Optional[Path] = None,
             "message": f"拉取远端失败：{detail}",
         }
 
+    switched_from_branch: Optional[str] = None
+    if branch != "main":
+        local_main = _run_git(repo, ["show-ref", "--verify", "--quiet", "refs/heads/main"])
+        if local_main.returncode == 0:
+            checkout_res = _run_git(repo, ["checkout", "main"], timeout=30)
+        else:
+            checkout_res = _run_git(repo, ["checkout", "-b", "main", "--track", "origin/main"], timeout=30)
+        if checkout_res.returncode != 0:
+            err = (checkout_res.stderr or checkout_res.stdout).strip().splitlines()
+            detail = err[-1][:120] if err else "无法切换到 main 分支"
+            return {
+                "status": "FAILED",
+                "repo": str(repo),
+                "branch": branch,
+                "before_sha": before_sha,
+                "after_sha": before_sha,
+                "commits_pulled": 0,
+                "relaunch_required": False,
+                "message": f"切换到 main 分支失败：{detail}",
+            }
+        switched_from_branch = branch
+        branch = "main"
+        post_checkout_res = _run_git(repo, ["rev-parse", "--short", "HEAD"])
+        post_checkout_sha = post_checkout_res.stdout.strip() if post_checkout_res.returncode == 0 else before_sha
+    else:
+        post_checkout_sha = before_sha
+
     upstream_res = _run_git(repo, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
     if upstream_res.returncode == 0 and upstream_res.stdout.strip():
         upstream = upstream_res.stdout.strip()
@@ -2172,7 +2199,7 @@ def update_noomesh(home: Path, approve: bool, repo_root: Optional[Path] = None,
             "repo": str(repo),
             "branch": branch,
             "before_sha": before_sha,
-            "after_sha": before_sha,
+            "after_sha": post_checkout_sha,
             "commits_pulled": 0,
             "relaunch_required": False,
             "message": f"当前分支 {branch} 未关联远端跟踪分支",
@@ -2184,8 +2211,9 @@ def update_noomesh(home: Path, approve: bool, repo_root: Optional[Path] = None,
             "status": "FAILED",
             "repo": str(repo),
             "branch": branch,
+            "switched_from_branch": switched_from_branch,
             "before_sha": before_sha,
-            "after_sha": before_sha,
+            "after_sha": post_checkout_sha,
             "commits_pulled": 0,
             "relaunch_required": False,
             "message": f"无法对比远端分支 {upstream}",
@@ -2199,8 +2227,9 @@ def update_noomesh(home: Path, approve: bool, repo_root: Optional[Path] = None,
             "status": "DIVERGED",
             "repo": str(repo),
             "branch": branch,
+            "switched_from_branch": switched_from_branch,
             "before_sha": before_sha,
-            "after_sha": before_sha,
+            "after_sha": post_checkout_sha,
             "commits_pulled": 0,
             "relaunch_required": False,
             "message": f"分支 {branch} 与远端已分叉（超前 {ahead} / 落后 {behind}），请手动合并",
@@ -2216,8 +2245,9 @@ def update_noomesh(home: Path, approve: bool, repo_root: Optional[Path] = None,
                 "status": "FAILED",
                 "repo": str(repo),
                 "branch": branch,
+                "switched_from_branch": switched_from_branch,
                 "before_sha": before_sha,
-                "after_sha": before_sha,
+                "after_sha": post_checkout_sha,
                 "commits_pulled": 0,
                 "relaunch_required": False,
                 "message": f"快进更新失败：{detail}",
@@ -2226,10 +2256,11 @@ def update_noomesh(home: Path, approve: bool, repo_root: Optional[Path] = None,
 
     after_res = _run_git(repo, ["rev-parse", "--short", "HEAD"])
     after_sha = after_res.stdout.strip() if after_res.returncode == 0 else before_sha
+    code_changed = commits_pulled > 0 or after_sha != before_sha
 
     editable_same_repo = (Path(__file__).resolve().parents[1] == repo.resolve())
     package_reinstalled = False
-    if commits_pulled > 0 and not editable_same_repo:
+    if code_changed and not editable_same_repo:
         pip_cmd = [sys.executable, "-m", "pip", "install", "--no-deps", "--no-build-isolation", str(repo)]
         pip_res = subprocess.run(pip_cmd, capture_output=True, text=True, timeout=120)
         if pip_res.returncode != 0:
@@ -2244,6 +2275,7 @@ def update_noomesh(home: Path, approve: bool, repo_root: Optional[Path] = None,
                 "status": "FAILED",
                 "repo": str(repo),
                 "branch": branch,
+                "switched_from_branch": switched_from_branch,
                 "before_sha": before_sha,
                 "after_sha": after_sha,
                 "commits_pulled": commits_pulled,
@@ -2253,7 +2285,7 @@ def update_noomesh(home: Path, approve: bool, repo_root: Optional[Path] = None,
         package_reinstalled = True
 
     host_restarted = False
-    if commits_pulled > 0 or package_reinstalled:
+    if code_changed or package_reinstalled:
         from .host import ensure_host, stop_host
         try:
             stop_host(home)
@@ -2286,16 +2318,32 @@ def update_noomesh(home: Path, approve: bool, repo_root: Optional[Path] = None,
                 relaunch_required = bool(probed["running"])
                 relaunch_argv = _launcher_command_args(home, built, runtime_root=launcher_root)
 
-    if commits_pulled == 0 and not binary_rebuilt:
+    if not code_changed and not binary_rebuilt:
         status_label = "UP_TO_DATE"
-        message = f"已是最新版本 ({after_sha})"
-    elif commits_pulled == 0 and binary_rebuilt:
+        if switched_from_branch:
+            message = f"已从 {switched_from_branch} 切换至 main，已是最新版本 ({after_sha})"
+        else:
+            message = f"已是最新版本 ({after_sha})"
+    elif commits_pulled == 0 and binary_rebuilt and not code_changed:
         status_label = "UPDATED"
-        message = f"已重新编译最新界面 ({after_sha})" + ("，正在重启菜单栏…" if relaunch_required else "")
-    else:
+        if switched_from_branch:
+            message = (
+                f"已从 {switched_from_branch} 切换至 main 并重新编译最新界面 ({after_sha})"
+                + ("，正在重启菜单栏…" if relaunch_required else "")
+            )
+        else:
+            message = f"已重新编译最新界面 ({after_sha})" + ("，正在重启菜单栏…" if relaunch_required else "")
+    elif commits_pulled == 0:
         status_label = "UPDATED"
         message = (
-            f"已更新 +{commits_pulled} 个提交 ({before_sha} → {after_sha})"
+            f"已从 {switched_from_branch} 切换至最新 main ({before_sha} → {after_sha})"
+            + ("，正在重启菜单栏…" if relaunch_required else "")
+        )
+    else:
+        status_label = "UPDATED"
+        prefix = f"已从 {switched_from_branch} 切换至 main 并更新" if switched_from_branch else "已更新"
+        message = (
+            f"{prefix} +{commits_pulled} 个提交 ({before_sha} → {after_sha})"
             + ("，正在重启菜单栏…" if relaunch_required else "")
         )
 
@@ -2303,6 +2351,7 @@ def update_noomesh(home: Path, approve: bool, repo_root: Optional[Path] = None,
         "status": status_label,
         "repo": str(repo),
         "branch": branch,
+        "switched_from_branch": switched_from_branch,
         "before_sha": before_sha,
         "after_sha": after_sha,
         "commits_pulled": commits_pulled,
