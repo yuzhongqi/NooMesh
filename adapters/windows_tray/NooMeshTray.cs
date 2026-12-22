@@ -876,7 +876,7 @@ namespace NooMeshTray
             _onSnapshotUpdated = onSnapshotUpdated;
             _theme = ThemePalette.Create(NativeWin32.IsWindowsDarkTheme());
 
-            Width = 436;
+            Width = 452;
             Height = 760;
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
@@ -1545,18 +1545,18 @@ namespace NooMeshTray
             return b;
         }
 
-        private Border MakePillButton(string label, Brush dotColor, string prefixGlyph, Brush glyphColor, string tooltip, Action onClick)
+        private Border MakePillButton(string label, Brush dotColor, string prefixGlyph, Brush glyphColor, string tooltip, Action onClick, bool compact = false)
         {
             StackPanel sp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             if (dotColor != null)
             {
                 sp.Children.Add(new Shapes.Ellipse
                 {
-                    Width = 6,
-                    Height = 6,
+                    Width = compact ? 5.5 : 6,
+                    Height = compact ? 5.5 : 6,
                     Fill = dotColor,
                     VerticalAlignment = VerticalAlignment.Center,
-                    Margin = new Thickness(0, 0, 5, 0)
+                    Margin = new Thickness(0, 0, compact ? 4 : 5, 0)
                 });
             }
             if (!string.IsNullOrEmpty(prefixGlyph))
@@ -1564,16 +1564,16 @@ namespace NooMeshTray
                 sp.Children.Add(new TextBlock
                 {
                     Text = prefixGlyph,
-                    FontSize = 10,
+                    FontSize = compact ? 9.5 : 10,
                     Foreground = glyphColor ?? _theme.SecondaryText,
                     VerticalAlignment = VerticalAlignment.Center,
-                    Margin = new Thickness(0, 0, 4, 0)
+                    Margin = new Thickness(0, 0, compact ? 3 : 4, 0)
                 });
             }
             sp.Children.Add(new TextBlock
             {
                 Text = label,
-                FontSize = 11,
+                FontSize = compact ? 10.2 : 11,
                 Foreground = _theme.PrimaryText,
                 VerticalAlignment = VerticalAlignment.Center
             });
@@ -1583,8 +1583,8 @@ namespace NooMeshTray
                 Background = _theme.PillBackground,
                 BorderBrush = _theme.PillBorder,
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(8, 3, 8, 3),
-                Margin = new Thickness(0, 0, 5, 4),
+                Padding = compact ? new Thickness(6.5, 2.5, 6.5, 2.5) : new Thickness(8, 3, 8, 3),
+                Margin = compact ? new Thickness(0, 0, 5, 0) : new Thickness(0, 0, 5, 4),
                 Child = sp,
                 ToolTip = tooltip
             };
@@ -1768,15 +1768,16 @@ namespace NooMeshTray
             titleRow.Children.Add(leftTitle);
             top.Children.Add(titleRow);
 
-            // Status pills
-            WrapPanel pills = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
+            // Status pills — single horizontal row matching macOS headerSection (Host · Teams · Auto-Dream · Workspace)
+            StackPanel pills = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 8) };
             bool hostOnline = JsonHelpers.Bool(host, "online", false);
             pills.Children.Add(MakePillButton(
                 hostOnline ? "Host 在线" : "Host 按需休眠",
                 hostOnline ? _theme.OnlineDot : _theme.StandbyDot,
                 null, null,
                 hostOnline ? "本地共享守护进程在线运行中" : "Host 当前按需休眠，有请求时自动唤醒",
-                null));
+                null,
+                true));
 
             bool teamsPaused = JsonHelpers.Bool(host, "teams_paused_private_ip", false);
             bool teamsConnected = !teamsPaused && JsonHelpers.Bool(host, "teams_connected", false);
@@ -1786,7 +1787,8 @@ namespace NooMeshTray
                 teamsConnected ? _theme.OnlineDot : _theme.StandbyDot,
                 null, null,
                 "点击查看 Teams 远程接力状态与配置",
-                delegate { _screen = "teams"; RenderAll(); }));
+                delegate { _screen = "teams"; RenderAll(); },
+                true));
 
             bool autoDream = JsonHelpers.Bool(host, "auto_dream", false);
             pills.Children.Add(MakePillButton(
@@ -1795,15 +1797,27 @@ namespace NooMeshTray
                 "\u263E",
                 autoDream ? _theme.GoldBrush : _theme.TertiaryText,
                 autoDream ? "空闲自动整理已开启 · 点击管理" : "空闲自动整理未开启 · 点击开启",
-                delegate { _screen = "dream"; RenderAll(); }));
+                delegate { _screen = "dream"; RenderAll(); },
+                true));
 
-            string wsCountLabel = workspaces.Count > 0 ? ("工作区 (" + workspaces.Count + ") ›") : "添加工作区 ›";
-            pills.Children.Add(MakePillButton(
+            bool hasWorkspaces = workspaces.Count > 0;
+            string wsCountLabel = workspaces.Count == 0
+                ? "添加工作区"
+                : (workspaces.Count == 1 ? "工作区 ›" : ("工作区 · " + workspaces.Count + " ›"));
+            Border wsPill = MakePillButton(
                 wsCountLabel,
-                workspaces.Count > 0 ? _theme.OnlineDot : _theme.StandbyDot,
-                null, null,
-                "点击查看或拖入文件夹接入工作区",
-                delegate { _screen = "workspaces"; RenderAll(); }));
+                null,
+                "\uD83D\uDCC1",
+                hasWorkspaces ? _theme.AccentBrush : _theme.TertiaryText,
+                hasWorkspaces ? "点击打开工作区列表，或直接拖入文件夹继续添加" : "点击选择或拖入项目文件夹一键点亮工作区",
+                delegate
+                {
+                    if (hasWorkspaces) { _screen = "workspaces"; RenderAll(); }
+                    else { PickAndAddWorkspace(); }
+                },
+                true);
+            wsPill.Margin = new Thickness(0);
+            pills.Children.Add(wsPill);
             top.Children.Add(pills);
 
             if (_snapshot == null)
