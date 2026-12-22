@@ -29,9 +29,13 @@ namespace NooMeshTray
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         public static extern bool DestroyIcon(IntPtr handle);
 
+        public const int DWMWA_NCRENDERING_POLICY = 2;
+        public const int DWMNCRP_DISABLED = 1;
         public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
         public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
-        public const int DWMWCP_ROUND = 2;
+        public const int DWMWCP_DONOTROUND = 1;
+        public const int DWMWA_BORDER_COLOR = 34;
+        public const int DWMWA_COLOR_NONE = unchecked((int)0xFFFFFFFE);
 
         public static bool IsWindowsDarkTheme()
         {
@@ -83,10 +87,16 @@ namespace NooMeshTray
             {
                 IntPtr hwnd = new WindowInteropHelper(window).Handle;
                 if (hwnd == IntPtr.Zero) return;
+                // Disable DWM non-client border/rounding on this layered transparent WPF window
+                // so Windows 11 does not draw a grey outer frame around the drop-shadow margin.
+                int ncrp = DWMNCRP_DISABLED;
+                DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, ref ncrp, sizeof(int));
+                int corner = DWMWCP_DONOTROUND;
+                DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref corner, sizeof(int));
+                int borderNone = DWMWA_COLOR_NONE;
+                DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref borderNone, sizeof(int));
                 int dark = darkMode ? 1 : 0;
                 DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
-                int corner = DWMWCP_ROUND;
-                DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref corner, sizeof(int));
             }
             catch
             {
@@ -499,7 +509,7 @@ namespace NooMeshTray
             else
             {
                 p.PanelBackground = new SolidColorBrush(Color.FromArgb(244, 243, 246, 251));
-                p.PanelBorder = new SolidColorBrush(Color.FromArgb(180, 255, 255, 255));
+                p.PanelBorder = new SolidColorBrush(Color.FromArgb(44, 15, 23, 42));
                 p.CardBackground = new SolidColorBrush(Color.FromArgb(235, 255, 255, 255));
                 p.CardHoverBackground = new SolidColorBrush(Color.FromArgb(255, 248, 250, 255));
                 p.CardBorder = new SolidColorBrush(Color.FromArgb(40, 15, 23, 42));
@@ -906,7 +916,7 @@ namespace NooMeshTray
                 Background = _theme.PanelBackground,
                 BorderBrush = _theme.PanelBorder,
                 Padding = new Thickness(14),
-                Margin = new Thickness(8),
+                Margin = new Thickness(12),
                 Child = _rootGrid,
                 Effect = new DropShadowEffect
                 {
