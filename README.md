@@ -113,13 +113,36 @@ python3 -m venv "$HOME/.local/share/noomesh/venv"
 "$HOME/.local/share/noomesh/venv/bin/llr" doctor
 ```
 
+### Windows 10 / 11 Quickstart (PowerShell)
+
+NooMesh ships full native parity on Windows with zero third-party dependencies: an authenticated `127.0.0.1` loopback Shared Host (`ipc/host.endpoint.json` with per-host 256-bit token), Win32 lock-screen & HID idle presence detection (`GetLastInputInfo` + `OpenInputDesktop`), and a native WPF + System Tray HUD (`adapters/windows_tray/NooMeshTray.cs`) self-compiled with the built-in `.NET Framework 4.x` `csc.exe` (no Visual Studio or .NET SDK download required) and `HKCU\...\Run` login autostart.
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\Developer" | Out-Null
+git clone https://github.com/yuzhongqi/NooMesh.git "$HOME\Developer\NooMesh"
+
+python -m venv "$HOME\.local\share\noomesh\venv"
+& "$HOME\.local\share\noomesh\venv\Scripts\python.exe" -m pip install --upgrade pip setuptools wheel
+& "$HOME\.local\share\noomesh\venv\Scripts\python.exe" -m pip install -e "$HOME\Developer\NooMesh"
+
+# Interactive setup for VS Code Copilot / Copilot CLI (or --client codex / codex-hooks)
+& "$HOME\.local\share\noomesh\venv\Scripts\llr.exe" setup --client vscode-copilot --interactive --approve
+
+# Compile & launch the native Windows System Tray HUD + login autostart (HKCU\...\Run)
+& "$HOME\.local\share\noomesh\venv\Scripts\llr.exe" menubar-start --install-login-agent --approve
+
+# Verify daemon health and adapter handoffs
+& "$HOME\.local\share\noomesh\venv\Scripts\llr.exe" host-status
+& "$HOME\.local\share\noomesh\venv\Scripts\llr.exe" doctor
+```
+
 ---
 
 ## Implementation Principles & Architecture
 
-### 1. System Topology: Shared Local Host & Multi-Agent / Multi-Mac Mesh
+### 1. System Topology: Shared Local Host & Multi-Agent / Multi-Machine Mesh
 
-NooMesh runs an **on-demand, user-private Unix-domain socket daemon** (`~/.local-learning-runtime/ipc/agent.sock`, permissions `0700`). Every IDE hook, MCP stdio bridge, CLI call, and Teams relay talks to the same serialized authority—while the macOS Liquid Glass HUD observes SQLite read-only without disturbing the Host's 10-minute idle lifecycle.
+NooMesh runs an **on-demand, user-private local daemon** (`~/.local-learning-runtime/ipc/agent.sock` with `0700` permissions on macOS/Linux, or an ephemeral `127.0.0.1` loopback socket authenticated by a 256-bit random token in `ipc/host.endpoint.json` on Windows). Every IDE hook, MCP stdio bridge, CLI call, and Teams relay talks to the same serialized authority—while the macOS Menu Bar / Windows System Tray HUD observes SQLite read-only without disturbing the Host's 10-minute idle lifecycle.
 
 ```mermaid
 flowchart TD

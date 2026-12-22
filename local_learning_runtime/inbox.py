@@ -369,10 +369,11 @@ def _spawn_headless_worker(home: Path, message_id: str, cwd: Path,
                            client: str, prompt: str) -> None:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1]) + os.pathsep + env.get("PYTHONPATH", "")
+    from .platform_compat import detached_popen_kwargs
     proc = subprocess.Popen(
         [sys.executable, "-m", "local_learning_runtime.inbox", str(home)],
         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        env=env, start_new_session=True,
+        env=env, **detached_popen_kwargs(),
     )
     if proc.stdin is not None:
         try:

@@ -217,7 +217,10 @@ class RuntimeTests(unittest.TestCase):
     def test_symlink_escape_rejected(self):
         outside = self.root / "outside"
         outside.write_text("outside")
-        (self.source / "link").symlink_to(outside)
+        try:
+            (self.source / "link").symlink_to(outside)
+        except OSError as exc:
+            self.skipTest(f"OS does not permit unprivileged symlinks: {exc}")
         self.spec["anchors"] = [{"path": "link", "sha256": file_digest(outside)}]
         with self.assertRaisesRegex(RuntimeErrorBase, "escapes"):
             self.publish()

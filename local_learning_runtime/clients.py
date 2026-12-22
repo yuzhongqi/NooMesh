@@ -707,7 +707,8 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
 
 
 def _is_llr_command(text: str) -> bool:
-    return ("local_learning_runtime" in text or "tools/llr.py" in text)
+    normalized = text.replace("\\", "/")
+    return ("local_learning_runtime" in normalized or "tools/llr.py" in normalized)
 
 
 def _is_llr_codex_hooks(existing: Dict[str, Any]) -> bool:
@@ -737,7 +738,8 @@ def _is_llr_notify_argv(argv: List[Any]) -> bool:
 def install_codex_hooks(store: Store, root: Path, profile: Path, approve: bool,
                         replace_existing: bool = False) -> Dict[str, Any]:
     require(approve, "Explicit permission needed to install trusted-review Codex hooks")
-    command = " ".join(shlex.quote(arg) for arg in (
+    from .platform_compat import quote_shell_command
+    command = quote_shell_command((
         sys.executable, str(launcher_at(root)), "--home", str(store.home),
         "hook", "--client", "codex-hooks"))
     events = {"SessionStart": "sessionStart", "UserPromptSubmit": "userPromptSubmitted",

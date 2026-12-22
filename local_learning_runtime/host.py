@@ -1,7 +1,9 @@
 """One user-local, headless service. CLI, MCP and hooks are thin IPC clients."""
 
+import hmac
 import json
 import os
+import secrets
 import socket
 import socketserver
 import sqlite3
@@ -14,34 +16,63 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from .core import Store, RuntimeErrorBase, canonical, digest, require, require_private_location
+from .platform_compat import (IS_POSIX, detached_popen_kwargs, lock_file_exclusive,
+                              safe_chmod, unlock_file)
 from . import __version__
 
 MAX_FRAME = 256_000
 
 
 def endpoint(home: Path) -> Path:
-    require(os.name == "posix", "Shared Host currently supports macOS/Linux; Windows needs a named-pipe adapter")
     home = home.expanduser().resolve()
     require_private_location(home)
     base = home / "ipc"
-    if len(str(base / "agent.sock").encode()) >= 100:
-        base = Path(tempfile.gettempdir()) / ("llr-" + str(os.getuid()) + "-" + digest(str(home).encode())[:12])
+    if IS_POSIX:
+        if len(str(base / "agent.sock").encode()) >= 100:
+            base = Path(tempfile.gettempdir()) / ("llr-" + str(os.getuid()) + "-" + digest(str(home).encode())[:12])
+        require(not base.is_symlink(), "IPC directory cannot be a symlink")
+        base.mkdir(parents=True, exist_ok=True, mode=0o700)
+        require(base.stat().st_uid == os.getuid(), "IPC directory has a different owner")
+        safe_chmod(base, 0o700)
+        return base / "agent.sock"
     require(not base.is_symlink(), "IPC directory cannot be a symlink")
-    base.mkdir(parents=True, exist_ok=True, mode=0o700)
-    require(base.stat().st_uid == os.getuid(), "IPC directory has a different owner")
-    base.chmod(0o700)
-    return base / "agent.sock"
+    base.mkdir(parents=True, exist_ok=True)
+    return base / "host.endpoint.json"
 
 
 def raw_call(home: Path, request: Dict[str, Any], timeout: float = 120) -> Dict[str, Any]:
-    message = canonical(request).encode() + b"\n"
-    require(len(message) <= MAX_FRAME, "IPC request exceeds 256000 bytes")
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.settimeout(timeout)
-        connection.connect(str(endpoint(home)))
-        connection.sendall(message)
-        with connection.makefile("rb") as stream:
-            response = stream.readline(8 * 1024 * 1024 + 1)
+    if IS_POSIX:
+        message = canonical(request).encode() + b"\n"
+        require(len(message) <= MAX_FRAME, "IPC request exceeds 256000 bytes")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(timeout)
+            connection.connect(str(endpoint(home)))
+            connection.sendall(message)
+            with connection.makefile("rb") as stream:
+                response = stream.readline(8 * 1024 * 1024 + 1)
+    else:
+        ep = endpoint(home)
+        if not ep.is_file():
+            raise FileNotFoundError(str(ep))
+        try:
+            info = json.loads(ep.read_text(encoding="utf-8"))
+            host = str(info["host"])
+            port = int(info["port"])
+            token = str(info["token"])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ConnectionRefusedError("Invalid Windows IPC endpoint descriptor") from exc
+        require(host == "127.0.0.1" and 0 < port < 65536 and len(token) >= 32,
+                "Invalid Windows IPC endpoint descriptor")
+        framed = dict(request)
+        framed["auth_token"] = token
+        message = canonical(framed).encode() + b"\n"
+        require(len(message) <= MAX_FRAME, "IPC request exceeds 256000 bytes")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
+            connection.settimeout(timeout)
+            connection.connect((host, port))
+            connection.sendall(message)
+            with connection.makefile("rb") as stream:
+                response = stream.readline(8 * 1024 * 1024 + 1)
     require(len(response) <= 8 * 1024 * 1024 and response.endswith(b"\n"), "Invalid/oversized IPC response")
     body = json.loads(response)
     if body.get("error"):
@@ -50,37 +81,43 @@ def raw_call(home: Path, request: Dict[str, Any], timeout: float = 120) -> Dict[
 
 
 def ensure_host(home: Path) -> Dict[str, Any]:
-    import fcntl
     home = home.expanduser().resolve()
     require_private_location(home)
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (home / "host-start.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with (home / "host-start.lock").open("a+b") as lock:
+        lock_file_exclusive(lock, blocking=True)
         try:
-            return raw_call(home, {"method": "health"}, timeout=1)
-        except (FileNotFoundError, ConnectionRefusedError):
-            pass
-        sock = endpoint(home)
-        if sock.exists():
-            sock.unlink()
-        env = dict(os.environ)
-        root = str(Path(__file__).resolve().parents[1])
-        env["PYTHONPATH"] = root + os.pathsep + env.get("PYTHONPATH", "")
-        with (home / "host.log").open("ab") as log:
-            process = subprocess.Popen(
-                [sys.executable, "-m", "local_learning_runtime", "--home", str(home), "host-serve"],
-                stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env, start_new_session=True)
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if process.poll() is not None:
-                raise RuntimeErrorBase("Shared Host failed to start; inspect private host.log")
             try:
                 return raw_call(home, {"method": "health"}, timeout=1)
-            except (FileNotFoundError, ConnectionRefusedError, socket.timeout):
-                time.sleep(0.05)
-        process.terminate()
-        process.wait(timeout=5)
-        raise RuntimeErrorBase("Shared Host did not become responsive within 10 seconds")
+            except (FileNotFoundError, ConnectionRefusedError, OSError):
+                pass
+            sock = endpoint(home)
+            if sock.exists():
+                try:
+                    sock.unlink()
+                except OSError:
+                    pass
+            env = dict(os.environ)
+            root = str(Path(__file__).resolve().parents[1])
+            env["PYTHONPATH"] = root + os.pathsep + env.get("PYTHONPATH", "")
+            with (home / "host.log").open("ab") as log:
+                process = subprocess.Popen(
+                    [sys.executable, "-m", "local_learning_runtime", "--home", str(home), "host-serve"],
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env,
+                    **detached_popen_kwargs())
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    raise RuntimeErrorBase("Shared Host failed to start; inspect private host.log")
+                try:
+                    return raw_call(home, {"method": "health"}, timeout=1)
+                except (FileNotFoundError, ConnectionRefusedError, socket.timeout, OSError):
+                    time.sleep(0.05)
+            process.terminate()
+            process.wait(timeout=5)
+            raise RuntimeErrorBase("Shared Host did not become responsive within 10 seconds")
+        finally:
+            unlock_file(lock)
 
 
 def call(home: Path, method: str, payload: Optional[Dict[str, Any]] = None) -> Any:
@@ -125,7 +162,12 @@ def dispatch_request(home: Path, request: Dict[str, Any]) -> Any:
         store.close()
 
 
-class AgentServer(socketserver.ThreadingUnixStreamServer):
+_BaseAgentServer = (
+    socketserver.ThreadingUnixStreamServer if IS_POSIX else socketserver.ThreadingTCPServer
+)
+
+
+class AgentServer(_BaseAgentServer):
     daemon_threads = True
     allow_reuse_address = False
 
@@ -141,8 +183,20 @@ class AgentServer(socketserver.ThreadingUnixStreamServer):
         self.active_lock = threading.Lock()
         self.active_requests = 0
         self.socket_path = endpoint(home)
-        super().__init__(str(self.socket_path), AgentHandler)
-        self.socket_path.chmod(0o600)
+        self.auth_token: Optional[str] = None
+        if IS_POSIX:
+            super().__init__(str(self.socket_path), AgentHandler)
+            safe_chmod(self.socket_path, 0o600)
+        else:
+            self.auth_token = secrets.token_hex(32)
+            super().__init__(("127.0.0.1", 0), AgentHandler)
+            port = int(self.server_address[1])
+            tmp_ep = self.socket_path.with_suffix(".tmp")
+            tmp_ep.write_text(
+                canonical({"host": "127.0.0.1", "port": port, "token": self.auth_token, "pid": os.getpid()}),
+                encoding="utf-8",
+            )
+            os.replace(str(tmp_ep), str(self.socket_path))
         self.worker = threading.Thread(target=self.learning_worker, daemon=True)
         self.worker.start()
 
@@ -217,7 +271,10 @@ class AgentServer(socketserver.ThreadingUnixStreamServer):
         super().server_close()
         path = self.socket_path
         if path.exists():
-            path.unlink()
+            try:
+                path.unlink()
+            except OSError:
+                pass
 
 
 class AgentHandler(socketserver.StreamRequestHandler):
@@ -234,6 +291,10 @@ class AgentHandler(socketserver.StreamRequestHandler):
             raw = self.rfile.readline(MAX_FRAME + 1)
             require(len(raw) <= MAX_FRAME and raw.endswith(b"\n"), "Malformed/oversized IPC request")
             request = json.loads(raw)
+            if server.auth_token is not None:
+                provided = request.get("auth_token")
+                require(isinstance(provided, str) and hmac.compare_digest(provided, server.auth_token),
+                        "Unauthorized IPC request")
             server.last_used = time.monotonic()
             if request.get("method") == "health":
                 result = {"status": "READY", "pid": os.getpid(), "state_home": str(server.home),
@@ -271,44 +332,46 @@ class AgentHandler(socketserver.StreamRequestHandler):
 
 
 def serve_host(home: Path) -> None:
-    import fcntl
     home = home.expanduser().resolve()
     require_private_location(home)
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (home / "host-owner.lock").open("a") as owner:
+    with (home / "host-owner.lock").open("a+b") as owner:
+        if not lock_file_exclusive(owner, blocking=False):
+            raise RuntimeErrorBase("A Host already owns this state directory")
         try:
-            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise RuntimeErrorBase("A Host already owns this state directory") from exc
-        store = Store(home)
-        store.close()
-        path = endpoint(home)
-        if path.exists():
-            path.unlink()
-        pid_file = home / "host.pid"
-        pid_file.write_text(str(os.getpid()), encoding="utf-8")
-        from .menubar import ensure_menubar_if_enabled
-        ensure_menubar_if_enabled(home)
-        server = AgentServer(home)
-        try:
-            server.serve_forever(poll_interval=0.1)
+            store = Store(home)
+            store.close()
+            path = endpoint(home)
+            if path.exists():
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            pid_file = home / "host.pid"
+            pid_file.write_text(str(os.getpid()), encoding="utf-8")
+            from .menubar import ensure_menubar_if_enabled
+            ensure_menubar_if_enabled(home)
+            server = AgentServer(home)
+            try:
+                server.serve_forever(poll_interval=0.1)
+            finally:
+                if pid_file.exists():
+                    try:
+                        pid_file.unlink()
+                    except OSError:
+                        pass
+                server.server_close()
         finally:
-            if pid_file.exists():
-                pid_file.unlink()
-            server.server_close()
+            unlock_file(owner)
 
 
 def stop_host(home: Path) -> Dict[str, Any]:
-    import fcntl
     result = raw_call(home, {"method": "shutdown"})
     deadline = time.monotonic() + 5
-    with (home.expanduser().resolve() / "host-owner.lock").open("a") as owner:
+    with (home.expanduser().resolve() / "host-owner.lock").open("a+b") as owner:
         while time.monotonic() < deadline:
-            try:
-                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                time.sleep(0.02)
-            else:
-                fcntl.flock(owner, fcntl.LOCK_UN)
+            if lock_file_exclusive(owner, blocking=False):
+                unlock_file(owner)
                 return result
+            time.sleep(0.02)
     raise RuntimeErrorBase("Host shutdown did not complete within 5 seconds")
