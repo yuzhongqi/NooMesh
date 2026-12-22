@@ -546,8 +546,57 @@ class AgentTests(unittest.TestCase):
         out = dispatch(self.store, args)
         self.assertEqual(out["client"], "copilot")
         self.assertEqual(out["client_display_name"], "VS Code Copilot / Copilot CLI")
+        self.assertTrue(out["restart_required"])
+        self.assertIn("Reload Window", out["post_install_action"])
         self.assertTrue((profile / "hooks" / "local-learning-runtime.json").is_file())
         self.assertTrue((profile / "mcp-config.json").is_file())
+
+    def test_setup_restart_guidance_and_doctor_client_mounted_state(self):
+        from local_learning_runtime.cli import dispatch, parser
+        from local_learning_runtime.clients import doctor, hook
+        from local_learning_runtime.core import canonical, now
+
+        for client_arg, expected_phrase in (
+            ("vscode-copilot", "Fully quit and reopen all VS Code windows"),
+            ("codex", "Restart any running Codex"),
+            ("codex-hooks", "restart any running Codex"),
+        ):
+            profile = self.root / f"profile-{client_arg}"
+            args = parser().parse_args([
+                "setup", "--client", client_arg, "--profile", str(profile), "--approve",
+            ])
+            out = dispatch(self.store, args)
+            self.assertTrue(out["restart_required"])
+            self.assertIn(expected_phrase, out["post_install_action"])
+
+        # Initially no live IDE handshake -> client_mounted is False with restart hint
+        doc_before = doctor(self.store)
+        self.assertFalse(doc_before["client_mounted"])
+        self.assertIsNotNone(doc_before["client_mount_hint"])
+        self.assertIn("Reload Window", doc_before["client_mount_hint"])
+
+        # Background host-idle autoDreamPass receipt must NOT count as IDE client mounted
+        with self.store.transaction():
+            self.store.db.execute(
+                "INSERT INTO client_receipts VALUES (?,?,?,?,?,?,?)",
+                ("r-idle-dream", "host-idle", "autoDreamPass", "idle-dream",
+                 "sample/android", canonical({"reanchored": 0}), now()),
+            )
+        doc_idle_only = doctor(self.store)
+        self.assertFalse(doc_idle_only["client_mounted"])
+        self.assertIsNotNone(doc_idle_only["client_mount_hint"])
+
+        # Even a workspace-free sessionStart hook (recorded in live_sessions) flips client_mounted to True
+        unregistered_dir = self.root / "unregistered-repo"
+        unregistered_dir.mkdir()
+        hook(self.store, "copilot", "sessionStart", {
+            "sessionId": "sess-mounted-check",
+            "cwd": str(unregistered_dir),
+            "timestamp": 1,
+        })
+        doc_after = doctor(self.store)
+        self.assertTrue(doc_after["client_mounted"])
+        self.assertIsNone(doc_after["client_mount_hint"])
 
 
 if __name__ == "__main__":

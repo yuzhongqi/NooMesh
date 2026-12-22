@@ -761,7 +761,9 @@ def install_codex_hooks(store: Store, root: Path, profile: Path, approve: bool,
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(config, indent=2))
     return {"status": "INSTALLED_REQUIRES_CLIENT_TRUST", "path": str(target),
-            "notice": "Review and trust via Codex hook UI. No trust bypass flag or database edit is used."}
+            "restart_required": True,
+            "post_install_action": CLIENT_RESTART_GUIDANCE["codex-hooks"],
+            "notice": "Review and trust via Codex hook UI, then restart Codex so the hooks take effect. No trust bypass flag or database edit is used."}
 
 
 def install_copilot(store: Store, root: Path, profile: Path, approve: bool,
@@ -810,7 +812,9 @@ def install_copilot(store: Store, root: Path, profile: Path, approve: bool,
     return {"status": "INSTALLED_NOT_YET_ATTESTED", "path": str(target),
             "events": list(events), "mcp_config": str(mcp_path),
             "teams_remote_extension": str(ext_target) if ext_template.is_file() else None,
-            "notice": "Actual harness must load and invoke these hooks."}
+            "restart_required": True,
+            "post_install_action": CLIENT_RESTART_GUIDANCE["copilot"],
+            "notice": "Actual harness must load and invoke these hooks. Fully quit and reopen all VS Code windows (Reload Window alone does not restart the shared Agent Host daemon) or restart Copilot CLI."}
 
 
 def install_codex(store: Store, root: Path, profile: Path, approve: bool,
@@ -854,6 +858,9 @@ def install_codex(store: Store, root: Path, profile: Path, approve: bool,
     return {"status": "INSTALLED_NOT_YET_ATTESTED", "profile": str(profile),
             "backup": str(original_path),
             "capabilities": ["MCP task search", "chained end-of-turn notification"],
+            "restart_required": True,
+            "post_install_action": CLIENT_RESTART_GUIDANCE["codex"],
+            "notice": "Actual harness must load and invoke the MCP server. Restart Codex so ~/.codex/config.toml changes take effect.",
             "limits": "Codex 0.85 has no validated tool lifecycle hook; controlled runners publish "
                       "automatically, other tool outputs are not captured by notify."}
 
@@ -886,6 +893,22 @@ CLIENT_DISPLAY_NAMES = {
     "copilot": "VS Code Copilot / Copilot CLI",
     "codex": "Codex",
     "codex-hooks": "Codex Hooks",
+}
+CLIENT_RESTART_GUIDANCE = {
+    "copilot": (
+        "Fully quit and reopen all VS Code windows (macOS: Cmd+Q; Windows/Linux: File -> Exit) "
+        "or restart any running Copilot CLI process so the shared Agent Host / copilot-runtime "
+        "daemon mounts the new hooks and MCP server. Developer: Reload Window alone does NOT "
+        "restart the background daemon."
+    ),
+    "codex": (
+        "Restart any running Codex desktop or CLI process so it loads the new "
+        "[mcp_servers.local_learning] entry and notify hook from ~/.codex/config.toml."
+    ),
+    "codex-hooks": (
+        "Review and trust the new hooks in Codex UI, then restart any running Codex process so "
+        "the SessionStart/UserPromptSubmit/PostToolUse/Stop hooks take effect."
+    ),
 }
 
 
@@ -938,6 +961,8 @@ def setup_client(store: Store, workspace: Optional[str], root: Optional[Path],
     result.update({
         "client": canonical_client,
         "client_display_name": CLIENT_DISPLAY_NAMES[canonical_client],
+        "restart_required": True,
+        "post_install_action": CLIENT_RESTART_GUIDANCE[canonical_client],
         "workspace": primary_ws,
         "registered_workspaces": registered_out,
         "authorized_workspaces": auth["workspaces"],
@@ -1078,6 +1103,20 @@ def doctor(store: Store) -> Dict[str, Any]:
         receipts.append(item)
     policy_path = store.home / "automation.json"
     policy = json.loads(policy_path.read_text()) if policy_path.is_file() else {}
+    mounted_row = store.db.execute(
+        "SELECT 1 FROM client_receipts WHERE client != 'host-idle' AND event != 'autoDreamPass' LIMIT 1"
+    ).fetchone()
+    if mounted_row is None:
+        mounted_row = store.db.execute(
+            "SELECT 1 FROM live_sessions WHERE client != 'host-idle' LIMIT 1"
+        ).fetchone()
+    client_mounted = mounted_row is not None
+    client_mount_hint = (
+        None if client_mounted else
+        "No live IDE client handshake recorded yet. Fully quit and reopen all VS Code windows "
+        "(macOS: Cmd+Q; Windows/Linux: File -> Exit — Reload Window alone does not restart the "
+        "shared Agent Host daemon) or restart your Codex / Copilot CLI process, then start a chat turn."
+    )
     return {"status": "OK", "state_home": str(store.home), "host_pid": os.getpid(),
             "registered_workspaces": [dict(row) for row in store.db.execute("SELECT * FROM workspaces")],
             "auto_dream_source": bool(policy.get("auto_dream_source", False)),
@@ -1086,6 +1125,8 @@ def doctor(store: Store) -> Dict[str, Any]:
             "teams_relay": relay_status(store),
             "teams_inbox": inbox_status(store),
             "recent_handoffs": receipts,
+            "client_mounted": client_mounted,
+            "client_mount_hint": client_mount_hint,
             "client_trust": "Must be verified in the actual client UI; file presence is not invocation.",
             "local_only_default": True, "model_gateway_configured": (store.home / "model-gateway.json").exists(),
             "notice": "Configured gateway is not independently proven to enforce provider billing caps."}
