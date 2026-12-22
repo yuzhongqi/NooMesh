@@ -523,35 +523,173 @@ namespace NooMeshTray
 
     internal static class TrayIconFactory
     {
+        private static void AddRoundedRect(Drawing.Drawing2D.GraphicsPath path, float x, float y, float w, float h, float rx, float ry)
+        {
+            float dX = Math.Min(rx * 2f, w);
+            float dY = Math.Min(ry * 2f, h);
+            if (dX <= 0.01f || dY <= 0.01f)
+            {
+                path.AddRectangle(new Drawing.RectangleF(x, y, w, h));
+                return;
+            }
+            path.StartFigure();
+            path.AddArc(x, y, dX, dY, 180f, 90f);
+            path.AddArc(x + w - dX, y, dX, dY, 270f, 90f);
+            path.AddArc(x + w - dX, y + h - dY, dX, dY, 0f, 90f);
+            path.AddArc(x, y + h - dY, dX, dY, 90f, 90f);
+            path.CloseFigure();
+        }
+
+        private static void AddQuadCurve(Drawing.Drawing2D.GraphicsPath path, Drawing.PointF p0, Drawing.PointF q, Drawing.PointF p1)
+        {
+            Drawing.PointF c1 = new Drawing.PointF(p0.X + (2f / 3f) * (q.X - p0.X), p0.Y + (2f / 3f) * (q.Y - p0.Y));
+            Drawing.PointF c2 = new Drawing.PointF(p1.X + (2f / 3f) * (q.X - p1.X), p1.Y + (2f / 3f) * (q.Y - p1.Y));
+            path.AddBezier(p0, c1, c2, p1);
+        }
+
         public static Drawing.Icon CreateNooMeshIcon(bool lightTaskbar)
         {
-            Drawing.Bitmap bmp = new Drawing.Bitmap(32, 32, Drawing.Imaging.PixelFormat.Format32bppArgb);
+            // Render at 64x64 with exact macOS NooMeshEmblemPaths geometry for crisp HiDPI tray display.
+            const int canvasSize = 64;
+            Drawing.Bitmap bmp = new Drawing.Bitmap(canvasSize, canvasSize, Drawing.Imaging.PixelFormat.Format32bppArgb);
             using (Drawing.Graphics g = Drawing.Graphics.FromImage(bmp))
             {
-                g.SmoothingMode = Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.SmoothingMode = Drawing.Drawing2D.SmoothingMode.HighQuality;
+                g.PixelOffsetMode = Drawing.Drawing2D.PixelOffsetMode.HighQuality;
                 g.Clear(Drawing.Color.Transparent);
-                Drawing.Color fg = lightTaskbar ? Drawing.Color.FromArgb(24, 28, 36) : Drawing.Color.FromArgb(244, 247, 252);
-                using (Drawing.Pen pen = new Drawing.Pen(fg, 2.2f))
+
+                // Match macOS 1.12:1 emblem aspect ratio centered inside the square icon with tiny padding.
+                float w = canvasSize - 2f;
+                float h = w / 1.12f;
+                float ox = (canvasSize - w) * 0.5f;
+                float oy = (canvasSize - h) * 0.5f;
+                float cx = ox + w * 0.5f;
+                float cy = oy + h * 0.54f;
+
+                Drawing.Color fg = lightTaskbar
+                    ? Drawing.Color.FromArgb(24, 28, 36)
+                    : Drawing.Color.FromArgb(244, 247, 252);
+
                 using (Drawing.SolidBrush brush = new Drawing.SolidBrush(fg))
+                using (Drawing.SolidBrush clearBrush = new Drawing.SolidBrush(Drawing.Color.Transparent))
+                using (Drawing.Drawing2D.GraphicsPath solid = new Drawing.Drawing2D.GraphicsPath(Drawing.Drawing2D.FillMode.Winding))
+                using (Drawing.Drawing2D.GraphicsPath tome = new Drawing.Drawing2D.GraphicsPath(Drawing.Drawing2D.FillMode.Alternate))
+                using (Drawing.Drawing2D.GraphicsPath halo = new Drawing.Drawing2D.GraphicsPath())
+                using (Drawing.Drawing2D.GraphicsPath star = new Drawing.Drawing2D.GraphicsPath())
                 {
-                    // Throne-Crown top chevron
-                    Drawing.PointF[] crown = new Drawing.PointF[]
+                    // 1. Top Emperor's Golden Throne 3-Spire Crown
+                    float crownOriginY = cy - h * 0.03f;
+                    double[] rayDegs = new double[] { -90.0, -54.0, -126.0 };
+                    float[] rayR1 = new float[] { h * 0.16f, h * 0.18f, h * 0.18f };
+                    float[] rayR2 = new float[] { h * 0.47f, h * 0.38f, h * 0.38f };
+                    float[] rayBw = new float[] { w * 0.084f, w * 0.060f, w * 0.060f };
+                    for (int i = 0; i < rayDegs.Length; i++)
                     {
-                        new Drawing.PointF(11f, 9f),
-                        new Drawing.PointF(16f, 4f),
-                        new Drawing.PointF(21f, 9f)
-                    };
-                    g.DrawLines(pen, crown);
-                    // Doctrine-Tome left page
-                    g.DrawRectangle(pen, 5f, 11f, 10f, 15f);
-                    g.DrawLine(pen, 8f, 15f, 12f, 15f);
-                    g.DrawLine(pen, 8f, 19f, 12f, 19f);
-                    // Contract-Cog right ring
-                    g.DrawEllipse(pen, 17f, 13f, 10f, 10f);
-                    g.FillEllipse(brush, 20.5f, 16.5f, 3f, 3f);
-                    g.DrawLine(pen, 22f, 10.5f, 22f, 13f);
-                    g.DrawLine(pen, 22f, 23f, 22f, 25.5f);
-                    g.DrawLine(pen, 27f, 18f, 29.5f, 18f);
+                        double rad = rayDegs[i] * Math.PI / 180.0;
+                        double perp = rad + Math.PI / 2.0;
+                        float bx = cx + (float)Math.Cos(rad) * rayR1[i];
+                        float by = crownOriginY + (float)Math.Sin(rad) * rayR1[i];
+                        float tx = cx + (float)Math.Cos(rad) * rayR2[i];
+                        float ty = crownOriginY + (float)Math.Sin(rad) * rayR2[i];
+                        float dx = (float)Math.Cos(perp) * rayBw[i] * 0.5f;
+                        float dy = (float)Math.Sin(perp) * rayBw[i] * 0.5f;
+                        solid.AddPolygon(new Drawing.PointF[]
+                        {
+                            new Drawing.PointF(bx + dx, by + dy),
+                            new Drawing.PointF(tx, ty),
+                            new Drawing.PointF(bx - dx, by - dy)
+                        });
+                    }
+
+                    // 2. Right Side — Machine-Executable Contract Half-Cog
+                    float rcx = cx + w * 0.03f;
+                    float rcy = cy + h * 0.06f;
+                    float cogOuter = Math.Min(w, h) * 0.43f;
+                    float cogRoot = cogOuter * 0.74f;
+                    float cogInner = cogOuter * 0.46f;
+                    List<Drawing.PointF> cogPts = new List<Drawing.PointF>();
+                    cogPts.Add(new Drawing.PointF(rcx + w * 0.07f, rcy - cogRoot * 0.94f));
+                    double[] toothDegs = new double[] { -56.0, -18.0, 20.0, 58.0 };
+                    for (int i = 0; i < toothDegs.Length; i++)
+                    {
+                        double deg = toothDegs[i];
+                        double a1 = (deg - 11.5) * Math.PI / 180.0;
+                        double a2 = (deg - 8.5) * Math.PI / 180.0;
+                        double a3 = (deg + 8.5) * Math.PI / 180.0;
+                        double a4 = (deg + 11.5) * Math.PI / 180.0;
+                        cogPts.Add(new Drawing.PointF(rcx + (float)Math.Cos(a1) * cogRoot, rcy + (float)Math.Sin(a1) * cogRoot));
+                        cogPts.Add(new Drawing.PointF(rcx + (float)Math.Cos(a2) * cogOuter, rcy + (float)Math.Sin(a2) * cogOuter));
+                        cogPts.Add(new Drawing.PointF(rcx + (float)Math.Cos(a3) * cogOuter, rcy + (float)Math.Sin(a3) * cogOuter));
+                        cogPts.Add(new Drawing.PointF(rcx + (float)Math.Cos(a4) * cogRoot, rcy + (float)Math.Sin(a4) * cogRoot));
+                    }
+                    cogPts.Add(new Drawing.PointF(rcx + w * 0.07f, rcy + cogRoot * 0.94f));
+                    cogPts.Add(new Drawing.PointF(rcx + w * 0.07f, rcy + cogInner * 0.92f));
+                    for (double deg = 72.0; deg >= -72.0; deg -= 9.0)
+                    {
+                        double rad = deg * Math.PI / 180.0;
+                        cogPts.Add(new Drawing.PointF(rcx + (float)Math.Cos(rad) * cogInner, rcy + (float)Math.Sin(rad) * cogInner));
+                    }
+                    solid.AddPolygon(cogPts.ToArray());
+
+                    // 3. Central Spine — Golden Throne Pillar & Pedestal
+                    float spineW = Math.Max(1.5f, w * 0.085f);
+                    AddRoundedRect(solid, cx - spineW * 0.5f, cy - h * 0.16f, spineW, h * 0.52f, spineW * 0.4f, spineW * 0.4f);
+                    solid.AddPolygon(new Drawing.PointF[]
+                    {
+                        new Drawing.PointF(cx - w * 0.13f, cy + h * 0.38f),
+                        new Drawing.PointF(cx + w * 0.13f, cy + h * 0.38f),
+                        new Drawing.PointF(cx + w * 0.07f, cy + h * 0.31f),
+                        new Drawing.PointF(cx - w * 0.07f, cy + h * 0.31f)
+                    });
+
+                    // 4. Left Side — Open Illuminated Doctrine Tome Page with 2 Negative-Space Lines
+                    Drawing.PointF tp0 = new Drawing.PointF(cx - w * 0.11f, cy - h * 0.14f);
+                    Drawing.PointF tq1 = new Drawing.PointF(cx - w * 0.28f, cy - h * 0.18f);
+                    Drawing.PointF tp1 = new Drawing.PointF(cx - w * 0.46f, cy - h * 0.10f);
+                    Drawing.PointF tp2 = new Drawing.PointF(cx - w * 0.42f, cy + h * 0.25f);
+                    Drawing.PointF tq2 = new Drawing.PointF(cx - w * 0.26f, cy + h * 0.22f);
+                    Drawing.PointF tp3 = new Drawing.PointF(cx - w * 0.11f, cy + h * 0.27f);
+                    tome.StartFigure();
+                    AddQuadCurve(tome, tp0, tq1, tp1);
+                    tome.AddLine(tp1, tp2);
+                    AddQuadCurve(tome, tp2, tq2, tp3);
+                    tome.CloseFigure();
+
+                    float lineH = Math.Max(1.0f, h * 0.054f);
+                    float[] lineYs = new float[] { cy - h * 0.01f, cy + h * 0.10f };
+                    for (int i = 0; i < lineYs.Length; i++)
+                    {
+                        AddRoundedRect(tome, cx - w * 0.37f, lineYs[i] - lineH * 0.5f, w * 0.20f, lineH, lineH * 0.5f, lineH * 0.5f);
+                    }
+
+                    // 5. Central Halo Cutout & Unified Session Astral Spark
+                    float coreX = cx;
+                    float coreY = cy + h * 0.06f;
+                    float haloR = Math.Min(w, h) * 0.165f;
+                    halo.AddEllipse(coreX - haloR, coreY - haloR, haloR * 2f, haloR * 2f);
+
+                    float d = haloR * 0.82f;
+                    float k = d * 0.28f;
+                    Drawing.PointF sTop = new Drawing.PointF(coreX, coreY - d);
+                    Drawing.PointF sRight = new Drawing.PointF(coreX + d, coreY);
+                    Drawing.PointF sBottom = new Drawing.PointF(coreX, coreY + d);
+                    Drawing.PointF sLeft = new Drawing.PointF(coreX - d, coreY);
+                    star.StartFigure();
+                    AddQuadCurve(star, sTop, new Drawing.PointF(coreX + k, coreY - k), sRight);
+                    AddQuadCurve(star, sRight, new Drawing.PointF(coreX + k, coreY + k), sBottom);
+                    AddQuadCurve(star, sBottom, new Drawing.PointF(coreX - k, coreY + k), sLeft);
+                    AddQuadCurve(star, sLeft, new Drawing.PointF(coreX - k, coreY - k), sTop);
+                    star.CloseFigure();
+
+                    g.CompositingMode = Drawing.Drawing2D.CompositingMode.SourceOver;
+                    g.FillPath(brush, solid);
+                    g.FillPath(brush, tome);
+
+                    g.CompositingMode = Drawing.Drawing2D.CompositingMode.SourceCopy;
+                    g.FillPath(clearBrush, halo);
+
+                    g.CompositingMode = Drawing.Drawing2D.CompositingMode.SourceOver;
+                    g.FillPath(brush, star);
                 }
             }
             IntPtr hIcon = bmp.GetHicon();
@@ -565,6 +703,136 @@ namespace NooMeshTray
                 NativeWin32.DestroyIcon(hIcon);
                 bmp.Dispose();
             }
+        }
+
+        public static UIElement CreateWpfEmblemBadge(double size, Brush fg, Brush circleBg, Brush circleBorder)
+        {
+            double w = size * 1.12;
+            double h = size;
+            double cx = w * 0.5;
+            double cy = h * 0.54;
+
+            PathGeometry solidGeo = new PathGeometry { FillRule = FillRule.Nonzero };
+
+            // 1. Crown
+            double crownOriginY = cy - h * 0.03;
+            double[] rayDegs = new double[] { -90.0, -54.0, -126.0 };
+            double[] rayR1 = new double[] { h * 0.16, h * 0.18, h * 0.18 };
+            double[] rayR2 = new double[] { h * 0.47, h * 0.38, h * 0.38 };
+            double[] rayBw = new double[] { w * 0.084, w * 0.060, w * 0.060 };
+            for (int i = 0; i < rayDegs.Length; i++)
+            {
+                double rad = rayDegs[i] * Math.PI / 180.0;
+                double perp = rad + Math.PI / 2.0;
+                double bx = cx + Math.Cos(rad) * rayR1[i];
+                double by = crownOriginY + Math.Sin(rad) * rayR1[i];
+                double tx = cx + Math.Cos(rad) * rayR2[i];
+                double ty = crownOriginY + Math.Sin(rad) * rayR2[i];
+                double dx = Math.Cos(perp) * rayBw[i] * 0.5;
+                double dy = Math.Sin(perp) * rayBw[i] * 0.5;
+                PathFigure pf = new PathFigure { StartPoint = new Point(bx + dx, by + dy), IsClosed = true };
+                pf.Segments.Add(new LineSegment(new Point(tx, ty), true));
+                pf.Segments.Add(new LineSegment(new Point(bx - dx, by - dy), true));
+                solidGeo.Figures.Add(pf);
+            }
+
+            // 2. Contract Half-Cog
+            double rcx = cx + w * 0.03;
+            double rcy = cy + h * 0.06;
+            double cogOuter = Math.Min(w, h) * 0.43;
+            double cogRoot = cogOuter * 0.74;
+            double cogInner = cogOuter * 0.46;
+            PathFigure cogFig = new PathFigure { StartPoint = new Point(rcx + w * 0.07, rcy - cogRoot * 0.94), IsClosed = true };
+            double[] toothDegs = new double[] { -56.0, -18.0, 20.0, 58.0 };
+            for (int i = 0; i < toothDegs.Length; i++)
+            {
+                double deg = toothDegs[i];
+                double a1 = (deg - 11.5) * Math.PI / 180.0;
+                double a2 = (deg - 8.5) * Math.PI / 180.0;
+                double a3 = (deg + 8.5) * Math.PI / 180.0;
+                double a4 = (deg + 11.5) * Math.PI / 180.0;
+                cogFig.Segments.Add(new LineSegment(new Point(rcx + Math.Cos(a1) * cogRoot, rcy + Math.Sin(a1) * cogRoot), true));
+                cogFig.Segments.Add(new LineSegment(new Point(rcx + Math.Cos(a2) * cogOuter, rcy + Math.Sin(a2) * cogOuter), true));
+                cogFig.Segments.Add(new LineSegment(new Point(rcx + Math.Cos(a3) * cogOuter, rcy + Math.Sin(a3) * cogOuter), true));
+                cogFig.Segments.Add(new LineSegment(new Point(rcx + Math.Cos(a4) * cogRoot, rcy + Math.Sin(a4) * cogRoot), true));
+            }
+            cogFig.Segments.Add(new LineSegment(new Point(rcx + w * 0.07, rcy + cogRoot * 0.94), true));
+            cogFig.Segments.Add(new LineSegment(new Point(rcx + w * 0.07, rcy + cogInner * 0.92), true));
+            for (double deg = 72.0; deg >= -72.0; deg -= 9.0)
+            {
+                double rad = deg * Math.PI / 180.0;
+                cogFig.Segments.Add(new LineSegment(new Point(rcx + Math.Cos(rad) * cogInner, rcy + Math.Sin(rad) * cogInner), true));
+            }
+            solidGeo.Figures.Add(cogFig);
+
+            // 3. Central Spine & Pedestal
+            double spineW = Math.Max(1.5, w * 0.085);
+            GeometryGroup baseGroup = new GeometryGroup { FillRule = FillRule.Nonzero };
+            baseGroup.Children.Add(solidGeo);
+            baseGroup.Children.Add(new RectangleGeometry(new Rect(cx - spineW * 0.5, cy - h * 0.16, spineW, h * 0.52), spineW * 0.4, spineW * 0.4));
+            PathGeometry pedGeo = new PathGeometry();
+            PathFigure pedFig = new PathFigure { StartPoint = new Point(cx - w * 0.13, cy + h * 0.38), IsClosed = true };
+            pedFig.Segments.Add(new LineSegment(new Point(cx + w * 0.13, cy + h * 0.38), true));
+            pedFig.Segments.Add(new LineSegment(new Point(cx + w * 0.07, cy + h * 0.31), true));
+            pedFig.Segments.Add(new LineSegment(new Point(cx - w * 0.07, cy + h * 0.31), true));
+            pedGeo.Figures.Add(pedFig);
+            baseGroup.Children.Add(pedGeo);
+
+            // 4. Tome Page with 2 Negative-Space Lines
+            PathGeometry tomePage = new PathGeometry();
+            PathFigure tomeFig = new PathFigure { StartPoint = new Point(cx - w * 0.11, cy - h * 0.14), IsClosed = true };
+            tomeFig.Segments.Add(new QuadraticBezierSegment(new Point(cx - w * 0.28, cy - h * 0.18), new Point(cx - w * 0.46, cy - h * 0.10), true));
+            tomeFig.Segments.Add(new LineSegment(new Point(cx - w * 0.42, cy + h * 0.25), true));
+            tomeFig.Segments.Add(new QuadraticBezierSegment(new Point(cx - w * 0.26, cy + h * 0.22), new Point(cx - w * 0.11, cy + h * 0.27), true));
+            tomePage.Figures.Add(tomeFig);
+            double lineH = Math.Max(1.0, h * 0.054);
+            GeometryGroup tomeLines = new GeometryGroup();
+            tomeLines.Children.Add(new RectangleGeometry(new Rect(cx - w * 0.37, (cy - h * 0.01) - lineH * 0.5, w * 0.20, lineH), lineH * 0.5, lineH * 0.5));
+            tomeLines.Children.Add(new RectangleGeometry(new Rect(cx - w * 0.37, (cy + h * 0.10) - lineH * 0.5, w * 0.20, lineH), lineH * 0.5, lineH * 0.5));
+            CombinedGeometry tomeCut = new CombinedGeometry(GeometryCombineMode.Exclude, tomePage, tomeLines);
+
+            CombinedGeometry bodyUnion = new CombinedGeometry(GeometryCombineMode.Union, baseGroup, tomeCut);
+
+            // 5. Central Halo Cutout & Astral Spark
+            double coreX = cx;
+            double coreY = cy + h * 0.06;
+            double haloR = Math.Min(w, h) * 0.165;
+            EllipseGeometry haloGeo = new EllipseGeometry(new Point(coreX, coreY), haloR, haloR);
+            CombinedGeometry withHalo = new CombinedGeometry(GeometryCombineMode.Exclude, bodyUnion, haloGeo);
+
+            double d = haloR * 0.82;
+            double k = d * 0.28;
+            PathGeometry starGeo = new PathGeometry();
+            PathFigure starFig = new PathFigure { StartPoint = new Point(coreX, coreY - d), IsClosed = true };
+            starFig.Segments.Add(new QuadraticBezierSegment(new Point(coreX + k, coreY - k), new Point(coreX + d, coreY), true));
+            starFig.Segments.Add(new QuadraticBezierSegment(new Point(coreX + k, coreY + k), new Point(coreX, coreY + d), true));
+            starFig.Segments.Add(new QuadraticBezierSegment(new Point(coreX - k, coreY + k), new Point(coreX - d, coreY), true));
+            starFig.Segments.Add(new QuadraticBezierSegment(new Point(coreX - k, coreY - k), new Point(coreX, coreY - d), true));
+            starGeo.Figures.Add(starFig);
+
+            CombinedGeometry finalGeo = new CombinedGeometry(GeometryCombineMode.Union, withHalo, starGeo);
+            Shapes.Path glyph = new Shapes.Path
+            {
+                Data = finalGeo,
+                Fill = fg,
+                Width = w,
+                Height = h,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            return new Border
+            {
+                Width = 34,
+                Height = 34,
+                CornerRadius = new CornerRadius(17),
+                Background = circleBg,
+                BorderBrush = circleBorder,
+                BorderThickness = new Thickness(1),
+                Margin = new Thickness(0, 0, 9, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = glyph
+            };
         }
     }
 
@@ -1472,7 +1740,10 @@ namespace NooMeshTray
             List<Dictionary<string, object>> workspaces = JsonHelpers.DictList(_snapshot, "workspaces");
 
             DockPanel titleRow = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
-            StackPanel leftTitle = new StackPanel();
+            UIElement emblemBadge = TrayIconFactory.CreateWpfEmblemBadge(20.5, _theme.PrimaryText, _theme.CardBackground, _theme.PanelBorder);
+            DockPanel.SetDock(emblemBadge, Dock.Left);
+            titleRow.Children.Add(emblemBadge);
+            StackPanel leftTitle = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             StackPanel nameLine = new StackPanel { Orientation = Orientation.Horizontal };
             nameLine.Children.Add(new TextBlock
             {
