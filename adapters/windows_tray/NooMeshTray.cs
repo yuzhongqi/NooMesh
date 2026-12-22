@@ -1584,7 +1584,7 @@ namespace NooMeshTray
                 BorderBrush = _theme.PillBorder,
                 BorderThickness = new Thickness(1),
                 Padding = compact ? new Thickness(6.5, 2.5, 6.5, 2.5) : new Thickness(8, 3, 8, 3),
-                Margin = compact ? new Thickness(0, 0, 5, 0) : new Thickness(0, 0, 5, 4),
+                Margin = new Thickness(0, 0, 5, 4),
                 Child = sp,
                 ToolTip = tooltip
             };
@@ -1768,8 +1768,8 @@ namespace NooMeshTray
             titleRow.Children.Add(leftTitle);
             top.Children.Add(titleRow);
 
-            // Status pills — single horizontal row matching macOS headerSection (Host · Teams · Auto-Dream · Workspace)
-            StackPanel pills = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 8) };
+            // Status pills — adaptive WrapPanel that stays single-row at default DPI and wraps cleanly if text grows
+            WrapPanel pills = new WrapPanel { Margin = new Thickness(0, 0, 0, 4) };
             bool hostOnline = JsonHelpers.Bool(host, "online", false);
             pills.Children.Add(MakePillButton(
                 hostOnline ? "Host 在线" : "Host 按需休眠",
@@ -1804,7 +1804,7 @@ namespace NooMeshTray
             string wsCountLabel = workspaces.Count == 0
                 ? "添加工作区"
                 : (workspaces.Count == 1 ? "工作区 ›" : ("工作区 · " + workspaces.Count + " ›"));
-            Border wsPill = MakePillButton(
+            pills.Children.Add(MakePillButton(
                 wsCountLabel,
                 null,
                 "\uD83D\uDCC1",
@@ -1815,9 +1815,7 @@ namespace NooMeshTray
                     if (hasWorkspaces) { _screen = "workspaces"; RenderAll(); }
                     else { PickAndAddWorkspace(); }
                 },
-                true);
-            wsPill.Margin = new Thickness(0);
-            pills.Children.Add(wsPill);
+                true));
             top.Children.Add(pills);
 
             if (_snapshot == null)
