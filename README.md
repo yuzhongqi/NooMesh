@@ -61,28 +61,34 @@ Most coding-agent "memory" features are invisible, single-vendor prose scratchpa
 
 ## One-Click Agent Install Prompt
 
-Copy the prompt below and paste it directly into **VS Code Copilot Chat**, **Codex**, or **Claude Code** on any Mac (or Linux workstation) to install NooMesh, interactively choose which workspace(s) to register, wire your local client hooks and MCP server, and launch the menu bar HUD:
+Copy the prompt below and paste it directly into **VS Code Copilot Chat**, **Codex**, or **Claude Code** on any **Mac, Windows 10/11, or Linux** machine to install NooMesh (auto-installing Python 3.12 on Windows if missing), interactively choose which workspace(s) to register, wire your local client hooks and MCP server, and launch the native menu bar / system tray HUD:
 
 ```text
 Install and configure NooMesh (https://github.com/yuzhongqi/NooMesh.git) on this machine by executing these exact steps:
 
-1. Clone https://github.com/yuzhongqi/NooMesh.git into "$HOME/Developer/NooMesh" (or run `git -C "$HOME/Developer/NooMesh" pull --ff-only` if it already exists).
-2. Create an isolated Python 3.9+ virtual environment at "$HOME/.local/share/noomesh/venv", upgrade `pip setuptools wheel`, and install "$HOME/Developer/NooMesh" in editable mode (`pip install -e "$HOME/Developer/NooMesh"`, so `adapters/` and instant one-click self-updates work seamlessly). If an older host daemon is running, stop it cleanly with `$HOME/.local/share/noomesh/venv/bin/llr host-stop || true`.
-3. Discover candidate workspaces without registering anything yet:
-   `$HOME/.local/share/noomesh/venv/bin/llr workspace-candidates --cwd "$(pwd)"`
-   Then ALWAYS ask me which client(s) and workspace(s) I want to configure before running `llr setup` (never silently auto-register an unconfirmed directory or assume a previously registered workspace):
+1. Ensure Python 3.9+ is available before creating the venv:
+   - On macOS/Linux, locate `python3` (>= 3.9).
+   - On Windows (PowerShell), verify a real Python 3.9+ interpreter (not the Windows Store stub that exits with code 9009) by checking `py -3 --version`, `python --version`, and `"$env:LOCALAPPDATA\Programs\Python\Python3*\python.exe"`. If no real Python 3.9+ is installed, automatically install official Python 3.12 for the current user without requiring administrator privileges:
+     `winget install --id Python.Python.3.12 -e --scope user --silent --accept-package-agreements --accept-source-agreements`
+     (If `winget` is unavailable, download the official Python 3.12 amd64 installer from python.org and run it silently with `/quiet InstallAllUsers=0 PrependPath=1 Include_pip=1`.) Then resolve the installed interpreter directly from `"$env:LOCALAPPDATA\Programs\Python\Python312\python.exe"` (or the newest `Python3*` folder) so no terminal restart is needed.
+2. Clone https://github.com/yuzhongqi/NooMesh.git into "$HOME/Developer/NooMesh" (or run `git -C "$HOME/Developer/NooMesh" pull --ff-only` if it already exists).
+3. Create an isolated Python 3.9+ virtual environment at "$HOME/.local/share/noomesh/venv", upgrade `pip setuptools wheel`, and install "$HOME/Developer/NooMesh" in editable mode (`pip install -e "$HOME/Developer/NooMesh"`, so `adapters/` and instant one-click self-updates work seamlessly). Let `LLR` be `"$HOME/.local/share/noomesh/venv/bin/llr"` on macOS/Linux or `"$HOME\.local\share\noomesh\venv\Scripts\llr.exe"` on Windows. If an older host daemon is running, stop it cleanly with `LLR host-stop` (ignore error if not running).
+4. Discover candidate workspaces without registering anything yet:
+   `LLR workspace-candidates --cwd "<current_working_directory>"`
+   Then ALWAYS ask me which client(s) and workspace(s) I want to configure before running `LLR setup` (never silently auto-register an unconfirmed directory or assume a previously registered workspace):
    - Label client choices clearly as **VS Code Copilot / Copilot CLI** (`--client vscode-copilot`, alias of `--client copilot`) and **Codex** (`--client codex` / `--client codex-hooks`), rather than bare "Copilot".
    - Show any already-registered workspaces and detected candidate repositories (excluding NooMesh itself unless I choose it).
    - Let me pick one or more detected repositories (confirming each `<project>/<platform>` ID and `platform` in `generic`, `android`, or `ios`), enter custom repository path(s), keep existing workspaces only, or skip workspace registration for now and add workspaces later.
-4. Wire the local client adapters and register ONLY the workspace(s) I confirmed using `$HOME/.local/share/noomesh/venv/bin/llr`:
+5. Wire the local client adapters and register ONLY the workspace(s) I confirmed using `LLR`:
    - If I chose to skip adding new workspaces (or keep existing ones only), wire each chosen/detected client without a workspace:
-     `$HOME/.local/share/noomesh/venv/bin/llr setup --client <vscode-copilot|codex|codex-hooks> --auto-dream-source --approve`
-   - If I selected one or more workspaces, pass the first via `llr setup "<workspace_id>" --root "<repo_root>" --platform "<platform>" --client <client> --auto-dream-source --approve` and register any additional chosen workspaces with:
-     `$HOME/.local/share/noomesh/venv/bin/llr register "<workspace_id>" --root "<repo_root>" --platform "<platform>" --authorize --auto-dream-source --approve`
+     `LLR setup --client <vscode-copilot|codex|codex-hooks> --auto-dream-source --approve`
+   - If I selected one or more workspaces, pass the first via `LLR setup "<workspace_id>" --root "<repo_root>" --platform "<platform>" --client <client> --auto-dream-source --approve` and register any additional chosen workspaces with:
+     `LLR register "<workspace_id>" --root "<repo_root>" --platform "<platform>" --authorize --auto-dream-source --approve`
    - Wire `--client vscode-copilot` (equivalent to `--client copilot`) for **VS Code Copilot / Copilot CLI** (`~/.copilot`), and `--client codex` (plus `--client codex-hooks` if `~/.codex/hooks.json` has no conflicting custom hooks) for **Codex** (`~/.codex`). Use `--replace-existing` only if upgrading an existing `local_learning` / NooMesh entry from a previous venv path.
-5. If running on macOS (`uname -s == Darwin`) with Xcode / CommandLineTools Swift (`xcrun swiftc`), build and launch the native Liquid Glass Menu Bar HUD with login auto-start:
-   `$HOME/.local/share/noomesh/venv/bin/llr menubar-start --install-login-agent --approve`
-6. Run `$HOME/.local/share/noomesh/venv/bin/llr host-status` and `$HOME/.local/share/noomesh/venv/bin/llr doctor`, report the registered workspace(s) (or note how to register one later via `llr register ... --authorize --auto-dream-source --approve`), state home, MCP config path, and menu bar PID, and remind me to reload my IDE window once so the newly registered `local_learning` MCP server and lifecycle hooks take effect.
+6. Launch the native desktop HUD with login auto-start:
+   - On macOS (with `xcrun swiftc`) or Windows 10/11 (using built-in `.NET Framework 4.x csc.exe`):
+     `LLR menubar-start --install-login-agent --approve`
+7. Run `LLR host-status` and `LLR doctor`, report the registered workspace(s) (or note how to register one later via `LLR register ... --authorize --auto-dream-source --approve` or by dragging a folder onto the HUD), state home, MCP config path, and menu bar / tray PID, and remind me to reload my IDE window once so the newly registered `local_learning` MCP server and lifecycle hooks take effect.
 ```
 
 ### Manual CLI Quickstart
@@ -113,13 +119,36 @@ python3 -m venv "$HOME/.local/share/noomesh/venv"
 "$HOME/.local/share/noomesh/venv/bin/llr" doctor
 ```
 
+### Windows 10 / 11 Quickstart (PowerShell)
+
+NooMesh ships full native parity on Windows with zero third-party dependencies: an authenticated `127.0.0.1` loopback Shared Host (`ipc/host.endpoint.json` with per-host 256-bit token), Win32 lock-screen & HID idle presence detection (`GetLastInputInfo` + `OpenInputDesktop`), and a native WPF + System Tray HUD (`adapters/windows_tray/NooMeshTray.cs`) self-compiled with the built-in `.NET Framework 4.x` `csc.exe` (no Visual Studio or .NET SDK download required) and `HKCU\...\Run` login autostart.
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\Developer" | Out-Null
+git clone https://github.com/yuzhongqi/NooMesh.git "$HOME\Developer\NooMesh"
+
+python -m venv "$HOME\.local\share\noomesh\venv"
+& "$HOME\.local\share\noomesh\venv\Scripts\python.exe" -m pip install --upgrade pip setuptools wheel
+& "$HOME\.local\share\noomesh\venv\Scripts\python.exe" -m pip install -e "$HOME\Developer\NooMesh"
+
+# Interactive setup for VS Code Copilot / Copilot CLI (or --client codex / codex-hooks)
+& "$HOME\.local\share\noomesh\venv\Scripts\llr.exe" setup --client vscode-copilot --interactive --approve
+
+# Compile & launch the native Windows System Tray HUD + login autostart (HKCU\...\Run)
+& "$HOME\.local\share\noomesh\venv\Scripts\llr.exe" menubar-start --install-login-agent --approve
+
+# Verify daemon health and adapter handoffs
+& "$HOME\.local\share\noomesh\venv\Scripts\llr.exe" host-status
+& "$HOME\.local\share\noomesh\venv\Scripts\llr.exe" doctor
+```
+
 ---
 
 ## Implementation Principles & Architecture
 
-### 1. System Topology: Shared Local Host & Multi-Agent / Multi-Mac Mesh
+### 1. System Topology: Shared Local Host & Multi-Agent / Multi-Machine Mesh
 
-NooMesh runs an **on-demand, user-private Unix-domain socket daemon** (`~/.local-learning-runtime/ipc/agent.sock`, permissions `0700`). Every IDE hook, MCP stdio bridge, CLI call, and Teams relay talks to the same serialized authority—while the macOS Liquid Glass HUD observes SQLite read-only without disturbing the Host's 10-minute idle lifecycle.
+NooMesh runs an **on-demand, user-private local daemon** (`~/.local-learning-runtime/ipc/agent.sock` with `0700` permissions on macOS/Linux, or an ephemeral `127.0.0.1` loopback socket authenticated by a 256-bit random token in `ipc/host.endpoint.json` on Windows). Every IDE hook, MCP stdio bridge, CLI call, and Teams relay talks to the same serialized authority—while the macOS Menu Bar / Windows System Tray HUD observes SQLite read-only without disturbing the Host's 10-minute idle lifecycle.
 
 ```mermaid
 flowchart TD

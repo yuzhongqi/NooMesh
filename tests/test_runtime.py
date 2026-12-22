@@ -42,6 +42,11 @@ class RuntimeTests(unittest.TestCase):
                      "conditions": dict(self.context)}
 
     def tearDown(self):
+        from local_learning_runtime.host import stop_host
+        try:
+            stop_host(self.home)
+        except Exception:
+            pass
         self.store.close()
         self.directory.cleanup()
 
@@ -217,7 +222,10 @@ class RuntimeTests(unittest.TestCase):
     def test_symlink_escape_rejected(self):
         outside = self.root / "outside"
         outside.write_text("outside")
-        (self.source / "link").symlink_to(outside)
+        try:
+            (self.source / "link").symlink_to(outside)
+        except OSError as exc:
+            self.skipTest(f"OS does not permit unprivileged symlinks: {exc}")
         self.spec["anchors"] = [{"path": "link", "sha256": file_digest(outside)}]
         with self.assertRaisesRegex(RuntimeErrorBase, "escapes"):
             self.publish()
@@ -411,8 +419,8 @@ class RuntimeTests(unittest.TestCase):
         published = self.publish()
         output = self.root / "portal"
         result = export_portal(self.store, "example/android", output)
-        data = json.loads((output / "catalog.json").read_text())
-        page = (output / "index.html").read_text()
+        data = json.loads((output / "catalog.json").read_text(encoding="utf-8"))
+        page = (output / "index.html").read_text(encoding="utf-8")
         self.assertEqual(result["revision"], published["revision"])
         self.assertEqual(data["revision"], published["revision"])
         self.assertNotIn('<script>alert("unsafe")</script>', page)
@@ -435,7 +443,7 @@ class RuntimeTests(unittest.TestCase):
         self.publish()
         output = self.root / "readable"
         export_portal(self.store, "example/android", output)
-        page = (output / "index.html").read_text()
+        page = (output / "index.html").read_text(encoding="utf-8")
         self.assertIn('lang="zh-CN"', page)
         self.assertIn("已经验证了什么", page)
         self.assertIn("以前积累的线索", page)

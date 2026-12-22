@@ -204,7 +204,18 @@ def set_porting_state(
 
 
 def record_viewed_paths(store: Store, session: str, epoch: int, paths: Sequence[str]) -> None:
-    cleaned = [normalize_track_path(p) for p in paths if isinstance(p, str) and p.strip()]
+    cleaned: List[str] = []
+    for p in paths:
+        if not isinstance(p, str) or not p.strip():
+            continue
+        candidate = p
+        try:
+            as_path = Path(p)
+            if as_path.is_absolute() and as_path.exists():
+                candidate = str(as_path.resolve())
+        except OSError:
+            pass
+        cleaned.append(normalize_track_path(candidate))
     if not cleaned:
         return
     ts = now()
@@ -218,6 +229,7 @@ def record_viewed_paths(store: Store, session: str, epoch: int, paths: Sequence[
 
 def has_viewed_file(store: Store, session: str, epoch: int, resolved_file: Path) -> bool:
     target_norm = normalize_track_path(str(resolved_file.resolve()))
+    target_lower = target_norm.lower()
     target_base = resolved_file.name.lower()
     rows = store.db.execute(
         "SELECT norm_path FROM session_viewed_paths WHERE session=? AND epoch=?",
@@ -225,10 +237,13 @@ def has_viewed_file(store: Store, session: str, epoch: int, resolved_file: Path)
     ).fetchall()
     for row in rows:
         recorded = row["norm_path"]
-        if recorded == target_norm or target_norm.endswith("/" + recorded.lstrip("/")):
+        rec_lower = recorded.lower()
+        if recorded == target_norm or rec_lower == target_lower:
+            return True
+        if target_norm.endswith("/" + recorded.lstrip("/")) or target_lower.endswith("/" + rec_lower.lstrip("/")):
             return True
         if recorded.rsplit("/", 1)[-1].lower() == target_base and len(recorded.split("/")) >= 2:
-            if target_norm.lower().endswith(recorded.lower().lstrip("/")):
+            if target_lower.endswith(rec_lower.lstrip("/")):
                 return True
     return False
 

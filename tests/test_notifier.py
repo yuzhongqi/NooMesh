@@ -157,6 +157,9 @@ class NotifierTests(unittest.TestCase):
             self.assertEqual(ping.returncode, 0, ping.stderr)
             self.assertEqual(json.loads(ping.stdout)["http_status"], 202)
             self.assertEqual(len(_WebhookHandler.received), 1)
+            # Stop the background Host before driving the mission synchronously in-process
+            # so learning_worker does not race on the same mission's terminal state.
+            subprocess.run(cmd + ["host-stop"], capture_output=True, timeout=10)
 
             # Mission completion also triggers a deduplicated notification.
             spec = {

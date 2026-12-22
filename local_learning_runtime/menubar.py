@@ -22,32 +22,38 @@ from .investigation import time_gauge_summary, time_report, time_summary
 from .knowledge import export_portal
 from .lifecycle import parsed
 from .notifier import default_machine_name, evaluate_teams_network_gate, load_notifier_config
+from .platform_compat import (detached_popen_kwargs, is_lock_held, open_path_in_os,
+                              safe_chmod, terminate_process)
 from .relay import load_relay_config
 from .tokens import build_token_profiles, evaluate_hit_events, fallback_profile, format_tokens
 
 LAUNCH_AGENT_LABEL = "com.noomesh.menubar"
 LEGACY_LAUNCH_AGENT_LABEL = "com.cloneyourself.menubar"
+WINDOWS_STARTUP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+WINDOWS_STARTUP_VALUE_NAME = "NooMeshTray"
 
 
 def _lock_held(lock_file: Path) -> bool:
-    if os.name != "posix" or not lock_file.is_file():
-        return False
-    import fcntl
-    with lock_file.open("a") as handle:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        else:
-            fcntl.flock(handle, fcntl.LOCK_UN)
-            return False
+    return is_lock_held(lock_file)
+
+
+def _windows_startup_command() -> Optional[str]:
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WINDOWS_STARTUP_REG_PATH, 0, winreg.KEY_READ) as key:
+            val, _kind = winreg.QueryValueEx(key, WINDOWS_STARTUP_VALUE_NAME)
+            return str(val) if val else None
+    except OSError:
+        return None
 
 
 def _read_pid(pid_file: Path) -> Optional[int]:
     if not pid_file.is_file():
         return None
     try:
-        val = int(pid_file.read_text(encoding="utf-8").strip())
+        val = int(pid_file.read_text(encoding="utf-8-sig").strip())
         return val if val > 1 else None
     except (OSError, ValueError):
         return None
@@ -64,6 +70,17 @@ def probe_menubar_running(home: Path) -> Dict[str, Any]:
     home = home.expanduser().resolve()
     running = _lock_held(home / "menubar.lock")
     pid = _read_pid(home / "menubar.pid") if running else None
+    if sys.platform == "win32":
+        startup_cmd = _windows_startup_command()
+        return {
+            "running": running,
+            "pid": pid,
+            "login_agent_installed": bool(startup_cmd),
+            "login_agent_path": (
+                f"HKCU\\{WINDOWS_STARTUP_REG_PATH}\\{WINDOWS_STARTUP_VALUE_NAME}"
+                if startup_cmd else None
+            ),
+        }
     plist_path = Path.home() / "Library" / "LaunchAgents" / (LAUNCH_AGENT_LABEL + ".plist")
     return {
         "running": running,
@@ -1734,9 +1751,8 @@ def open_live_portal(store: Store, workspace: Optional[str] = None,
         if out_dir.exists():
             shutil.rmtree(out_dir)
         export_portal(store, target_ws, out_dir)
-    if open_browser and sys.platform == "darwin":
-        subprocess.Popen(["/usr/bin/open", str(index_html)],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if open_browser:
+        open_path_in_os(index_html)
     return {"status": "PORTAL_READY", "workspace": target_ws, "html": str(index_html)}
 
 
@@ -1944,6 +1960,152 @@ def build_macos_menubar_app(home: Path, runtime_root: Optional[Path] = None) -> 
     return binary
 
 
+def windows_tray_source_path(runtime_root: Optional[Path] = None) -> Path:
+    base = (runtime_root or Path(__file__).resolve().parents[1]).resolve()
+    src = base / "adapters" / "windows_tray" / "NooMeshTray.cs"
+    if not src.is_file() and runtime_root is None:
+        fallback = Path.home() / "Developer" / "NooMesh" / "adapters" / "windows_tray" / "NooMeshTray.cs"
+        if fallback.is_file():
+            return fallback
+    require(src.is_file(), f"Windows tray C# source missing: {src}")
+    return src
+
+
+def _find_windows_csc() -> Path:
+    windir = Path(os.environ.get("WINDIR") or r"C:\Windows")
+    candidates = [
+        windir / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe",
+        windir / "Microsoft.NET" / "Framework" / "v4.0.30319" / "csc.exe",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    found = shutil.which("csc")
+    if found:
+        return Path(found)
+    raise RuntimeErrorBase(
+        "Windows C# compiler (csc.exe) not found; ensure .NET Framework 4.x is available under %WINDIR%\\Microsoft.NET"
+    )
+
+
+def _windows_csc_reference_args(csc_path: Path) -> List[str]:
+    fx_dir = csc_path.parent
+    wpf_dir = fx_dir / "WPF"
+    args: List[str] = []
+    if wpf_dir.is_dir():
+        args.append(f"/lib:{wpf_dir}")
+    args.append(f"/lib:{fx_dir}")
+    refs = (
+        ("PresentationFramework.dll", wpf_dir),
+        ("PresentationCore.dll", wpf_dir),
+        ("WindowsBase.dll", wpf_dir),
+        ("System.Xaml.dll", fx_dir),
+        ("System.Windows.Forms.dll", fx_dir),
+        ("System.Drawing.dll", fx_dir),
+        ("System.Web.Extensions.dll", fx_dir),
+        ("System.Core.dll", fx_dir),
+        ("System.dll", fx_dir),
+    )
+    for dll_name, preferred_dir in refs:
+        preferred = preferred_dir / dll_name
+        fallback = fx_dir / dll_name
+        if preferred.is_file():
+            args.append(f"/r:{preferred}")
+        elif fallback.is_file():
+            args.append(f"/r:{fallback}")
+        else:
+            args.append(f"/r:{dll_name}")
+    return args
+
+
+def build_windows_tray_app(home: Path, runtime_root: Optional[Path] = None) -> Path:
+    require(sys.platform == "win32", "Native Windows tray HUD is supported on Windows only")
+    home = home.expanduser().resolve()
+    require_private_location(home)
+    src = windows_tray_source_path(runtime_root)
+    src_sha = file_digest(src)
+    app_dir = home / "app" / "NooMeshTray"
+    app_dir.mkdir(parents=True, exist_ok=True)
+    # Version the compiled .exe by source hash so rebuilding while an older tray
+    # process is running never hits Windows executable file-locking conflicts.
+    binary = app_dir / f"NooMeshTray-{src_sha[:12]}.exe"
+    stamp_file = app_dir / "build.sha256"
+    current_file = app_dir / "current_binary.txt"
+    if binary.is_file() and stamp_file.is_file():
+        if stamp_file.read_text(encoding="utf-8").strip() == src_sha:
+            current_file.write_text(str(binary), encoding="utf-8")
+            return binary
+    csc = _find_windows_csc()
+    tmp_binary = app_dir / f"NooMeshTray.tmp.{os.getpid()}.exe"
+    try:
+        cmd = [
+            str(csc),
+            "/nologo",
+            "/optimize+",
+            "/target:winexe",
+            "/codepage:65001",
+            "/utf8output",
+            f"/out:{tmp_binary}",
+            *_windows_csc_reference_args(csc),
+            str(src),
+        ]
+        completed = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        require(
+            completed.returncode == 0,
+            "Failed to compile Windows tray app: " + (completed.stderr or completed.stdout)[:800],
+        )
+        os.replace(str(tmp_binary), str(binary))
+    finally:
+        if tmp_binary.exists():
+            try:
+                tmp_binary.unlink()
+            except OSError:
+                pass
+    stamp_file.write_text(src_sha, encoding="utf-8")
+    current_file.write_text(str(binary), encoding="utf-8")
+    for stale in app_dir.glob("NooMeshTray-*.exe"):
+        if stale.resolve() != binary.resolve():
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+    return binary
+
+
+def install_windows_startup(home: Path, binary: Path,
+                            runtime_root: Optional[Path] = None) -> str:
+    require(sys.platform == "win32", "Windows startup registration is supported on Windows only")
+    import winreg
+    argv = _launcher_command_args(home, binary, runtime_root)
+    cmd_line = subprocess.list2cmdline(argv)
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, WINDOWS_STARTUP_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key, WINDOWS_STARTUP_VALUE_NAME, 0, winreg.REG_SZ, cmd_line)
+    return f"HKCU\\{WINDOWS_STARTUP_REG_PATH}\\{WINDOWS_STARTUP_VALUE_NAME}"
+
+
+def uninstall_windows_startup() -> bool:
+    if sys.platform != "win32":
+        return False
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WINDOWS_STARTUP_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.DeleteValue(key, WINDOWS_STARTUP_VALUE_NAME)
+            return True
+    except OSError:
+        return False
+
+
+def _current_windows_tray_binary(home: Path) -> Optional[Path]:
+    app_dir = home / "app" / "NooMeshTray"
+    current_file = app_dir / "current_binary.txt"
+    if current_file.is_file():
+        cand = Path(current_file.read_text(encoding="utf-8").strip())
+        if cand.is_file():
+            return cand
+    matches = sorted(app_dir.glob("NooMeshTray-*.exe"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return matches[0] if matches else None
+
+
 def _launcher_command_args(home: Path, binary: Path,
                            runtime_root: Optional[Path] = None) -> List[str]:
     from .clients import launcher_at
@@ -1980,6 +2142,8 @@ def install_launch_agent(home: Path, binary: Path,
 
 
 def uninstall_launch_agent() -> bool:
+    if sys.platform == "win32":
+        return uninstall_windows_startup()
     removed = False
     for label in (LAUNCH_AGENT_LABEL, LEGACY_LAUNCH_AGENT_LABEL):
         plist_path = Path.home() / "Library" / "LaunchAgents" / (label + ".plist")
@@ -1994,21 +2158,28 @@ def _set_menubar_policy_flag(home: Path, enabled: bool) -> None:
     data = json.loads(policy_path.read_text(encoding="utf-8")) if policy_path.is_file() else {}
     data["menubar_enabled"] = bool(enabled)
     policy_path.write_text(canonical(data), encoding="utf-8")
-    policy_path.chmod(0o600)
+    safe_chmod(policy_path, 0o600)
 
 
 def start_menubar(home: Path, approve: bool, install_login: bool = False,
                   runtime_root: Optional[Path] = None) -> Dict[str, Any]:
-    require(approve, "Explicit approval required to build/start the desktop menu bar app")
-    require(sys.platform == "darwin", "Menu bar status item is only available on macOS")
+    require(approve, "Explicit approval required to build/start the desktop menu bar / tray app")
+    require(sys.platform in ("darwin", "win32"),
+            "Native desktop status item is supported on macOS and Windows")
     home = home.expanduser().resolve()
     require_private_location(home)
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
-    binary = build_macos_menubar_app(home, runtime_root)
+    if sys.platform == "win32":
+        binary = build_windows_tray_app(home, runtime_root)
+    else:
+        binary = build_macos_menubar_app(home, runtime_root)
     _set_menubar_policy_flag(home, True)
-    plist_path = None
+    login_agent_path: Optional[str] = None
     if install_login:
-        plist_path = install_launch_agent(home, binary, runtime_root)
+        if sys.platform == "win32":
+            login_agent_path = install_windows_startup(home, binary, runtime_root)
+        else:
+            login_agent_path = str(install_launch_agent(home, binary, runtime_root))
     current = probe_menubar_running(home)
     if current["running"]:
         return {
@@ -2021,7 +2192,7 @@ def start_menubar(home: Path, approve: bool, install_login: bool = False,
     with (home / "menubar.log").open("ab") as log_stream:
         subprocess.Popen(
             argv, stdin=subprocess.DEVNULL, stdout=log_stream, stderr=log_stream,
-            start_new_session=True,
+            **detached_popen_kwargs(hide_window=True),
         )
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
@@ -2032,14 +2203,14 @@ def start_menubar(home: Path, approve: bool, install_login: bool = False,
                 "pid": probed["pid"],
                 "binary": str(binary),
                 "login_agent_installed": probed["login_agent_installed"],
-                "login_agent_path": str(plist_path) if plist_path else probed["login_agent_path"],
+                "login_agent_path": login_agent_path or probed["login_agent_path"],
             }
         time.sleep(0.08)
-    raise RuntimeErrorBase("Menu bar app did not acquire lock within 5s; inspect private menubar.log")
+    raise RuntimeErrorBase("Desktop HUD app did not acquire lock within 5s; inspect private menubar.log")
 
 
 def ensure_menubar_if_enabled(home: Path) -> None:
-    if sys.platform != "darwin":
+    if sys.platform not in ("darwin", "win32"):
         return
     home = home.expanduser().resolve()
     policy_path = home / "automation.json"
@@ -2051,14 +2222,19 @@ def ensure_menubar_if_enabled(home: Path) -> None:
             return
         if probe_menubar_running(home)["running"]:
             return
-        binary = home / "app" / "NooMeshMenuBar.app" / "Contents" / "MacOS" / "NooMeshMenuBar"
-        if not binary.is_file() or not os.access(binary, os.X_OK):
-            return
+        if sys.platform == "win32":
+            binary = _current_windows_tray_binary(home)
+            if binary is None or not binary.is_file():
+                return
+        else:
+            binary = home / "app" / "NooMeshMenuBar.app" / "Contents" / "MacOS" / "NooMeshMenuBar"
+            if not binary.is_file() or not os.access(binary, os.X_OK):
+                return
         argv = _launcher_command_args(home, binary)
         with (home / "menubar.log").open("ab") as log_stream:
             subprocess.Popen(
                 argv, stdin=subprocess.DEVNULL, stdout=log_stream, stderr=log_stream,
-                start_new_session=True,
+                **detached_popen_kwargs(hide_window=True),
             )
     except (OSError, ValueError, RuntimeErrorBase):
         return
@@ -2074,13 +2250,13 @@ def stop_menubar(home: Path, disable_autostart: bool = True,
     if not probed["running"] or not probed["pid"]:
         return {"status": "NOT_RUNNING", "login_agent_removed": removed_agent}
     pid = probed["pid"]
-    os.kill(pid, signal.SIGTERM)
+    terminate_process(pid)
     deadline = time.monotonic() + 4.0
     while time.monotonic() < deadline:
         if not probe_menubar_running(home)["running"]:
             return {"status": "STOPPED", "pid": pid, "login_agent_removed": removed_agent}
         time.sleep(0.05)
-    raise RuntimeErrorBase(f"Menu bar process {pid} did not exit within 4 seconds")
+    raise RuntimeErrorBase(f"Menu bar / tray process {pid} did not exit within 4 seconds")
 
 
 def _resolve_noomesh_repo(repo_root: Optional[Path] = None) -> Optional[Path]:
@@ -2317,6 +2493,25 @@ def update_noomesh(home: Path, approve: bool, repo_root: Optional[Path] = None,
                     install_launch_agent(home, built, runtime_root=launcher_root)
                 relaunch_required = bool(probed["running"])
                 relaunch_argv = _launcher_command_args(home, built, runtime_root=launcher_root)
+    elif rebuild_menubar and sys.platform == "win32":
+        cs_src = repo / "adapters" / "windows_tray" / "NooMeshTray.cs"
+        if cs_src.is_file():
+            app_dir = home / "app" / "NooMeshTray"
+            stamp_file = app_dir / "build.sha256"
+            old_stamp = stamp_file.read_text(encoding="utf-8").strip() if stamp_file.is_file() else ""
+            new_stamp = file_digest(cs_src)
+            current_bin = _current_windows_tray_binary(home)
+            if current_bin is None or not current_bin.is_file() or old_stamp != new_stamp:
+                built = build_windows_tray_app(home, runtime_root=repo)
+                binary_rebuilt = True
+                probed = probe_menubar_running(home)
+                launcher_root = repo if editable_same_repo else None
+                if probed["login_agent_installed"]:
+                    install_windows_startup(home, built, runtime_root=launcher_root)
+                relaunch_required = bool(probed["running"])
+                relaunch_argv = _launcher_command_args(home, built, runtime_root=launcher_root)
+                if probed["running"] and probed["pid"]:
+                    relaunch_argv = relaunch_argv + ["--wait-pid", str(probed["pid"])]
 
     if not code_changed and not binary_rebuilt:
         status_label = "UP_TO_DATE"

@@ -19,6 +19,7 @@ from .core import RuntimeErrorBase, Store, canonical, digest, now, require
 from .gateway_transport import NoRedirect
 from .learning import privacy_key
 from .lifecycle import parsed
+from .platform_compat import detached_popen_kwargs
 from .privacy import sanitize
 
 ALLOWED_WEBHOOK_SUFFIXES = (
@@ -29,8 +30,58 @@ ALLOWED_WEBHOOK_SUFFIXES = (
 )
 
 
+def _detect_windows_presence(away_idle_seconds: int) -> Dict[str, Any]:
+    """Check Windows screen-lock state and HID idle seconds via Win32 user32/kernel32."""
+    import ctypes
+
+    class _LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+    screen_locked = False
+    hid_idle_seconds: Optional[float] = None
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        lii = _LASTINPUTINFO()
+        lii.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+        if user32.GetLastInputInfo(ctypes.byref(lii)):
+            tick = int(kernel32.GetTickCount()) & 0xFFFFFFFF
+            elapsed_ms = (tick - (int(lii.dwTime) & 0xFFFFFFFF)) & 0xFFFFFFFF
+            hid_idle_seconds = elapsed_ms / 1000.0
+        DESKTOP_SWITCHDESKTOP = 0x0100
+        hdesk = user32.OpenInputDesktop(0, False, DESKTOP_SWITCHDESKTOP)
+        if hdesk:
+            try:
+                if not user32.SwitchDesktop(hdesk):
+                    screen_locked = True
+            finally:
+                user32.CloseDesktop(hdesk)
+        else:
+            screen_locked = True
+    except (AttributeError, OSError, ValueError):
+        return {
+            "supported": False,
+            "screen_locked": False,
+            "hid_idle_seconds": None,
+            "away_idle_seconds": away_idle_seconds,
+            "user_away": True,
+        }
+    user_away = bool(screen_locked) or (
+        hid_idle_seconds is not None and hid_idle_seconds >= away_idle_seconds
+    )
+    return {
+        "supported": True,
+        "screen_locked": screen_locked,
+        "hid_idle_seconds": round(hid_idle_seconds, 1) if hid_idle_seconds is not None else None,
+        "away_idle_seconds": away_idle_seconds,
+        "user_away": user_away,
+    }
+
+
 def detect_user_presence(away_idle_seconds: int = 60) -> Dict[str, Any]:
-    """Check macOS screen-lock state and HID keyboard/mouse idle seconds via ioreg."""
+    """Check macOS (ioreg) or Windows (Win32) screen-lock state and HID idle seconds."""
+    if sys.platform == "win32":
+        return _detect_windows_presence(away_idle_seconds)
     ioreg = "/usr/sbin/ioreg"
     if sys.platform != "darwin" or not os.path.isfile(ioreg):
         return {
@@ -434,7 +485,7 @@ def dispatch_background(home: Path, payload: Dict[str, Any]) -> None:
     proc = subprocess.Popen(
         [sys.executable, "-m", "local_learning_runtime.notifier", str(home)],
         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        env=env, start_new_session=True,
+        env=env, **detached_popen_kwargs(),
     )
     if proc.stdin is not None:
         try:
