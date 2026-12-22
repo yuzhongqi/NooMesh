@@ -365,13 +365,38 @@ def serve_host(home: Path) -> None:
             unlock_file(owner)
 
 
+def _wait_process_exit(pid: Optional[int], timeout_ms: int = 3000) -> None:
+    if not pid or pid <= 1 or IS_POSIX:
+        return
+    try:
+        import ctypes
+        SYNCHRONIZE = 0x00100000
+        handle = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
+        if handle:
+            try:
+                ctypes.windll.kernel32.WaitForSingleObject(handle, int(timeout_ms))
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+    except (AttributeError, OSError):
+        pass
+
+
 def stop_host(home: Path) -> Dict[str, Any]:
-    result = raw_call(home, {"method": "shutdown"})
+    resolved = home.expanduser().resolve()
+    pid_file = resolved / "host.pid"
+    pid: Optional[int] = None
+    if pid_file.is_file():
+        try:
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            pid = None
+    result = raw_call(resolved, {"method": "shutdown"})
     deadline = time.monotonic() + 5
-    with (home.expanduser().resolve() / "host-owner.lock").open("a+b") as owner:
+    with (resolved / "host-owner.lock").open("a+b") as owner:
         while time.monotonic() < deadline:
             if lock_file_exclusive(owner, blocking=False):
                 unlock_file(owner)
+                _wait_process_exit(pid, timeout_ms=2500)
                 return result
             time.sleep(0.02)
     raise RuntimeErrorBase("Host shutdown did not complete within 5 seconds")

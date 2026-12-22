@@ -47,6 +47,11 @@ class AgentTests(unittest.TestCase):
             "boundaries": ["Only the approved file identity, not business functionality"]}
 
     def tearDown(self):
+        from local_learning_runtime.host import stop_host
+        try:
+            stop_host(self.home)
+        except Exception:
+            pass
         self.store.close()
         self.tmp.cleanup()
 
@@ -375,7 +380,7 @@ class AgentTests(unittest.TestCase):
         from local_learning_runtime.knowledge import export_portal
         out = self.root / "portal"
         export_portal(self.store, "sample/android", out)
-        page = (out / "index.html").read_text()
+        page = (out / "index.html").read_text(encoding="utf-8")
         self.assertIn("可复用解决流程", page)
         self.assertIn("Verify the approved file identity", page)
         self.assertIn("完整经验已验证", page)

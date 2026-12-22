@@ -342,7 +342,7 @@ class LifecycleTests(unittest.TestCase):
         self.train()
         with self.clock(101):
             export_portal(self.store, "sample/generic", self.root / "portal")
-        page = (self.root / "portal/index.html").read_text()
+        page = (self.root / "portal/index.html").read_text(encoding="utf-8")
         self.assertIn("证据已过期", page)
         self.assertIn("知识维护建议", page)
         self.assertIn("最近有效验证", page)

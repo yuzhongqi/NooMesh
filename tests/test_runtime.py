@@ -42,6 +42,11 @@ class RuntimeTests(unittest.TestCase):
                      "conditions": dict(self.context)}
 
     def tearDown(self):
+        from local_learning_runtime.host import stop_host
+        try:
+            stop_host(self.home)
+        except Exception:
+            pass
         self.store.close()
         self.directory.cleanup()
 
@@ -414,8 +419,8 @@ class RuntimeTests(unittest.TestCase):
         published = self.publish()
         output = self.root / "portal"
         result = export_portal(self.store, "example/android", output)
-        data = json.loads((output / "catalog.json").read_text())
-        page = (output / "index.html").read_text()
+        data = json.loads((output / "catalog.json").read_text(encoding="utf-8"))
+        page = (output / "index.html").read_text(encoding="utf-8")
         self.assertEqual(result["revision"], published["revision"])
         self.assertEqual(data["revision"], published["revision"])
         self.assertNotIn('<script>alert("unsafe")</script>', page)
@@ -438,7 +443,7 @@ class RuntimeTests(unittest.TestCase):
         self.publish()
         output = self.root / "readable"
         export_portal(self.store, "example/android", output)
-        page = (output / "index.html").read_text()
+        page = (output / "index.html").read_text(encoding="utf-8")
         self.assertIn('lang="zh-CN"', page)
         self.assertIn("已经验证了什么", page)
         self.assertIn("以前积累的线索", page)

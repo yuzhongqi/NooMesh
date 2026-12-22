@@ -863,6 +863,12 @@ def _await_codex_relay_via_ipc(home: Path, wait_spec: dict, base_output: dict) -
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     arguments = list(argv) if argv is not None else sys.argv[1:]
     args = parser().parse_args(arguments)
     try:
