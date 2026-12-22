@@ -2049,11 +2049,13 @@ namespace NooMeshTray
         {
             StackPanel sp = new StackPanel();
             DockPanel header = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
-            string clientLabel = JsonHelpers.Str(sess, "client_label", "Agent");
-            string statusLabel = JsonHelpers.Str(sess, "status_label", "");
-            string ago = JsonHelpers.Str(sess, "last_seen_ago", "");
-            bool active = JsonHelpers.Bool(sess, "is_active", false);
-            TextBlock right = new TextBlock { Text = statusLabel + " · " + ago, FontSize = 10, Foreground = _theme.TertiaryText };
+            string clientLabel = JsonHelpers.Str(sess, "client", "Agent");
+            string rawState = JsonHelpers.Str(sess, "state", "idle");
+            bool active = (rawState == "active");
+            string statusLabel = active ? "执行中" : "待机";
+            string ago = JsonHelpers.Str(sess, "updated_ago", "");
+            string rightText = string.IsNullOrEmpty(ago) ? statusLabel : (statusLabel + " · " + ago);
+            TextBlock right = new TextBlock { Text = rightText, FontSize = 10, Foreground = _theme.TertiaryText };
             DockPanel.SetDock(right, Dock.Right);
             header.Children.Add(right);
             StackPanel left = new StackPanel { Orientation = Orientation.Horizontal };
@@ -2064,7 +2066,7 @@ namespace NooMeshTray
 
             sp.Children.Add(new TextBlock
             {
-                Text = JsonHelpers.Str(sess, "task_title", ""),
+                Text = JsonHelpers.Str(sess, "title", ""),
                 FontSize = 12,
                 FontWeight = FontWeights.Medium,
                 Foreground = _theme.PrimaryText,
@@ -2258,16 +2260,17 @@ namespace NooMeshTray
 
             // Token ledger
             Dictionary<string, object> tok = JsonHelpers.Dict(_detailData, "tokens");
+            Dictionary<string, object> usage = JsonHelpers.Dict(_detailData, "usage");
             if (tok != null)
             {
                 StackPanel tk = new StackPanel();
                 tk.Children.Add(new TextBlock { Text = "Token 节省账本 · " + JsonHelpers.Str(tok, "basis_label", ""), FontSize = 10.5, FontWeight = FontWeights.SemiBold, Foreground = _theme.SecondaryText, Margin = new Thickness(0, 0, 0, 4) });
                 tk.Children.Add(new TextBlock
                 {
-                    Text = string.Format("首次获取 ~{0} · 单次注入 ~{1} · 累计命中 {2} 次 · 累计净省 ~{3}",
+                    Text = string.Format("首次获取 ~{0} · 单次省 ~{1} · 累计命中 {2} 次 · 累计净省 ~{3}",
                         JsonHelpers.Str(tok, "acquisition_formatted", "0"),
-                        JsonHelpers.Str(tok, "injected_formatted", "0"),
-                        JsonHelpers.Int(tok, "reuse_hits", 0),
+                        JsonHelpers.Str(tok, "saved_per_hit_formatted", "0"),
+                        JsonHelpers.Int(usage, "hit_count", 0),
                         JsonHelpers.Str(tok, "cumulative_saved_formatted", "0")),
                     FontSize = 11,
                     Foreground = _theme.PrimaryText,
@@ -2276,20 +2279,21 @@ namespace NooMeshTray
                 sp.Children.Add(MakeCard(tk, new Thickness(10), null));
             }
 
-            // Reading sections
-            List<Dictionary<string, object>> sections = JsonHelpers.DictList(reading, "sections");
+            // Reading guide / sections & steps
+            List<Dictionary<string, object>> sections = JsonHelpers.DictList(reading, "guide");
+            if (sections.Count == 0) sections = JsonHelpers.DictList(_detailData, "sections");
             foreach (Dictionary<string, object> sec in sections)
             {
                 StackPanel sb = new StackPanel();
                 sb.Children.Add(new TextBlock
                 {
-                    Text = JsonHelpers.Str(sec, "title", ""),
+                    Text = JsonHelpers.Str(sec, "label", JsonHelpers.Str(sec, "title", "")),
                     FontSize = 11,
                     FontWeight = FontWeights.SemiBold,
                     Foreground = _theme.SecondaryText,
                     Margin = new Thickness(0, 0, 0, 3)
                 });
-                string text = JsonHelpers.Str(sec, "text", "");
+                string text = JsonHelpers.Str(sec, "body", JsonHelpers.Str(sec, "text", ""));
                 if (!string.IsNullOrEmpty(text))
                 {
                     sb.Children.Add(new TextBlock { Text = text, FontSize = 11.5, Foreground = _theme.PrimaryText, TextWrapping = TextWrapping.Wrap });
@@ -2302,6 +2306,18 @@ namespace NooMeshTray
                 sp.Children.Add(MakeCard(sb, new Thickness(10), null));
             }
 
+            List<string> steps = JsonHelpers.StrList(reading, "steps");
+            if (steps.Count > 0)
+            {
+                StackPanel stepBox = new StackPanel();
+                stepBox.Children.Add(new TextBlock { Text = "执行步骤", FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = _theme.SecondaryText, Margin = new Thickness(0, 0, 0, 3) });
+                for (int idx = 0; idx < steps.Count; idx++)
+                {
+                    stepBox.Children.Add(new TextBlock { Text = (idx + 1) + ". " + steps[idx], FontSize = 11, Foreground = _theme.PrimaryText, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 0) });
+                }
+                sp.Children.Add(MakeCard(stepBox, new Thickness(10), null));
+            }
+
             // Source anchors
             List<Dictionary<string, object>> anchors = JsonHelpers.DictList(_detailData, "anchors");
             if (anchors.Count > 0)
@@ -2311,7 +2327,7 @@ namespace NooMeshTray
                 foreach (Dictionary<string, object> a in anchors)
                 {
                     string rel = JsonHelpers.Str(a, "path", "");
-                    string abs = JsonHelpers.Str(a, "abs_path", "");
+                    string abs = JsonHelpers.Str(a, "full_path", JsonHelpers.Str(a, "abs_path", ""));
                     string st = JsonHelpers.Str(a, "status_label", "");
                     TextBlock link = new TextBlock
                     {
@@ -2426,6 +2442,15 @@ namespace NooMeshTray
             return root;
         }
 
+        private static string FormatDurationMs(int ms)
+        {
+            string sign = ms < 0 ? "-" : "";
+            double sec = Math.Abs(ms) / 1000.0;
+            if (sec < 60.0) return sign + Math.Round(sec).ToString("0") + "秒";
+            if (sec < 3600.0) return sign + (sec / 60.0).ToString("0.0") + "分";
+            return sign + (sec / 3600.0).ToString("0.0") + "小时";
+        }
+
         private UIElement BuildTimeView()
         {
             DockPanel root = new DockPanel { LastChildFill = true };
@@ -2452,10 +2477,13 @@ namespace NooMeshTray
                     string k = JsonHelpers.Str(rec, "kind", "memo");
                     string subj = JsonHelpers.Str(rec, "subject", "");
                     string ws = JsonHelpers.Str(rec, "workspace", "");
+                    string netLabel = (rec.ContainsKey("net_ms") && rec["net_ms"] != null)
+                        ? ("净省 " + FormatDurationMs(JsonHelpers.Int(rec, "net_ms", 0)))
+                        : ("耗时 " + FormatDurationMs(JsonHelpers.Int(rec, "active_ms", 0)));
                     StackPanel card = new StackPanel();
                     StackPanel top = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 4) };
                     top.Children.Add(MakeKindTag(k));
-                    top.Children.Add(new TextBlock { Text = "净省 " + JsonHelpers.Str(rec, "net_formatted", "0秒"), FontSize = 10.5, FontWeight = FontWeights.SemiBold, Foreground = _theme.PrimaryText, VerticalAlignment = VerticalAlignment.Center });
+                    top.Children.Add(new TextBlock { Text = netLabel, FontSize = 10.5, FontWeight = FontWeights.SemiBold, Foreground = _theme.PrimaryText, VerticalAlignment = VerticalAlignment.Center });
                     card.Children.Add(top);
                     card.Children.Add(new TextBlock { Text = JsonHelpers.Str(rec, "title", subj), FontSize = 11.5, Foreground = _theme.PrimaryText, TextWrapping = TextWrapping.Wrap });
                     list.Children.Add(MakeCard(card, new Thickness(9), delegate { OpenDetailView(k, subj, ws); }));
