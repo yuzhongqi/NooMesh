@@ -4529,7 +4529,7 @@ struct DashboardPopoverView: View {
                                     emptyState(
                                         icon: "rectangle.stack",
                                         title: "当前没有活跃 IDE 会话心跳",
-                                        subtitle: "打开 VS Code 或 Codex 对话后，这里会实时展示正在执行的任务与命中的本地知识。"
+                                        subtitle: "打开 VS Code 或 Codex 对话后，这里会实时展示正在执行的任务与命中的本地知识。\n首次安装完成后，请完全退出并重启 VS Code 或 Codex 进程以挂载 NooMesh（仅 Reload 窗口不会重启后台进程）。"
                                     )
                                 } else {
                                     ForEach(snap.live_sessions) { sess in

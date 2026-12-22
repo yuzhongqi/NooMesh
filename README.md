@@ -89,7 +89,7 @@ Install and configure NooMesh (https://github.com/yuzhongqi/NooMesh.git) on this
 6. Launch the native desktop HUD with login auto-start:
    - On macOS (with `xcrun swiftc`) or Windows 10/11 (using built-in `.NET Framework 4.x csc.exe`):
      `LLR menubar-start --install-login-agent --approve`
-7. Run `LLR host-status` and `LLR doctor`, report the registered workspace(s) (or note how to register one later via `LLR register ... --authorize --auto-dream-source --approve` or by dragging a folder onto the HUD), state home, MCP config path, and menu bar / tray PID, and remind me to reload my IDE window once so the newly registered `local_learning` MCP server and lifecycle hooks take effect.
+7. Run `LLR host-status` and `LLR doctor`, report the registered workspace(s) (or note how to register one later via `LLR register ... --authorize --auto-dream-source --approve` or by dragging a folder onto the HUD), state home, MCP config path, and menu bar / tray PID, and explicitly instruct me to **fully quit and reopen all VS Code windows** (macOS: `Cmd+Q`; Windows/Linux: `File -> Exit` — `Developer: Reload Window` alone does NOT restart the shared Agent Host / copilot-runtime daemon) or restart any running **Codex / Copilot CLI** process so the newly registered `local_learning` MCP server, lifecycle hooks, and live session heartbeats mount cleanly.
 ```
 
 ### Manual CLI Quickstart
@@ -120,6 +120,8 @@ python3 -m venv "$HOME/.local/share/noomesh/venv"
 "$HOME/.local/share/noomesh/venv/bin/llr" doctor
 ```
 
+> **First-time activation note:** Fully quit and reopen all VS Code windows (`Cmd+Q` on macOS / `File -> Exit` on Linux) or restart any running Codex / Copilot CLI process so the shared background `Agent Host` / `copilot-runtime` daemon loads the newly installed hooks and MCP server (`Developer: Reload Window` alone does not restart the background daemon).
+
 ### Windows 10 / 11 Quickstart (PowerShell)
 
 NooMesh ships full native parity on Windows with zero third-party dependencies: an authenticated `127.0.0.1` loopback Shared Host (`ipc/host.endpoint.json` with per-host 256-bit token), Win32 lock-screen & HID idle presence detection (`GetLastInputInfo` + `OpenInputDesktop`), and a native WPF + System Tray HUD (`adapters/windows_tray/NooMeshTray.cs`) self-compiled with the built-in `.NET Framework 4.x` `csc.exe` (no Visual Studio or .NET SDK download required) and `HKCU\...\Run` login autostart.
@@ -142,6 +144,8 @@ python -m venv "$HOME\.local\share\noomesh\venv"
 & "$HOME\.local\share\noomesh\venv\Scripts\llr.exe" host-status
 & "$HOME\.local\share\noomesh\venv\Scripts\llr.exe" doctor
 ```
+
+> **First-time activation note:** Fully quit and reopen all VS Code windows (`File -> Exit`) or restart any running Codex / Copilot CLI process so the shared background `Agent Host` / `copilot-runtime` daemon mounts the newly installed hooks and MCP server (`Developer: Reload Window` alone does not restart the background daemon).
 
 ---
 

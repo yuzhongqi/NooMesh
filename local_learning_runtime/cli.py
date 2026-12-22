@@ -949,6 +949,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     output["workspace"] = None
                     output["registered_workspaces"] = reg_list
                     output["authorized_workspaces"] = auth_list
+            if isinstance(output, dict) and not output.get("error"):
+                action_hint = output.get("post_install_action")
+                if action_hint:
+                    sys.stderr.write(f"\n[NooMesh] Next step: {action_hint}\n")
+                    sys.stderr.flush()
         elif args.command in ("workspace-candidates", "teams-network",
                               "menubar-snapshot", "menubar-hits", "menubar-list", "menubar-item", "menubar-status",
                               "menubar-time", "time-start", "time-pause", "time-record",
