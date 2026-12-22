@@ -1,30 +1,35 @@
-"""Cross-platform porting intent detection, black-box isolation, and precedent plan gate."""
+"""Cross-platform porting capability: black-box isolation, precedent mapping, and stack-split gate.
+
+This module is opt-in per workspace via the `cross-platform-porting` capability pack.
+Workspaces that have not enabled `cross-platform-porting` experience zero gating or prompts.
+"""
 
 import json
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from .capabilities import get_capability_config, is_capability_enabled
 from .core import RuntimeErrorBase, Store, canonical, now, object_fields, require
-from .discovery import discover, federated_workspaces
+from .discovery import _git_toplevel, discover, federated_workspaces
 
 _ANDROID_RE = re.compile(r"(?<![a-z0-9_])android(?![a-z0-9_])|安卓", re.I)
 _IOS_RE = re.compile(r"(?<![a-z0-9_])ios(?![a-z0-9_])|苹果|\.swift\b", re.I)
-_WEB_RE = re.compile(r"(?<![a-z0-9_])(?:web|1js)(?![a-z0-9_])|网页端|web\s*端", re.I)
+_WEB_RE = re.compile(r"(?<![a-z0-9_])web(?![a-z0-9_])|网页端|web\s*端", re.I)
 
-_REF_CUE_Patterns = {
+_REF_CUE_PATTERNS = {
     "ios": re.compile(
-        r"(?:看|参考|对比|对照|对齐|移植|复刻|借鉴|port\s+from|align\s+with|match|compare\s+with)"
+        r"(?:看|参考|对比|对照|对齐|移植|复刻|借鉴|搬|port\s+from|align\s+with|match|compare\s+with|follow)"
         r"[^。\n]{0,36}?(?:ios|苹果)",
         re.I,
     ),
     "web": re.compile(
-        r"(?:看|参考|对比|对照|对齐|移植|复刻|借鉴|port\s+from|align\s+with|match|compare\s+with)"
-        r"[^。\n]{0,36}?(?:web|1js|网页)",
+        r"(?:看|参考|对比|对照|对齐|移植|复刻|借鉴|搬|port\s+from|align\s+with|match|compare\s+with|follow)"
+        r"[^。\n]{0,36}?(?:web|网页)",
         re.I,
     ),
     "android": re.compile(
-        r"(?:看|参考|对比|对照|对齐|移植|复刻|借鉴|port\s+from|align\s+with|match|compare\s+with)"
+        r"(?:看|参考|对比|对照|对齐|移植|复刻|借鉴|搬|port\s+from|align\s+with|match|compare\s+with|follow)"
         r"[^。\n]{0,36}?(?:android|安卓)",
         re.I,
     ),
@@ -32,23 +37,55 @@ _REF_CUE_Patterns = {
 
 _TARGET_CUE_PATTERNS = {
     "android": re.compile(
-        r"(?:android|安卓)\s*(?:这边|端|侧|上|实现|架构|代码|对齐|需要|还需)"
-        r"|(?:保持|符合|按照|采用)\s*(?:android|安卓)"
-        r"|(?:implement|replicate|port|land)[^.\n]{0,30}?\bon\s+android\b",
+        r"(?:android|安卓)\s*(?:这边|端|侧|上|实现|架构|代码|对齐|需要|还需|风格)"
+        r"|(?:保持|符合|按照|采用|搬到|迁移到|写到|落地到)\s*(?:android|安卓)"
+        r"|(?:implement|replicate|port|land|bring|build)[^.\n]{0,36}?\b(?:on|to|in)\s+android\b",
         re.I,
     ),
     "ios": re.compile(
-        r"(?:ios|苹果)\s*(?:这边|端|侧|上|实现|架构|代码)"
-        r"|(?:保持|符合|按照|采用)\s*(?:ios|苹果)"
-        r"|(?:implement|replicate|port|land)[^.\n]{0,30}?\bon\s+ios\b",
+        r"(?:ios|苹果)\s*(?:这边|端|侧|上|实现|架构|代码|对齐|需要|还需|风格)"
+        r"|(?:保持|符合|按照|采用|搬到|迁移到|写到|落地到)\s*(?:ios|苹果)"
+        r"|(?:implement|replicate|port|land|bring|build)[^.\n]{0,36}?\b(?:on|to|in)\s+ios\b",
         re.I,
     ),
 }
 
-_FOREIGN_LEAK_RE = re.compile(
-    r"\.swift\b|\.tsx\b|ocm/ios/|officemobile/ios/|CopilotChatViewModel\+|\b1js/",
+_ACTIONABLE_PORT_VERB_RE = re.compile(
+    r"(?:对齐|移植|复刻|借鉴|实现|迁移|搬到|落地|保持.{0,8}(?:风格|架构)|"
+    r"pull\s+request|\bPR\s*#?\d+|\bport\b|\balign\b|\breplicate\b|\bimplement\b|\bparity\b)",
     re.I,
 )
+
+# Meta-discussions about NooMesh, plugins, or capabilities themselves must not trigger porting gates.
+_META_DISCUSSION_RE = re.compile(
+    r"(?:noomesh|local-learning-runtime|能力插件|插件|能力包|抽出来|解耦|怎么让.{0,12}知道)",
+    re.I,
+)
+
+_DEFAULT_FOREIGN_LEAK_BY_REF = {
+    "ios": re.compile(r"\.swift\b|\.m\b|\.mm\b|(?:/|\b)ios/sources/", re.I),
+    "web": re.compile(r"\.tsx\b|\.jsx\b|(?:/|\b)web/src/", re.I),
+    "android": re.compile(r"\.kt\b|\.java\b|(?:/|\b)android/.+?/src/main/", re.I),
+}
+
+_DEFAULT_TARGET_EXTENSIONS = {
+    "android": (".kt", ".java", ".xml", ".gradle.kts"),
+    "ios": (".swift", ".m", ".mm", ".h"),
+    "generic": (".py", ".ts", ".tsx", ".js", ".go", ".rs", ".kt", ".swift", ".java"),
+}
+
+_PLATFORM_DISPLAY = {
+    "android": "Android",
+    "ios": "iOS",
+    "web": "Web",
+    "generic": "target-platform",
+}
+
+_REF_FILE_HINTS = {
+    "ios": "iOS (*.swift / ios/**)",
+    "web": "Web (*.ts* / web/**)",
+    "android": "Android (*.kt / android/**)",
+}
 
 EDIT_TOOLS = frozenset({
     "edit", "create", "apply_patch", "MultiEdit", "Write", "Edit",
@@ -68,12 +105,20 @@ def normalize_track_path(raw: str) -> str:
     return clean.rstrip("/")
 
 
+def _compile_extra_ref_patterns(config: Optional[Dict[str, Any]]) -> List[str]:
+    if not isinstance(config, dict):
+        return []
+    raw = config.get("foreign_path_patterns") or []
+    return [str(p).strip().lower() for p in raw if isinstance(p, str) and p.strip()]
+
+
 def infer_porting_intent(
     query: str,
     sticky_platform: Optional[str] = None,
     registered_platforms: Optional[Sequence[str]] = None,
+    config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Classify target implementation platform vs cross-platform reference platforms."""
+    """Classify actionable cross-platform porting intent vs ordinary discussion/single-platform work."""
     if not isinstance(query, str) or not query.strip():
         return {
             "is_porting": False,
@@ -81,17 +126,39 @@ def infer_porting_intent(
             "reference_platforms": [],
         }
 
-    mentioned = set()
+    # Never misfire on meta-discussions about NooMesh or capability/plugin architecture.
+    if _META_DISCUSSION_RE.search(query):
+        return {
+            "is_porting": False,
+            "target_platform": sticky_platform,
+            "reference_platforms": [],
+        }
+
+    cfg = config if isinstance(config, dict) else {}
+    require_explicit = bool(cfg.get("require_explicit_porting_intent", True))
+    extra_patterns = _compile_extra_ref_patterns(cfg)
+
+    cfg_refs = set(cfg.get("reference_platforms") or ())
+    mentioned: Set[str] = set()
     if _ANDROID_RE.search(query):
         mentioned.add("android")
     if _IOS_RE.search(query):
         mentioned.add("ios")
-    if _WEB_RE.search(query):
+    if _WEB_RE.search(query) or (
+        "web" in cfg_refs
+        and any(
+            tok in query.lower()
+            for pat in extra_patterns
+            for tok in (pat.strip("/"),)
+            if tok and "ios" not in tok and "android" not in tok
+        )
+    ):
         mentioned.add("web")
 
     reg_mobile = set(registered_platforms or ()) & {"android", "ios"}
-    ref_hits = {plat for plat, pat in _REF_CUE_Patterns.items() if pat.search(query)}
+    ref_hits = {plat for plat, pat in _REF_CUE_PATTERNS.items() if pat.search(query)}
     target_hits = {plat for plat, pat in _TARGET_CUE_PATTERNS.items() if pat.search(query)}
+    has_actionable_verb = bool(_ACTIONABLE_PORT_VERB_RE.search(query))
 
     if not mentioned:
         return {
@@ -100,12 +167,12 @@ def infer_porting_intent(
             "reference_platforms": [],
         }
 
-    # Single platform mentioned without sticky mismatch.
+    # Single platform mentioned.
     if len(mentioned) == 1:
         only = next(iter(mentioned))
         if only == "web":
             target = sticky_platform or (next(iter(reg_mobile)) if len(reg_mobile) == 1 else None)
-            if target in ("android", "ios"):
+            if target in ("android", "ios") and (not require_explicit or only in ref_hits or has_actionable_verb):
                 return {
                     "is_porting": True,
                     "target_platform": target,
@@ -113,26 +180,27 @@ def infer_porting_intent(
                 }
             return {"is_porting": False, "target_platform": None, "reference_platforms": []}
         if sticky_platform in ("android", "ios") and only != sticky_platform:
-            if only in ref_hits or (reg_mobile and only not in reg_mobile):
+            if only in ref_hits and (not require_explicit or has_actionable_verb):
                 return {
                     "is_porting": True,
                     "target_platform": sticky_platform,
                     "reference_platforms": [only],
                 }
         if reg_mobile and only not in reg_mobile and len(reg_mobile) == 1 and only in ref_hits:
-            target = next(iter(reg_mobile))
-            return {
-                "is_porting": True,
-                "target_platform": target,
-                "reference_platforms": [only],
-            }
+            if not require_explicit or has_actionable_verb:
+                target = next(iter(reg_mobile))
+                return {
+                    "is_porting": True,
+                    "target_platform": target,
+                    "reference_platforms": [only],
+                }
         return {
             "is_porting": False,
             "target_platform": only if only in ("android", "ios") else sticky_platform,
             "reference_platforms": [],
         }
 
-    # Multiple platforms mentioned (e.g. iOS + Android, Web + Android, Web + iOS + Android).
+    # Multiple platforms mentioned (e.g., iOS + Android, Web + Android).
     candidate_targets: List[str] = []
     for plat in ("android", "ios"):
         if plat in target_hits and plat not in ref_hits:
@@ -152,10 +220,21 @@ def infer_porting_intent(
 
     target_plat = candidate_targets[0] if candidate_targets else None
     refs = sorted(p for p in mentioned if p != target_plat)
+    if not target_plat or not refs:
+        return {"is_porting": False, "target_platform": target_plat, "reference_platforms": []}
+
+    # Pure comparative/conceptual questions without explicit porting/alignment cues do not trigger the gate.
+    explicit_signal = bool((ref_hits & set(refs)) or (target_plat in target_hits and has_actionable_verb))
+    if require_explicit and not explicit_signal:
+        return {
+            "is_porting": False,
+            "target_platform": target_plat,
+            "reference_platforms": [],
+        }
     return {
-        "is_porting": bool(target_plat and refs),
+        "is_porting": True,
         "target_platform": target_plat,
-        "reference_platforms": refs if target_plat else [],
+        "reference_platforms": refs,
     }
 
 
@@ -233,40 +312,147 @@ def has_viewed_file(store: Store, session: str, epoch: int, resolved_file: Path)
     return False
 
 
+def _repo_boundaries(
+    scope_roots: Sequence[Path],
+    foreign_roots: Sequence[str] = (),
+) -> List[str]:
+    roots: List[str] = []
+    seen: Set[str] = set()
+    for root in scope_roots:
+        resolved = Path(root).expanduser().resolve()
+        top = _git_toplevel(resolved) or resolved
+        norm = normalize_track_path(str(top))
+        if norm not in seen:
+            seen.add(norm)
+            roots.append(norm)
+    for raw in foreign_roots:
+        if isinstance(raw, str) and raw.strip():
+            norm = normalize_track_path(str(Path(raw).expanduser().resolve()))
+            if norm not in seen:
+                seen.add(norm)
+                roots.append(norm)
+    return roots
+
+
+def _resolve_norm_path(raw: str) -> str:
+    norm = normalize_track_path(raw)
+    if norm.startswith("/"):
+        try:
+            return normalize_track_path(str(Path(norm).expanduser().resolve()))
+        except OSError:
+            return norm
+    return norm
+
+
+def _path_in_boundaries(norm_path: str, boundaries: Sequence[str]) -> bool:
+    if not boundaries or not norm_path.startswith("/"):
+        return True
+    resolved = _resolve_norm_path(norm_path)
+    return any(
+        cand == b or cand.startswith(b + "/")
+        for cand in (norm_path, resolved)
+        for b in boundaries
+    )
+
+
 def is_foreign_reference_source(
     path: str,
     target_platform: str,
     reference_platforms: Sequence[str],
+    scope_roots: Sequence[Path] = (),
+    config: Optional[Dict[str, Any]] = None,
 ) -> bool:
-    norm = normalize_track_path(path).lower()
+    """Return True only when `path` is a foreign-platform source file inside the workspace's repo scope."""
+    norm = normalize_track_path(path)
+    low = norm.lower()
+    cfg = config if isinstance(config, dict) else {}
+    foreign_roots = cfg.get("foreign_roots") or []
+    extra_patterns = _compile_extra_ref_patterns(cfg)
+
+    boundaries = _repo_boundaries(scope_roots, foreign_roots)
+    in_scope = _path_in_boundaries(norm, boundaries)
+    matched_extra = any(pat in low for pat in extra_patterns)
+    # Ignore unrelated repositories (e.g., reading a Swift file in a totally different project).
+    if not in_scope and not matched_extra:
+        return False
+
+    if matched_extra:
+        return True
+
     refs = set(reference_platforms)
     if target_platform == "android":
         if "ios" in refs:
-            if norm.endswith((".swift", ".m", ".mm")) or "/ios/" in norm or norm.startswith("ios/"):
+            if low.endswith((".swift", ".m", ".mm")) or "/ios/" in low or low.startswith("ios/"):
                 return True
         if "web" in refs:
-            if norm.endswith((".tsx", ".jsx")) or "/1js/" in norm or norm.startswith("1js/"):
+            if low.endswith((".tsx", ".jsx")) or "/web/" in low or low.startswith("web/"):
                 return True
-    elif target_platform == "ios" and "android" in refs:
-        if norm.endswith(".kt") or "/android/" in norm or norm.startswith("android/"):
-            return True
+    elif target_platform == "ios":
+        if "android" in refs:
+            if low.endswith((".kt", ".java")) or "/android/" in low or low.startswith("android/"):
+                return True
+        if "web" in refs:
+            if low.endswith((".tsx", ".jsx")) or "/web/" in low or low.startswith("web/"):
+                return True
     return False
 
 
-def is_target_production_source(path: str, workspace_roots: Sequence[Path]) -> bool:
+def is_target_production_source(
+    path: str,
+    workspace_roots: Sequence[Path],
+    target_platform: str = "android",
+    config: Optional[Dict[str, Any]] = None,
+) -> bool:
     norm = normalize_track_path(path)
     low = norm.lower()
-    if not low.endswith((".kt", ".java", ".xml", ".resT".lower(), ".gradle.kts")):
+    cfg = config if isinstance(config, dict) else {}
+    raw_exts = cfg.get("target_extensions")
+    if isinstance(raw_exts, list) and raw_exts:
+        extensions = tuple(str(e).lower() for e in raw_exts)
+    else:
+        extensions = _DEFAULT_TARGET_EXTENSIONS.get(target_platform, _DEFAULT_TARGET_EXTENSIONS["generic"])
+
+    if not low.endswith(extensions):
         return False
-    if "/test/" in low or "/androidtest/" in low or low.endswith("test.kt") or low.endswith("tests.kt"):
+    if any(marker in low for marker in ("/test/", "/tests/", "/androidtest/", "/.copilot/", "/.codex/", "/.local-learning-runtime/")):
         return False
-    if "/.copilot/" in low or "/.codex/" in low or "/.local-learning-runtime/" in low:
+    if low.endswith(("test.kt", "tests.kt", "test.swift", "tests.swift")):
         return False
-    for root in workspace_roots:
-        root_str = normalize_track_path(str(root.resolve()))
-        if norm.startswith(root_str + "/"):
-            return True
-    return "/src/main/" in low or "/loc/" in low
+    if norm.startswith("/"):
+        resolved_norm = _resolve_norm_path(norm)
+        for root in workspace_roots:
+            root_str = normalize_track_path(str(root.resolve()))
+            if norm.startswith(root_str + "/") or resolved_norm.startswith(root_str + "/"):
+                return True
+        return False
+    return "/src/main/" in low or "/sources/" in low or "/loc/" in low
+
+
+def detect_cross_platform_behavior(
+    tool_name: str,
+    touched_paths: Sequence[str],
+    target_platform: str,
+    workspace_roots: Sequence[Path],
+) -> Optional[Tuple[str, str]]:
+    """Lightweight behavioral signal for passive one-time hints when capability is not yet enabled."""
+    if target_platform not in ("android", "ios") or not touched_paths:
+        return None
+    candidate_refs = ("ios", "web") if target_platform == "android" else ("android", "web")
+    if tool_name in READ_TOOLS:
+        for raw_path in touched_paths:
+            if is_foreign_reference_source(raw_path, target_platform, candidate_refs, scope_roots=workspace_roots):
+                low = normalize_track_path(raw_path).lower()
+                for ext in (".swift", ".m", ".mm", ".kt", ".java", ".tsx", ".jsx"):
+                    if low.endswith(ext):
+                        return ("foreign_read", ext)
+                return ("foreign_read", "foreign_dir")
+    if tool_name in EDIT_TOOLS:
+        for raw_path in touched_paths:
+            if is_target_production_source(raw_path, workspace_roots, target_platform=target_platform):
+                low = normalize_track_path(raw_path).lower()
+                suffix = Path(low).suffix or target_platform
+                return ("target_edit", suffix)
+    return None
 
 
 def collect_workspace_precedents(store: Store, primary_workspace: str) -> List[Dict[str, Any]]:
@@ -301,19 +487,46 @@ def build_porting_directive(
     primary_workspace: str,
     reference_platforms: Sequence[str],
     epoch: int,
+    config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     precedents = collect_workspace_precedents(store, primary_workspace)
+    target_plat = store.workspace(primary_workspace)["platform"]
+    target_label = _PLATFORM_DISPLAY.get(target_plat, target_plat)
+    cfg = config if isinstance(config, dict) else {}
+    gate_label = str(cfg.get("gate_label") or "ChangeGate or FeatureGate").strip()
+    ref_desc = " or ".join(_REF_FILE_HINTS.get(r, r) for r in reference_platforms) or "reference-platform"
+
+    workflow = [
+        (
+            f"STEP 1 (Black-Box Subagent Isolation): NEVER read {ref_desc} source/PR diffs in the main agent. "
+            "Delegate reference reading to a read-only `explore` subagent that returns ONLY a code-free "
+            "Black-Box Behavior & Protocol Table (triggers, network call counts, DTO fields, UI state "
+            "transitions, edge cases; zero foreign class/method/file names)."
+        ),
+        (
+            f"STEP 2 (1:1 Local {target_label} Precedent Mapping): Read the matching existing {target_label} "
+            "precedent files in `precedent_catalog` below with `view` before designing any class or layer."
+        ),
+        (
+            f"STEP 3 (Baseline-Gap vs Feature Stack Split): Call `local_learning_porting_plan` to register "
+            f"(a) the black-box behaviors, (b) the viewed {target_label} precedent files, and (c) `stack_plan` "
+            f"separating `prerequisite` baseline/transport/catalog fixes (each with its own {gate_label} and "
+            "separate PR branch) from `feature` UX changes."
+        ),
+    ]
+    for extra in cfg.get("extra_step_notes") or []:
+        if isinstance(extra, str) and extra.strip():
+            workflow.append(extra.strip())
+
     return {
         "schema": "llr.porting_gate.v1",
+        "capability": "cross-platform-porting",
         "workspace": primary_workspace,
+        "target_platform": target_plat,
         "epoch": epoch,
         "porting_state": "NEEDS_PLAN",
         "reference_platforms": list(reference_platforms),
-        "mandatory_workflow": [
-            "STEP 1 (Black-Box Subagent Isolation): NEVER read iOS (*.swift / ocm/ios/**) or Web (1JS *.ts*) source/PR diffs in the main agent. Delegate reference reading to a read-only `explore` subagent that returns ONLY a code-free Black-Box Behavior & Protocol Table (triggers, network call counts, DTO fields, UI state transitions, edge cases; zero foreign class/method/file names).",
-            "STEP 2 (1:1 Local Android Precedent Mapping): Read the matching existing Android precedent files in `precedent_catalog` below with `view` before designing any class or UseCase.",
-            "STEP 3 (Baseline-Gap vs Feature Stack Split): Call `local_learning_porting_plan` to register (a) the black-box behaviors, (b) the viewed Android precedent files, and (c) `stack_plan` separating `prerequisite` baseline/transport/catalog fixes (each with its own default-on `OcmChangeGate` and separate PR branch) from `feature` UX changes.",
-        ],
+        "mandatory_workflow": workflow,
         "precedent_catalog": precedents[:12],
     }
 
@@ -346,6 +559,23 @@ def _resolve_in_federated_workspaces(
     return None
 
 
+def _matches_foreign_leak(
+    text: str,
+    target_platform: str,
+    reference_platforms: Sequence[str],
+    config: Dict[str, Any],
+) -> bool:
+    refs = list(reference_platforms) or (["ios", "web"] if target_platform == "android" else ["android", "web"])
+    for ref in refs:
+        pat = _DEFAULT_FOREIGN_LEAK_BY_REF.get(ref)
+        if pat is not None and pat.search(text):
+            return True
+    for raw_pat in config.get("foreign_leak_patterns") or []:
+        if re.search(raw_pat, text, re.I):
+            return True
+    return False
+
+
 def submit_porting_plan(
     store: Store,
     cwd: Path,
@@ -365,6 +595,15 @@ def submit_porting_plan(
             found = discover(store, cwd, session, store.workspace(prev[0])["platform"])
     require(found["status"] == "DISCOVERED", "Porting plan workspace discovery: " + found["status"])
     workspace = found["workspace"]
+    cap_cfg = get_capability_config(store, workspace, "cross-platform-porting", check_federated=True)
+    require(
+        cap_cfg is not None,
+        f"CAPABILITY_DISABLED: 'cross-platform-porting' is not enabled for workspace '{workspace}'. "
+        f"Enable it first with: llr capability-enable cross-platform-porting --workspace {workspace} --approve",
+    )
+
+    target_plat = store.workspace(workspace)["platform"]
+    epoch, _, refs = get_porting_state(store, session)
 
     require(isinstance(black_box_behaviors, list) and 1 <= len(black_box_behaviors) <= 24,
             "black_box_behaviors must contain 1-24 behavior rows")
@@ -374,12 +613,11 @@ def submit_porting_plan(
             val = row.get(key)
             require(isinstance(val, str) and 1 <= len(val.strip()) <= 600,
                     f"black_box_behaviors[{idx}].{key} must be 1-600 chars")
-            require(not _FOREIGN_LEAK_RE.search(val),
+            require(not _matches_foreign_leak(val, target_plat, refs, cap_cfg),
                     f"black_box_behaviors[{idx}].{key} leaks foreign source paths/classes; keep strictly black-box")
 
     require(isinstance(local_precedents, list) and 1 <= len(local_precedents) <= 16,
             "local_precedents must contain 1-16 verified target-repo precedent mappings")
-    epoch, _, refs = get_porting_state(store, session)
     verified_precedents: List[Dict[str, str]] = []
     unread_precedents: List[str] = []
     for idx, item in enumerate(local_precedents):

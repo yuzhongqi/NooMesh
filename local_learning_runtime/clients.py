@@ -9,8 +9,12 @@ import os
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
 
+from .capabilities import (CAPABILITY_CATALOG, enable_capability,
+                           get_capability_config, is_capability_enabled,
+                           list_capabilities, record_capability_hint)
 from .core import Store, RuntimeErrorBase, canonical, digest, now, require
-from .discovery import (_git_toplevel, discover, federated_workspaces, infer_platform,
+from .discovery import (_git_toplevel, detect_multiplatform_signals, discover,
+                        federated_workspaces, infer_platform,
                         infer_repo_platform, suggest_workspace_id)
 from .inbox import inbox_status, register_live_session
 from .learning import (LOW_SALIENCE_TERMS, begin_task, ingest, load_policy,
@@ -18,10 +22,10 @@ from .learning import (LOW_SALIENCE_TERMS, begin_task, ingest, load_policy,
                        relevance_score, search, status, tokenize)
 from .notifier import maybe_notify_turn_end, notifier_status
 from .porting import (EDIT_TOOLS, READ_TOOLS, build_porting_directive,
-                      collect_workspace_precedents, get_porting_state,
-                      infer_porting_intent, is_foreign_reference_source,
-                      is_target_production_source, record_viewed_paths,
-                      set_porting_state)
+                      collect_workspace_precedents, detect_cross_platform_behavior,
+                      get_porting_state, infer_porting_intent,
+                      is_foreign_reference_source, is_target_production_source,
+                      record_viewed_paths, set_porting_state)
 from .privacy import sanitize
 from .relay import (cancel_interactive_run, maybe_start_codex_relay, relay_status,
                     set_codex_remote_turn, wait_for_interactive_run)
@@ -96,6 +100,50 @@ def _session_epoch(store: Store, session: str, pending_prompt: Optional[str] = N
             (session, epoch, stored_prompt, tool_seq, porting_state, porting_refs),
         )
     return epoch, returned_prompt, tool_seq
+
+
+def _record_behavior_signal(
+    store: Store,
+    session: str,
+    epoch: int,
+    workspace: str,
+    signal_name: str,
+    detail: str,
+) -> None:
+    with store.transaction():
+        store.db.execute(
+            "INSERT OR IGNORE INTO session_behavior_signals VALUES (?,?,?,?,?,?)",
+            (session, epoch, workspace, signal_name, detail[:64], now()),
+        )
+
+
+def _maybe_emit_cross_platform_hint(
+    store: Store,
+    session: str,
+    epoch: int,
+    workspace: str,
+) -> None:
+    rows = store.db.execute(
+        "SELECT signal, detail FROM session_behavior_signals WHERE session=? AND epoch=? AND workspace=?",
+        (session, epoch, workspace),
+    ).fetchall()
+    signals = {row["signal"]: str(row["detail"]) for row in rows}
+    if "foreign_read" not in signals or "target_edit" not in signals:
+        return
+    foreign_det = signals["foreign_read"]
+    target_det = signals["target_edit"]
+    reason = (
+        f"Observed reading reference-platform source ({foreign_det}) while editing "
+        f"target-platform production code ({target_det}) in the same session."
+    )
+    record_capability_hint(
+        store,
+        workspace,
+        "cross-platform-porting",
+        source="behavior",
+        reason=reason,
+        evidence={"foreign": foreign_det, "target": target_det, "session": session[:32]},
+    )
 
 
 def _extract_tool_paths(payload: Dict[str, Any], result_text: str) -> List[str]:
@@ -438,8 +486,19 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
         return {"additionalContext": canonical(found)} if event == "sessionStart" else {}
     workspace = found["workspace"]
     load_policy(store, workspace)
+    porting_cfg = get_capability_config(store, workspace, "cross-platform-porting", check_federated=True)
+    gates_enabled = is_capability_enabled(store, workspace, "structural-diff-gates", check_federated=True)
+    if (porting_cfg is not None and prompt_text.strip()
+            and event in ("sessionStart", "subagentStart", "userPromptSubmitted")):
+        port_info = infer_porting_intent(
+            prompt_text,
+            sticky_platform=sticky_plat,
+            registered_platforms=registered_plats,
+            config=porting_cfg,
+        )
+    porting_active = bool(porting_cfg is not None and port_info["is_porting"])
     if (event in ("sessionStart", "userPromptSubmitted") and found.get("via_alias")
-            and sticky_ws is None and not port_info["is_porting"]
+            and sticky_ws is None and not porting_active
             and not is_workspace_relevant(store, workspace, found["platform"], prompt_text)):
         _record_receipt(store, client, session, event, workspace, payload, False,
                         "alias_irrelevant", prompt_text)
@@ -464,7 +523,7 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
             budget=6000,
             current_tool_seq=cur_seq,
         )
-        if dirty_paths:
+        if dirty_paths and gates_enabled:
             try:
                 diff_report = audit_diff(store, Path(cwd), session=session)
             except Exception:
@@ -484,7 +543,7 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
                 }
     if event == "userPromptSubmitted" and isinstance(prompt, str):
         epoch, _, _ = _session_epoch(store, session, pending_prompt=prompt_text)
-        if port_info["is_porting"]:
+        if porting_active:
             cur_ep, cur_pstate, _ = get_porting_state(store, session)
             if cur_pstate != "PLANNED":
                 set_porting_state(store, session, "NEEDS_PLAN", port_info["reference_platforms"])
@@ -515,9 +574,9 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
                             (str, int, bool) else canonical(value)) for key, value in result["result"].items())
                         return {"decision": "block", "reason": "Solved locally · 已在本地完成\n" + readable,
                                 "systemMessage": "Local solution completed; no model request required."}
-        if port_info["is_porting"]:
+        if porting_active:
             context = build_porting_directive(
-                store, workspace, port_info["reference_platforms"], epoch
+                store, workspace, port_info["reference_platforms"], epoch, config=porting_cfg
             )
         elif client == "codex-hooks":
             context = packet(store, Path(cwd), prompt_text, session, level=2, budget=2000)
@@ -550,47 +609,58 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
         if tool_name in READ_TOOLS and touched_paths:
             record_viewed_paths(store, session, epoch, touched_paths)
 
-        _, pstate, prefs = get_porting_state(store, session)
         target_plat = store.workspace(workspace)["platform"]
         scope_roots = [Path(store.workspace(ws)["root"]).resolve() for ws in federated_workspaces(store, workspace)]
 
         porting_alert: Optional[Dict[str, Any]] = None
-        if pstate == "NEEDS_PLAN" and "local_learning_porting_plan" not in str(tool_name):
-            foreign_reads = [
-                p for p in touched_paths
-                if tool_name in READ_TOOLS and is_foreign_reference_source(p, target_plat, prefs)
-            ]
-            prod_edits = [
-                p for p in touched_paths
-                if tool_name in EDIT_TOOLS and is_target_production_source(p, scope_roots)
-            ]
-            if prod_edits:
-                porting_alert = {
-                    "schema": "llr.porting_violation.v1",
-                    "violation": "UNPLANNED_PORTING_EDIT",
-                    "workspace": workspace,
-                    "edited_paths": prod_edits[:6],
-                    "required_action": (
-                        "STOP editing production code before completing the 3-step cross-platform gate: "
-                        "(1) extract a code-free Black-Box Behavior Table via a read-only `explore` subagent, "
-                        "(2) `view` the matching local target-repo precedent files below, and "
-                        "(3) call `local_learning_porting_plan` separating `prerequisite` ChangeGate PRs from `feature` UX."
-                    ),
-                    "precedent_catalog": collect_workspace_precedents(store, workspace)[:10],
-                }
-            elif foreign_reads:
-                porting_alert = {
-                    "schema": "llr.porting_violation.v1",
-                    "violation": "DIRECT_FOREIGN_SOURCE_READ",
-                    "workspace": workspace,
-                    "foreign_paths": foreign_reads[:6],
-                    "required_action": (
-                        "Do NOT read foreign platform source files (*.swift / ios/ / 1JS) directly in the main coding agent. "
-                        "Delegate foreign code inspection to a read-only `explore` subagent returning ONLY a code-free "
-                        "Black-Box Behavior & Protocol Table, then `view` local Android precedents and call `local_learning_porting_plan`."
-                    ),
-                    "precedent_catalog": collect_workspace_precedents(store, workspace)[:10],
-                }
+        if porting_cfg is not None:
+            _, pstate, prefs = get_porting_state(store, session)
+            if pstate == "NEEDS_PLAN" and "local_learning_porting_plan" not in str(tool_name):
+                gate_label = str(porting_cfg.get("gate_label") or "ChangeGate or FeatureGate").strip()
+                foreign_reads = [
+                    p for p in touched_paths
+                    if tool_name in READ_TOOLS and is_foreign_reference_source(
+                        p, target_plat, prefs, scope_roots=scope_roots, config=porting_cfg
+                    )
+                ]
+                prod_edits = [
+                    p for p in touched_paths
+                    if tool_name in EDIT_TOOLS and is_target_production_source(
+                        p, scope_roots, target_platform=target_plat, config=porting_cfg
+                    )
+                ]
+                if prod_edits:
+                    porting_alert = {
+                        "schema": "llr.porting_violation.v1",
+                        "violation": "UNPLANNED_PORTING_EDIT",
+                        "workspace": workspace,
+                        "edited_paths": prod_edits[:6],
+                        "required_action": (
+                            "STOP editing production code before completing the 3-step cross-platform gate: "
+                            "(1) extract a code-free Black-Box Behavior Table via a read-only `explore` subagent, "
+                            "(2) `view` the matching local target-repo precedent files below, and "
+                            f"(3) call `local_learning_porting_plan` separating `prerequisite` {gate_label} PRs from `feature` UX."
+                        ),
+                        "precedent_catalog": collect_workspace_precedents(store, workspace)[:10],
+                    }
+                elif foreign_reads:
+                    porting_alert = {
+                        "schema": "llr.porting_violation.v1",
+                        "violation": "DIRECT_FOREIGN_SOURCE_READ",
+                        "workspace": workspace,
+                        "foreign_paths": foreign_reads[:6],
+                        "required_action": (
+                            "Do NOT read reference-platform source files directly in the main coding agent. "
+                            "Delegate foreign code inspection to a read-only `explore` subagent returning ONLY a code-free "
+                            "Black-Box Behavior & Protocol Table, then `view` local target-platform precedents and call "
+                            "`local_learning_porting_plan`."
+                        ),
+                        "precedent_catalog": collect_workspace_precedents(store, workspace)[:10],
+                    }
+        else:
+            beh_sig = detect_cross_platform_behavior(str(tool_name), touched_paths, target_plat, scope_roots)
+            if beh_sig is not None:
+                _record_behavior_signal(store, session, epoch, workspace, beh_sig[0], beh_sig[1])
 
         if client == "copilot":
             if pending_turn_prompt or touched_paths or is_git_or_pr_stage:
@@ -616,7 +686,7 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
             else:
                 context["porting_violation"] = porting_alert
 
-        if is_git_or_pr_stage:
+        if is_git_or_pr_stage and gates_enabled:
             try:
                 diff_audit = audit_diff(store, Path(cwd), session=session)
             except Exception:
@@ -675,6 +745,9 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
         with store.transaction():
             store.db.execute("UPDATE task_runs SET state='AWAITING_EVIDENCE',updated_at=? "
                              "WHERE session=? AND state='in_progress'", (now(), session))
+        if porting_cfg is None:
+            ep, _, _ = _session_epoch(store, session)
+            _maybe_emit_cross_platform_hint(store, session, ep, workspace)
         if client == "codex-hooks" and event == "agentStop":
             codex_wait = maybe_start_codex_relay(store, session, workspace, payload)
         if event in ("agentStop", "notify"):
@@ -898,7 +971,8 @@ def setup_client(store: Store, workspace: Optional[str], root: Optional[Path],
                  approve: bool, local_first: bool = False,
                  auto_dream_source: Optional[bool] = None,
                  workspaces: Optional[List[Dict[str, Any]]] = None,
-                 replace_existing: bool = False) -> Dict[str, Any]:
+                 replace_existing: bool = False,
+                 enable_capabilities: Optional[List[str]] = None) -> Dict[str, Any]:
     require(approve, "Explicit approval required to register a project and install client adapter")
     canonical_client = normalize_installer_client(client)
     has_any_single = any(value is not None for value in (workspace, root, platform))
@@ -921,6 +995,12 @@ def setup_client(store: Store, workspace: Optional[str], root: Optional[Path],
         registered_out.append(reg)
         workspace_ids.append(reg["workspace"])
     auth = authorize(store, workspace_ids, True, auto_dream_source=auto_dream_source)
+    enabled_caps_out: Dict[str, List[str]] = {}
+    if enable_capabilities and workspace_ids:
+        for ws_id in workspace_ids:
+            for cap_id in enable_capabilities:
+                enable_capability(store, ws_id, cap_id, source="setup", approve=True)
+                enabled_caps_out.setdefault(ws_id, []).append(cap_id)
     target = profile or Path.home() / (".copilot" if canonical_client == "copilot" else ".codex")
     runtime_root = Path(__file__).resolve().parents[1]
     installer = {"copilot": install_copilot, "codex": install_codex,
@@ -939,6 +1019,7 @@ def setup_client(store: Store, workspace: Optional[str], root: Optional[Path],
         "workspace": primary_ws,
         "registered_workspaces": registered_out,
         "authorized_workspaces": auth["workspaces"],
+        "enabled_capabilities": enabled_caps_out,
         "auto_dream_source": auth["auto_dream_source"],
         "state_home": str(store.home),
         "host": "on-demand shared service",
@@ -1052,7 +1133,29 @@ def prompt_workspace_selections(discovery: Dict[str, Any],
         ).strip().lower()
         auto_dream = raw_dream not in ("n", "no", "false", "0")
 
-    return {"workspaces": selected, "auto_dream_source": auto_dream}
+    capabilities_by_workspace: Dict[str, List[str]] = {}
+    all_plats = [r.get("platform", "generic") for r in registered] + [s["platform"] for s in selected]
+    for item in selected:
+        signals = detect_multiplatform_signals(
+            Path(item["root"]), platform=item["platform"], existing_platforms=all_plats
+        )
+        for sig in signals:
+            cap_id = sig["capability"]
+            meta = CAPABILITY_CATALOG.get(cap_id)
+            if meta is None:
+                continue
+            raw_cap = input_fn(
+                f"{sig['reason']} for {item['workspace']}. "
+                f"Enable optional capability '{cap_id}' ({meta['name']})? [y/N]: "
+            ).strip().lower()
+            if raw_cap in ("y", "yes", "true", "1"):
+                capabilities_by_workspace.setdefault(item["workspace"], []).append(cap_id)
+
+    return {
+        "workspaces": selected,
+        "auto_dream_source": auto_dream,
+        "capabilities_by_workspace": capabilities_by_workspace,
+    }
 
 
 def doctor(store: Store) -> Dict[str, Any]:
@@ -1080,6 +1183,7 @@ def doctor(store: Store) -> Dict[str, Any]:
             "registered_workspaces": [dict(row) for row in store.db.execute("SELECT * FROM workspaces")],
             "auto_dream_source": bool(policy.get("auto_dream_source", False)),
             "dream_interval_seconds": policy.get("dream_interval_seconds", 43200),
+            "capabilities": list_capabilities(store),
             "teams_notifier": notifier_status(store),
             "teams_relay": relay_status(store),
             "teams_inbox": inbox_status(store),

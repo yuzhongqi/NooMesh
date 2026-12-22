@@ -899,6 +899,8 @@ def forget_workspace(store: Store, workspace: str, approve: bool) -> Dict[str, A
         store.db.execute("DELETE FROM investigation_spans WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM investigation_records WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM doctrine_conflicts WHERE workspace=?", (workspace,))
+        store.db.execute("DELETE FROM porting_plans WHERE workspace=?", (workspace,))
+        store.db.execute("DELETE FROM session_behavior_signals WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM mission_model_calls WHERE mission IN "
                          "(SELECT id FROM missions WHERE workspace=?)", (workspace,))
         store.db.execute("DELETE FROM mission_items WHERE mission IN "
@@ -931,7 +933,9 @@ def forget_workspace(store: Store, workspace: str, approve: bool) -> Dict[str, A
             if path.is_file():
                 path.unlink()
     from .dream import purge_workspace_dream_collectors
+    from .capabilities import purge_workspace_capabilities
     purge_workspace_dream_collectors(store, workspace)
+    purge_workspace_capabilities(store, workspace)
     store.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     store.db.execute("VACUUM")
     return {"status": "FORGOTTEN", "workspace": workspace, "revision": revision,

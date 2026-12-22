@@ -56,6 +56,14 @@ Most coding-agent "memory" features are invisible, single-vendor prose scratchpa
   - **Private-LAN / VPN Tunnel Guard (`llr teams-network`)**: Automatically pauses cloud Teams channels when the Mac sits behind router NAT without a public IP (preventing continuous Power Platform short-connection polling from saturating Global Secure Access `Private` tunnels), with a clear explanation and one-click temporary override in the Menu Bar HUD.
 - **Zero-Dependency, Private-by-Default Core & Bounded Missions**
   - Pure Python 3.9+ standard library (`dependencies = []`), `0700` private state home (`~/.local-learning-runtime`), deterministic HMAC secret/PII redaction, and approval-gated active-learning missions with hard-capped model budget reservations.
+- **Optional Workspace Capability Packs (`packs/` · Zero-Footprint Until Enabled)**
+  - Specialized engineering workflows stay outside the default path—when not enabled for a workspace, they inject zero prompt context, expose zero MCP tool schemas, run zero hooks, and show zero home-screen clutter.
+  - Progressive, signal-only discovery: teams can recommend packs via `.noomesh` bundle manifests (`recommended_capabilities`, never auto-executed), `llr setup --interactive` asks only when multi-platform repo layouts are objectively detected, and a one-time dismissible hint appears after a turn only if cross-platform file read + target edit behavior is actually observed.
+
+  | Optional Pack (`packs/`) | When It Helps | Enable Per Workspace |
+  |---|---|---|
+  | [`cross-platform-porting`](packs/cross-platform-porting/SKILL.md) | Porting/aligning behavior from a reference platform (iOS/Web/Android) while isolating foreign source in a read-only subagent and mapping local target precedents | `llr capability-enable cross-platform-porting --workspace <ws> --approve` |
+  | [`structural-diff-gates`](packs/structural-diff-gates/SKILL.md) | Running zero-model deterministic git-diff checks (PR size budgets, state-reset completeness, and private workspace-configured layer/gate/choke-point rules) | `llr capability-enable structural-diff-gates --workspace <ws> --config <rules.json> --approve` |
 
 ---
 

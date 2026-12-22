@@ -21,6 +21,11 @@
     "origin_machine": {"type": "string", "minLength": 1, "maxLength": 120},
     "exported_at": {"type": "string", "minLength": 10, "maxLength": 64},
     "include_runtime_claims": {"type": "boolean"},
+    "recommended_capabilities": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {"type": "string", "minLength": 1, "maxLength": 120}
+    },
     "counts": {
       "type": "object",
       "required": ["memos", "claims", "solutions", "themes", "evidence_blobs", "acquisition_tokens"],

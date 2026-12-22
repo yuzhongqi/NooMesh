@@ -1,0 +1,23 @@
+{
+  "schema": "noomesh.capability_pack.v1",
+  "id": "cross-platform-porting",
+  "name": "Cross-Platform Black-Box Porting",
+  "title_zh": "跨端黑盒移植隔离",
+  "default_enabled": false,
+  "mcp_tools": ["local_learning_porting_plan"],
+  "discovery_signals": {
+    "repo_structure": "Multiple platform roots (e.g. android/ + ios/ or android/ + web/) detected at setup",
+    "bundle_manifest": "recommended_capabilities includes 'cross-platform-porting'",
+    "behavioral_hint": "Reading reference-platform source and editing target-platform production source in one session"
+  },
+  "config_schema": {
+    "reference_platforms": ["ios", "web"],
+    "foreign_roots": [],
+    "foreign_path_patterns": [],
+    "foreign_leak_patterns": [],
+    "target_extensions": [],
+    "gate_label": "ChangeGate or FeatureGate",
+    "require_explicit_porting_intent": true,
+    "extra_step_notes": []
+  }
+}

@@ -15,6 +15,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from .capabilities import (CAPABILITY_CATALOG, CAPABILITY_IDS,
+                           get_capability_config, pending_capability_hints)
 from .core import (RuntimeErrorBase, Store, canonical, file_digest, identifier, now,
                    require, require_private_location, verify_anchor, workspace_file)
 from .inbox import load_inbox_config
@@ -806,11 +808,28 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
             ws_live_counts[row["workspace"]] = ws_live_counts.get(row["workspace"], 0) + 1
 
     workspaces_out: List[Dict[str, Any]] = []
+    from .capabilities import _load_registry as _load_cap_registry
+    cap_registry = _load_cap_registry(store)
     for row in store.db.execute("SELECT id, root, platform FROM workspaces ORDER BY id"):
         ws_id = row["id"]
         root_str = row["root"]
         counts = ws_item_counts.get(ws_id, {"memo": 0, "claim": 0, "solution": 0})
         total_k = counts["memo"] + counts["claim"] + counts["solution"]
+        raw_ws_caps = cap_registry.get("workspaces", {}).get(ws_id, {})
+        ws_caps_out = []
+        for cap_id in CAPABILITY_IDS:
+            meta = CAPABILITY_CATALOG[cap_id]
+            direct = raw_ws_caps.get(cap_id) if isinstance(raw_ws_caps, dict) else None
+            effective_cfg = get_capability_config(store, ws_id, cap_id, check_federated=True)
+            is_enabled = effective_cfg is not None
+            inherited = is_enabled and not (isinstance(direct, dict) and direct.get("enabled") is True)
+            ws_caps_out.append({
+                "id": cap_id,
+                "title_zh": meta["title_zh"],
+                "summary_zh": meta["summary_zh"],
+                "enabled": is_enabled,
+                "inherited_from_federated": inherited,
+            })
         workspaces_out.append({
             "id": ws_id,
             "root": root_str,
@@ -823,6 +842,7 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
             "solutions": counts["solution"],
             "total_knowledge": total_k,
             "open_sessions": ws_live_counts.get(ws_id, 0),
+            "capabilities": ws_caps_out,
         })
     workspaces_out.sort(key=lambda w: (
         0 if w["is_primary"] else 1,
@@ -875,6 +895,7 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
             "active_sessions": active_running_count,
         },
         "workspaces": workspaces_out,
+        "capability_hints": pending_capability_hints(store),
         "gas_gauge": tok_eval["gas_gauge"],
         "time_gauge": time_gauge_summary(store, (clock - timedelta(hours=24)).isoformat()),
         "investigation_time": time_summary(store),

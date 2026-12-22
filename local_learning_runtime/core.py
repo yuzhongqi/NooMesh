@@ -393,6 +393,14 @@ class Store:
                 body TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 PRIMARY KEY(session, epoch));
+            CREATE TABLE IF NOT EXISTS session_behavior_signals (
+                session TEXT NOT NULL,
+                epoch INTEGER NOT NULL,
+                workspace TEXT NOT NULL,
+                signal TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(session, epoch, workspace, signal));
         """)
         trace_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(tool_traces)")}
         if "detail" not in trace_cols:

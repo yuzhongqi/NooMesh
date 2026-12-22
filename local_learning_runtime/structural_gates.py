@@ -1,22 +1,23 @@
-"""Deterministic zero-model AST/regex structural gates over git diffs and workspace files."""
+"""Deterministic zero-model AST/regex structural gates over git diffs and workspace files.
 
+This engine is opt-in per workspace via the `structural-diff-gates` capability pack.
+No repository-specific or vendor-specific identifiers are hardcoded in NooMesh core;
+teams declare custom single-owner, composite-eligibility, layer-purity, and guard rules
+in their private per-workspace capability configuration.
+"""
+
+import json
 import re
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from .core import Store, require
+from .capabilities import get_capability_config
+from .core import Store, canonical, require
 from .discovery import _git_toplevel, discover, federated_workspaces
 
 _DIFF_FILE_RE = re.compile(r"^diff --git a/(\S+)\s+b/(\S+)", re.M)
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
-_OCM_CHANGE_GATE_RE = re.compile(r"\bOcmChangeGates\.([A-Z0-9_]+)\b")
-_COMPOSITE_ACTIVE_DECL_RE = re.compile(
-    r"\bval\s+CopilotHostConfigProvider\.is([A-Za-z0-9_]+)Active\s*:\s*Boolean\b"
-)
-_RAW_FG_READ_RE = re.compile(
-    r"\bfeatureGator\.(?:enable([A-Za-z0-9_]+)|is([A-Za-z0-9_]+)Enabled)\b"
-)
 _STATE_COLLECTION_DECL_RE = re.compile(
     r"^\s*private\s+(?:val|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=\n]+)?=\s*"
     r"(?:MutableStateFlow|mutableMapOf|mutableSetOf|mutableListOf|HashMap|HashSet|"
@@ -25,20 +26,12 @@ _STATE_COLLECTION_DECL_RE = re.compile(
 _PRIVATE_VAR_DECL_RE = re.compile(
     r"^\s*private\s+var\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=\n]+)?="
 )
-_RESET_METHOD_RE = re.compile(r"\bfun\s+(resetForContextChange|softReset)\s*\(")
-_INTENTIONAL_SURVIVOR_TAG = "@IntentionalResetSurvivor"
-_DEFAULT_RESET_SURVIVORS = frozenset({"refreshingModels"})
 
-_STREAMHUB_MUTABLE_STATE_RE = re.compile(
-    r"\b(?:ConcurrentHashMap|mutableMapOf|mutableSetOf|mutableListOf|MutableStateFlow|"
-    r"LinkedHashMap|LinkedHashSet|HashMap|HashSet)\b|^\s*private\s+var\s+"
-)
-_VENDOR_MODEL_LITERAL_RE = re.compile(
-    r'"((?:Claude|Gpt|Grok|DeepSeek)_[A-Za-z0-9_]+)"'
-)
-_GUARD_CALL_RE = re.compile(
-    r"\b((?:block|hold|shouldBlock|shouldHold|reprompt)[A-Za-z0-9_]*)\s*\("
-)
+MAX_SINGLE_PR_PROD_FILES = 35
+MAX_SINGLE_PR_TOTAL_FILES = 65
+DEFAULT_RESET_METHODS = ("resetForContextChange", "softReset")
+DEFAULT_SURVIVOR_TAG = "@IntentionalResetSurvivor"
+
 
 def _is_test_or_snapshot(rel_path: str) -> bool:
     norm = rel_path.replace("\\", "/").lower()
@@ -46,12 +39,8 @@ def _is_test_or_snapshot(rel_path: str) -> bool:
         "/src/test/" in norm
         or "/src/androidtest/" in norm
         or norm.startswith(("src/test/", "src/androidtest/", "tests/"))
-        or norm.endswith(("test.kt", "tests.kt", ".png"))
+        or norm.endswith(("test.kt", "tests.kt", "test.swift", "tests.swift", ".png"))
     )
-
-
-MAX_SINGLE_PR_PROD_FILES = 35
-MAX_SINGLE_PR_TOTAL_FILES = 65
 
 
 def _parse_unified_diff(diff_text: str) -> Dict[str, List[Tuple[int, str]]]:
@@ -91,10 +80,10 @@ def _parse_unified_diff(diff_text: str) -> Dict[str, List[Tuple[int, str]]]:
 
 def _is_main_source(rel_path: str) -> bool:
     norm = rel_path.replace("\\", "/")
-    return "/src/main/" in norm or norm.startswith("src/main/")
+    return "/src/main/" in norm or norm.startswith("src/main/") or "/sources/" in norm.lower()
 
 
-def _gradle_module_key(rel_path: str) -> str:
+def _module_key(rel_path: str) -> str:
     norm = rel_path.replace("\\", "/")
     idx = norm.find("/src/")
     return norm[:idx] if idx > 0 else norm.rsplit("/", 1)[0]
@@ -113,23 +102,31 @@ def _extract_brace_block(text: str, open_brace_idx: int) -> str:
     return text[open_brace_idx + 1:]
 
 
-def _discover_composite_eligibility_stems(roots: Sequence[Path], extra_files: Sequence[Path]) -> Dict[str, str]:
-    """Return {lowercase_stem: 'CopilotHostConfigProvider.is<Stem>Active'}."""
-    stems: Dict[str, str] = {}
+def _discover_composite_stems(
+    roots: Sequence[Path],
+    extra_files: Sequence[Path],
+    rule: Dict[str, Any],
+) -> Dict[str, str]:
+    decl_re = re.compile(rule["declaration_regex"])
+    globs = list(rule.get("declaration_globs") or [])
+    template = str(rule["replacement_template"])
+    search_subdirs = list(rule.get("search_subdirs") or [
+        "android/core/src/main",
+        "core/src/main",
+        "src/main",
+        ".",
+    ])
     candidates: List[Path] = list(extra_files)
     for root in roots:
         if not root.is_dir():
             continue
-        for sub in (
-            root / "android" / "core" / "src" / "main",
-            root / "core" / "src" / "main",
-            root / "src" / "main",
-            root,
-        ):
+        for sub_rel in search_subdirs:
+            sub = root if sub_rel == "." else (root / sub_rel)
             if sub.is_dir():
-                candidates.extend(sub.rglob("*Eligibility*.kt"))
-                candidates.extend(sub.rglob("*HostConfigProvider*.kt"))
+                for pat in globs:
+                    candidates.extend(sub.rglob(pat))
                 break
+    stems: Dict[str, str] = {}
     seen: Set[Path] = set()
     for path in candidates:
         try:
@@ -143,9 +140,10 @@ def _discover_composite_eligibility_stems(roots: Sequence[Path], extra_files: Se
             content = resolved.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        for m in _COMPOSITE_ACTIVE_DECL_RE.finditer(content):
-            stem = m.group(1)
-            stems[stem.lower()] = f"hostConfigProvider.is{stem}Active"
+        for m in decl_re.finditer(content):
+            stem = next((g for g in m.groups() if g), "")
+            if stem:
+                stems[stem.lower()] = template.replace("{stem}", stem)
     return stems
 
 
@@ -185,6 +183,60 @@ def _collect_git_diff(repo_dir: Path, base_ref: Optional[str]) -> Tuple[str, Opt
     return "", base_ref
 
 
+def _run_external_checker(
+    checker_cfg: Dict[str, Any],
+    repo_dir: Path,
+    workspace: Optional[str],
+    used_ref: Optional[str],
+    changed_files: List[str],
+    diff_text: str,
+) -> List[Dict[str, Any]]:
+    argv = list(checker_cfg["argv"])
+    timeout = int(checker_cfg.get("timeout_seconds", 30))
+    payload = canonical({
+        "workspace": workspace,
+        "base_ref": used_ref,
+        "changed_files": changed_files,
+        "diff": diff_text[:512_000],
+    })
+    try:
+        proc = subprocess.run(
+            argv,
+            input=payload,
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [{
+            "rule": "external_checker",
+            "severity": "WARN",
+            "message": f"External structural checker failed to execute: {exc}",
+        }]
+    if not proc.stdout.strip():
+        return []
+    try:
+        parsed = json.loads(proc.stdout)
+    except ValueError:
+        return []
+    raw_items = parsed.get("violations") if isinstance(parsed, dict) else None
+    if not isinstance(raw_items, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for item in raw_items[:32]:
+        if isinstance(item, dict) and isinstance(item.get("message"), str):
+            sev = item.get("severity")
+            out.append({
+                "rule": str(item.get("rule") or "external_checker"),
+                "severity": sev if sev in ("ERROR", "WARN") else "WARN",
+                "file": str(item.get("file", "")),
+                "line": int(item["line"]) if isinstance(item.get("line"), int) else None,
+                "message": item["message"][:500],
+            })
+    return out
+
+
 def audit_diff(
     store: Store,
     cwd: Path,
@@ -192,8 +244,9 @@ def audit_diff(
     diff_text: Optional[str] = None,
     base_ref: Optional[str] = None,
     platform: Optional[str] = None,
+    config_override: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Run all 5 deterministic structural checks over a unified diff + current workspace files."""
+    """Run deterministic structural checks configured for the workspace's `structural-diff-gates` capability."""
     resolved_cwd = cwd.expanduser().resolve()
     require(resolved_cwd.is_dir(), "cwd must be an existing directory")
 
@@ -215,6 +268,32 @@ def audit_diff(
     else:
         ws_roots.append(resolved_cwd)
 
+    if config_override is not None:
+        cfg: Optional[Dict[str, Any]] = dict(config_override)
+    elif workspace is not None:
+        cfg = get_capability_config(store, workspace, "structural-diff-gates", check_federated=True)
+    else:
+        cfg = None
+
+    if cfg is None:
+        return {
+            "schema": "llr.audit_diff.v1",
+            "status": "CAPABILITY_DISABLED",
+            "verdict": "SKIPPED",
+            "workspace": workspace,
+            "capability": "structural-diff-gates",
+            "base_ref": base_ref,
+            "changed_files": 0,
+            "error_count": 0,
+            "warn_count": 0,
+            "violations": [],
+            "model_calls": 0,
+            "notice": (
+                "Optional capability 'structural-diff-gates' is not enabled for this workspace. "
+                f"Enable with: llr capability-enable structural-diff-gates --workspace {workspace or '<workspace>'} --approve"
+            ),
+        }
+
     git_root = _git_toplevel(resolved_cwd)
     used_ref = base_ref
     if diff_text is None:
@@ -226,226 +305,248 @@ def audit_diff(
     violations: List[Dict[str, Any]] = []
 
     # ------------------------------------------------------------------
-    # Rule 1: single_gate_owner
+    # Rule 1: single_gate_owner (workspace-configured symbol ownership)
     # ------------------------------------------------------------------
-    gate_modules: Dict[str, Set[str]] = {}
-    gate_locations: Dict[str, List[str]] = {}
-    for rel_file, added_lines in added_by_file.items():
-        if not _is_main_source(rel_file) or rel_file.endswith("OcmChangeGateProvider.kt"):
-            continue
-        mod_key = _gradle_module_key(rel_file)
-        norm = rel_file.replace("\\", "/")
-        for line_no, text in added_lines:
-            stripped = text.strip()
-            if stripped.startswith(("//", "*", "/*")):
+    for rule in cfg.get("single_owner_rules") or []:
+        sym_re = re.compile(rule["symbol_regex"])
+        prefix = str(rule.get("symbol_prefix") or "")
+        exempt_files = tuple(rule.get("exempt_files") or ())
+        forbidden_paths = tuple(rule.get("forbidden_path_substrings") or ())
+        forbid_msg = str(
+            rule.get("forbidden_message")
+            or "Lower layer ({file}) reads {symbol}. Emit objective wire metadata and evaluate the gate in a single owner."
+        )
+        multi_msg = str(
+            rule.get("multi_module_message")
+            or "{symbol} is read across {count} modules ({modules}). Consolidate gate evaluation into a single owner."
+        )
+
+        gate_modules: Dict[str, Set[str]] = {}
+        gate_locations: Dict[str, List[str]] = {}
+        for rel_file, added_lines in added_by_file.items():
+            if not _is_main_source(rel_file):
                 continue
-            for gm in _OCM_CHANGE_GATE_RE.finditer(text):
-                gname = gm.group(1)
-                gate_modules.setdefault(gname, set()).add(mod_key)
-                gate_locations.setdefault(gname, []).append(f"{rel_file}:{line_no}")
-                if "services/sydney/" in norm:
-                    violations.append({
-                        "rule": "single_gate_owner",
-                        "severity": "ERROR",
-                        "file": rel_file,
-                        "line": line_no,
-                        "symbol": f"OcmChangeGates.{gname}",
-                        "message": (
-                            f"Transport/parser layer ({rel_file}) reads OcmChangeGates.{gname}. "
-                            "Emit objective wire metadata (e.g. isInterim = true) from Sydney and "
-                            "evaluate the change gate in a single :core owner."
-                        ),
-                    })
-    for gname, mods in sorted(gate_modules.items()):
-        if len(mods) > 1:
-            violations.append({
-                "rule": "single_gate_owner",
-                "severity": "ERROR",
-                "file": gate_locations[gname][0].split(":", 1)[0],
-                "symbols": sorted(mods),
-                "message": (
-                    f"OcmChangeGates.{gname} is read across {len(mods)} modules ({', '.join(sorted(mods))}). "
-                    "Consolidate policy/rollback gate evaluation into a single :core owner."
-                ),
-            })
+            if exempt_files and any(rel_file.endswith(ex) for ex in exempt_files):
+                continue
+            mod_key = _module_key(rel_file)
+            norm = rel_file.replace("\\", "/")
+            for line_no, text in added_lines:
+                stripped = text.strip()
+                if stripped.startswith(("//", "*", "/*")):
+                    continue
+                for gm in sym_re.finditer(text):
+                    gname = next((g for g in gm.groups() if g), gm.group(0))
+                    full_sym = f"{prefix}{gname}" if prefix and not gname.startswith(prefix) else gname
+                    gate_modules.setdefault(full_sym, set()).add(mod_key)
+                    gate_locations.setdefault(full_sym, []).append(f"{rel_file}:{line_no}")
+                    if forbidden_paths and any(fp in norm for fp in forbidden_paths):
+                        violations.append({
+                            "rule": "single_gate_owner",
+                            "severity": "ERROR",
+                            "file": rel_file,
+                            "line": line_no,
+                            "symbol": full_sym,
+                            "message": forbid_msg.format(file=rel_file, symbol=full_sym),
+                        })
+        for full_sym, mods in sorted(gate_modules.items()):
+            if len(mods) > 1:
+                violations.append({
+                    "rule": "single_gate_owner",
+                    "severity": "ERROR",
+                    "file": gate_locations[full_sym][0].split(":", 1)[0],
+                    "symbols": sorted(mods),
+                    "message": multi_msg.format(
+                        symbol=full_sym, count=len(mods), modules=", ".join(sorted(mods))
+                    ),
+                })
 
     # ------------------------------------------------------------------
-    # Rule 2: composite_eligibility_bypass
+    # Rule 2: composite_eligibility_bypass (workspace-configured wrappers)
     # ------------------------------------------------------------------
     resolved_changed_files = [
         p for p in (_resolve_diff_file(f, git_root, ws_roots) for f in changed_files)
         if p is not None
     ]
-    composite_stems = _discover_composite_eligibility_stems(ws_roots, resolved_changed_files)
-    for rel_file, added_lines in added_by_file.items():
-        if not _is_main_source(rel_file):
+    for rule in cfg.get("composite_eligibility_rules") or []:
+        composite_stems = _discover_composite_stems(ws_roots, resolved_changed_files, rule)
+        if not composite_stems:
             continue
-        base_name = rel_file.rsplit("/", 1)[-1]
-        if "Eligibility" in base_name or "HostConfigProvider" in base_name or "FeatureGator" in base_name:
-            continue
-        if not base_name.endswith(("UseCase.kt", "ViewModel.kt", "RepositoryImpl.kt", "Coordinator.kt", "Mode.kt")):
-            continue
-        for line_no, text in added_lines:
-            stripped = text.strip()
-            if stripped.startswith(("//", "*", "/*")):
+        raw_re = re.compile(rule["raw_read_regex"])
+        target_suffixes = tuple(rule.get("target_file_suffixes") or (
+            "UseCase.kt", "ViewModel.kt", "RepositoryImpl.kt", "Coordinator.kt", "Mode.kt",
+        ))
+        exempt_contains = tuple(rule.get("exempt_name_contains") or ())
+        for rel_file, added_lines in added_by_file.items():
+            if not _is_main_source(rel_file):
                 continue
-            for fm in _RAW_FG_READ_RE.finditer(text):
-                stem = (fm.group(1) or fm.group(2) or "").lower()
-                if stem in composite_stems:
-                    violations.append({
-                        "rule": "composite_eligibility_bypass",
-                        "severity": "ERROR",
+            base_name = rel_file.rsplit("/", 1)[-1]
+            if exempt_contains and any(ex in base_name for ex in exempt_contains):
+                continue
+            if target_suffixes and not base_name.endswith(target_suffixes):
+                continue
+            for line_no, text in added_lines:
+                stripped = text.strip()
+                if stripped.startswith(("//", "*", "/*")):
+                    continue
+                for fm in raw_re.finditer(text):
+                    stem = next((g for g in fm.groups() if g), "").lower()
+                    if stem in composite_stems:
+                        violations.append({
+                            "rule": "composite_eligibility_bypass",
+                            "severity": "ERROR",
+                            "file": rel_file,
+                            "line": line_no,
+                            "symbol": fm.group(0),
+                            "replacement": composite_stems[stem],
+                            "message": (
+                                f"{base_name} reads raw `{fm.group(0)}` instead of composite eligibility "
+                                f"`{composite_stems[stem]}`, causing ineligible sessions to diverge."
+                            ),
+                        })
+
+    # ------------------------------------------------------------------
+    # Rule 3: state_reset_completeness (generic stateful reset invariant)
+    # ------------------------------------------------------------------
+    reset_methods = list(cfg.get("reset_methods") or DEFAULT_RESET_METHODS)
+    survivor_tag = str(cfg.get("survivor_tag") or DEFAULT_SURVIVOR_TAG)
+    default_survivors = frozenset(cfg.get("default_survivors") or ())
+    reset_exts = tuple(str(e).lower() for e in (cfg.get("state_reset_extensions") or (".kt",)))
+    reset_re = re.compile(r"\bfun\s+(" + "|".join(re.escape(m) for m in reset_methods) + r")\s*\(") if reset_methods else None
+
+    if reset_re is not None:
+        for rel_file, added_lines in added_by_file.items():
+            if not _is_main_source(rel_file) or not rel_file.lower().endswith(reset_exts):
+                continue
+            disk_file = _resolve_diff_file(rel_file, git_root, ws_roots)
+            if disk_file is None:
+                continue
+            try:
+                full_text = disk_file.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            reset_match = reset_re.search(full_text)
+            if not reset_match:
+                continue
+            reset_name = reset_match.group(1)
+            brace_idx = full_text.find("{", reset_match.end())
+            if brace_idx < 0:
+                continue
+            reset_body = _extract_brace_block(full_text, brace_idx)
+            added_field_names: Set[str] = set()
+            for _, line_text in added_lines:
+                m1 = _STATE_COLLECTION_DECL_RE.match(line_text)
+                m2 = _PRIVATE_VAR_DECL_RE.match(line_text) if m1 is None else None
+                fname = m1.group(1) if m1 else (m2.group(1) if m2 else None)
+                if fname and survivor_tag not in line_text and fname not in default_survivors:
+                    added_field_names.add(fname)
+            all_lines = full_text.splitlines()
+            for idx, fline in enumerate(all_lines):
+                prev_line = all_lines[idx - 1] if idx > 0 else ""
+                if survivor_tag in fline or survivor_tag in prev_line:
+                    continue
+                m1 = _STATE_COLLECTION_DECL_RE.match(fline)
+                m2 = _PRIVATE_VAR_DECL_RE.match(fline) if m1 is None else None
+                fname = m1.group(1) if m1 else (m2.group(1) if m2 else None)
+                if fname and fname in added_field_names:
+                    if not re.search(rf"\b{re.escape(fname)}\b", reset_body):
+                        violations.append({
+                            "rule": "state_reset_completeness",
+                            "severity": "ERROR",
+                            "file": rel_file,
+                            "line": idx + 1,
+                            "symbol": fname,
+                            "message": (
+                                f"Mutable state field `{fname}` in `{rel_file.rsplit('/', 1)[-1]}` is not cleared "
+                                f"inside `{reset_name}()`. Clear it on context/session reset or annotate with "
+                                f"`// {survivor_tag}` if intentionally preserved."
+                            ),
+                        })
+
+    # ------------------------------------------------------------------
+    # Rule 4: layer_purity_and_choke_point (workspace-configured rules)
+    # ------------------------------------------------------------------
+    for rule in cfg.get("forbidden_pattern_rules") or []:
+        pat_re = re.compile(rule["regex"])
+        path_includes = tuple(rule["path_includes"])
+        exts = tuple(str(e).lower() for e in (rule.get("extensions") or (".kt", ".java", ".swift")))
+        sev = str(rule.get("severity") or "ERROR")
+        subrule = str(rule["subrule"])
+        msg_tpl = str(rule["message"])
+        for rel_file, added_lines in added_by_file.items():
+            if not _is_main_source(rel_file) or not rel_file.lower().endswith(exts):
+                continue
+            norm = rel_file.replace("\\", "/")
+            if not all(seg in norm for seg in path_includes):
+                continue
+            base_name = norm.rsplit("/", 1)[-1]
+            for line_no, text in added_lines:
+                stripped = text.strip()
+                if stripped.startswith(("//", "*", "/*")):
+                    continue
+                m = pat_re.search(text)
+                if m:
+                    matched_sym = next((g for g in m.groups() if g), m.group(0))
+                    item: Dict[str, Any] = {
+                        "rule": "layer_purity_and_choke_point",
+                        "subrule": subrule,
+                        "severity": sev,
                         "file": rel_file,
                         "line": line_no,
-                        "symbol": fm.group(0),
-                        "replacement": composite_stems[stem],
-                        "message": (
-                            f"{base_name} reads raw `{fm.group(0)}` instead of composite eligibility "
-                            f"`{composite_stems[stem]}`, causing profile/account-ineligible sessions to diverge."
-                        ),
-                    })
+                        "message": msg_tpl.format(file=base_name, path=rel_file, match=matched_sym),
+                    }
+                    if matched_sym:
+                        item["symbol"] = matched_sym
+                    violations.append(item)
 
-    # ------------------------------------------------------------------
-    # Rule 3: state_reset_completeness
-    # ------------------------------------------------------------------
-    for rel_file, added_lines in added_by_file.items():
-        if not _is_main_source(rel_file) or not rel_file.endswith(".kt"):
-            continue
-        disk_file = _resolve_diff_file(rel_file, git_root, ws_roots)
-        if disk_file is None:
-            continue
-        try:
-            full_text = disk_file.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        reset_match = _RESET_METHOD_RE.search(full_text)
-        if not reset_match:
-            continue
-        reset_name = reset_match.group(1)
-        brace_idx = full_text.find("{", reset_match.end())
-        if brace_idx < 0:
-            continue
-        reset_body = _extract_brace_block(full_text, brace_idx)
-        added_field_names: Set[str] = set()
-        for _, line_text in added_lines:
-            m1 = _STATE_COLLECTION_DECL_RE.match(line_text)
-            m2 = _PRIVATE_VAR_DECL_RE.match(line_text) if m1 is None else None
-            fname = m1.group(1) if m1 else (m2.group(1) if m2 else None)
-            if fname and _INTENTIONAL_SURVIVOR_TAG not in line_text and fname not in _DEFAULT_RESET_SURVIVORS:
-                added_field_names.add(fname)
-        # Also audit all mutable state fields declared in the file unless tagged as survivor.
-        all_lines = full_text.splitlines()
-        for idx, fline in enumerate(all_lines):
-            prev_line = all_lines[idx - 1] if idx > 0 else ""
-            if _INTENTIONAL_SURVIVOR_TAG in fline or _INTENTIONAL_SURVIVOR_TAG in prev_line:
-                continue
-            m1 = _STATE_COLLECTION_DECL_RE.match(fline)
-            m2 = _PRIVATE_VAR_DECL_RE.match(fline) if m1 is None else None
-            fname = m1.group(1) if m1 else (m2.group(1) if m2 else None)
-            if fname and fname in added_field_names:
-                if not re.search(rf"\b{re.escape(fname)}\b", reset_body):
-                    violations.append({
-                        "rule": "state_reset_completeness",
-                        "severity": "ERROR",
-                        "file": rel_file,
-                        "line": idx + 1,
-                        "symbol": fname,
-                        "message": (
-                            f"Mutable state field `{fname}` in `{rel_file.rsplit('/', 1)[-1]}` is not cleared "
-                            f"inside `{reset_name}()`. Clear it on context/session reset or annotate with "
-                            f"`// {_INTENTIONAL_SURVIVOR_TAG}` if intentionally preserved."
-                        ),
-                    })
-
-    # ------------------------------------------------------------------
-    # Rule 4: layer_purity_and_choke_point
-    # ------------------------------------------------------------------
-    guard_call_files: Dict[str, Set[str]] = {}
-    for rel_file, added_lines in added_by_file.items():
-        if not _is_main_source(rel_file) or not rel_file.endswith(".kt"):
-            continue
-        norm = rel_file.replace("\\", "/")
-        base_name = norm.rsplit("/", 1)[-1]
-        is_streamhub_contributor = (
-            "streamhub-chat-service/" in norm and "/contributors/" in norm
+    for rule in cfg.get("scattered_guard_rules") or []:
+        guard_re = re.compile(rule["guard_call_regex"])
+        caller_suffixes = tuple(rule["caller_file_suffixes"])
+        min_files = int(rule.get("min_files", 3))
+        sev = str(rule.get("severity") or "ERROR")
+        subrule = str(rule.get("subrule") or "scattered_caller_guard")
+        msg_tpl = str(
+            rule.get("message")
+            or "Guard `{guard}(...)` is scattered across {count} caller files ({files}). Consolidate into a single choke point."
         )
-        is_ocm_core = (
-            norm.startswith("ocm/android/core/src/main/")
-            or "/ocm/android/core/src/main/" in norm
-            or norm.startswith("android/core/src/main/")
-        )
-        is_entrypoint_caller = base_name.endswith(("UseCase.kt", "ComposerMode.kt", "ViewModel.kt"))
-
-        for line_no, text in added_lines:
-            stripped = text.strip()
-            if stripped.startswith(("//", "*", "/*")):
+        guard_call_files: Dict[str, Set[str]] = {}
+        for rel_file, added_lines in added_by_file.items():
+            if not _is_main_source(rel_file):
                 continue
-            if is_streamhub_contributor and _STREAMHUB_MUTABLE_STATE_RE.search(text):
+            base_name = rel_file.replace("\\", "/").rsplit("/", 1)[-1]
+            if not base_name.endswith(caller_suffixes):
+                continue
+            for _, text in added_lines:
+                stripped = text.strip()
+                if stripped.startswith(("//", "*", "/*")):
+                    continue
+                for gm in guard_re.finditer(text):
+                    gname = next((g for g in gm.groups() if g), gm.group(0))
+                    if "fun " + gname not in text and "func " + gname not in text:
+                        guard_call_files.setdefault(gname, set()).add(rel_file)
+        for guard_fn, caller_files in sorted(guard_call_files.items()):
+            if len(caller_files) >= min_files:
                 violations.append({
                     "rule": "layer_purity_and_choke_point",
-                    "subrule": "stateless_streamhub_contributor",
-                    "severity": "ERROR",
-                    "file": rel_file,
-                    "line": line_no,
-                    "message": (
-                        f"Stateful field added to StreamHub contributor `{base_name}`. "
-                        "Per PIPELINE_ARCHITECTURE.md, StreamHub contributors must remain stateless; "
-                        "keep per-request/conversation state in `:core` `ChatSessionImpl`."
+                    "subrule": subrule,
+                    "severity": sev,
+                    "symbols": sorted(caller_files),
+                    "message": msg_tpl.format(
+                        guard=guard_fn,
+                        count=len(caller_files),
+                        files=", ".join(f.rsplit("/", 1)[-1] for f in sorted(caller_files)),
                     ),
                 })
-            if is_ocm_core:
-                vm = _VENDOR_MODEL_LITERAL_RE.search(text)
-                if vm:
-                    violations.append({
-                        "rule": "layer_purity_and_choke_point",
-                        "subrule": "core_vendor_model_literal",
-                        "severity": "ERROR",
-                        "file": rel_file,
-                        "line": line_no,
-                        "symbol": vm.group(1),
-                        "message": (
-                            f"Vendor model literal `\"{vm.group(1)}\"` added to `:core` (`{base_name}`). "
-                            "Keep `:core` vendor-agnostic; normalize in `:services:sydney` or derive from "
-                            "`submittedModel` + server catalog leaves."
-                        ),
-                    })
-            if is_entrypoint_caller:
-                for gm in _GUARD_CALL_RE.finditer(text):
-                    if "fun " + gm.group(1) not in text:
-                        guard_call_files.setdefault(gm.group(1), set()).add(rel_file)
-
-    for guard_fn, caller_files in sorted(guard_call_files.items()):
-        if len(caller_files) >= 3:
-            violations.append({
-                "rule": "layer_purity_and_choke_point",
-                "subrule": "scattered_caller_guard",
-                "severity": "ERROR",
-                "symbols": sorted(caller_files),
-                "message": (
-                    f"Guard `{guard_fn}(...)` is scattered across {len(caller_files)} caller files "
-                    f"({', '.join(f.rsplit('/', 1)[-1] for f in sorted(caller_files))}). "
-                    "Consolidate into a single `:core` repository/coordinator choke point returning a typed outcome."
-                ),
-            })
 
     # ------------------------------------------------------------------
-    # Rule 5: pr_scope_and_stack_split
+    # Rule 5: pr_scope_and_stack_split (generic budget + optional layers)
     # ------------------------------------------------------------------
-    layers_touched: Set[str] = set()
-    for rel_file in changed_files:
-        if not _is_main_source(rel_file):
-            continue
-        norm = rel_file.replace("\\", "/")
-        if "services/sydney/" in norm:
-            layers_touched.add("sydney_transport_parser")
-        elif "core/src/main/" in norm:
-            layers_touched.add("core_domain")
-        elif any(seg in norm for seg in ("ui/src/main/", "features/", "officemobile/")):
-            layers_touched.add("ui_or_host")
-
+    max_prod = int(cfg.get("max_prod_files", MAX_SINGLE_PR_PROD_FILES))
+    max_total = int(cfg.get("max_total_files", MAX_SINGLE_PR_TOTAL_FILES))
+    stacked_markers = tuple(cfg.get("stacked_base_markers") or ())
+    is_stacked_base = bool(used_ref and any(marker in used_ref for marker in stacked_markers))
     prod_changed_files = [f for f in changed_files if not _is_test_or_snapshot(f)]
-    is_stacked_base = bool(used_ref and "user/" in used_ref)
-    if len(prod_changed_files) > MAX_SINGLE_PR_PROD_FILES or len(changed_files) > MAX_SINGLE_PR_TOTAL_FILES:
+
+    if len(prod_changed_files) > max_prod or len(changed_files) > max_total:
         violations.append({
             "rule": "pr_scope_and_stack_split",
             "severity": "WARN",
@@ -453,20 +554,40 @@ def audit_diff(
             "production_file_count": len(prod_changed_files),
             "message": (
                 f"Diff touches {len(prod_changed_files)} production files ({len(changed_files)} total, "
-                f"limit {MAX_SINGLE_PR_PROD_FILES} prod / {MAX_SINGLE_PR_TOTAL_FILES} total). "
-                "Split transport/protocol prerequisites, domain/catalog isolation, and gated UX into stacked PRs."
+                f"limit {max_prod} prod / {max_total} total). "
+                "Split prerequisite transport/baseline changes and gated UX into stacked PRs."
             ),
         })
-    if len(layers_touched) >= 3 and not is_stacked_base:
-        violations.append({
-            "rule": "pr_scope_and_stack_split",
-            "severity": "WARN",
-            "layers": sorted(layers_touched),
-            "message": (
-                "Single branch modifies Sydney transport/parser + :core domain + UI/Host layers together. "
-                "Extract transport/parser and baseline catalog changes into standalone ChangeGate-protected prerequisite PRs."
-            ),
-        })
+
+    layer_rules = cfg.get("layer_rules") or {}
+    if isinstance(layer_rules, dict) and layer_rules:
+        min_layers = int(cfg.get("min_layers_for_split", 3))
+        layers_touched: Set[str] = set()
+        for rel_file in changed_files:
+            if not _is_main_source(rel_file):
+                continue
+            norm = rel_file.replace("\\", "/")
+            for layer_name, patterns in layer_rules.items():
+                if any(pat in norm for pat in patterns):
+                    layers_touched.add(layer_name)
+                    break
+        if len(layers_touched) >= min_layers and not is_stacked_base:
+            violations.append({
+                "rule": "pr_scope_and_stack_split",
+                "severity": "WARN",
+                "layers": sorted(layers_touched),
+                "message": (
+                    f"Single branch modifies {len(layers_touched)} layers together ({', '.join(sorted(layers_touched))}). "
+                    "Extract lower-layer prerequisite changes into standalone gate-protected PRs."
+                ),
+            })
+
+    # Optional pre-approved external checker
+    ext_cfg = cfg.get("external_checker")
+    if isinstance(ext_cfg, dict) and ext_cfg.get("argv"):
+        violations.extend(
+            _run_external_checker(ext_cfg, git_root or resolved_cwd, workspace, used_ref, changed_files, diff_text or "")
+        )
 
     error_count = sum(1 for v in violations if v["severity"] == "ERROR")
     warn_count = sum(1 for v in violations if v["severity"] == "WARN")

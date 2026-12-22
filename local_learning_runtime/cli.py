@@ -13,6 +13,9 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from .bundle import export_bundle, import_bundle, inspect_bundle, list_conflicts
+from .capabilities import (CAPABILITY_IDS, disable_capability,
+                           dismiss_capability_hint, enable_capability,
+                           list_capabilities)
 from .core import (MAX_EVIDENCE_BYTES, RuntimeErrorBase, Store, file_digest,
                    require, verify_anchor, workspace_file)
 from .devices import android_capture, ios_capture, run_android_recipe
@@ -93,6 +96,22 @@ def parser() -> argparse.ArgumentParser:
     dc_rm.add_argument("--approve", action="store_true")
     dc_ls = commands.add_parser("dream-collector-list")
     dc_ls.add_argument("--workspace")
+    cap_ls = commands.add_parser("capability-list")
+    cap_ls.add_argument("--workspace")
+    cap_en = commands.add_parser("capability-enable")
+    cap_en.add_argument("capability", choices=list(CAPABILITY_IDS))
+    cap_en.add_argument("--workspace", required=True)
+    cap_en.add_argument("--config", help="Optional JSON file with workspace-specific rules")
+    cap_en.add_argument("--source", choices=["manual", "setup", "bundle", "hud"], default="manual")
+    cap_en.add_argument("--approve", action="store_true")
+    cap_dis = commands.add_parser("capability-disable")
+    cap_dis.add_argument("capability", choices=list(CAPABILITY_IDS))
+    cap_dis.add_argument("--workspace", required=True)
+    cap_dis.add_argument("--approve", action="store_true")
+    cap_dism = commands.add_parser("capability-dismiss")
+    cap_dism.add_argument("capability", choices=list(CAPABILITY_IDS))
+    cap_dism.add_argument("--workspace", required=True)
+    cap_dism.add_argument("--approve", action="store_true")
     setup = commands.add_parser("setup")
     setup.add_argument("workspace", nargs="?", default=None)
     setup.add_argument("--root", type=Path, default=None)
@@ -112,6 +131,7 @@ def parser() -> argparse.ArgumentParser:
     setup.add_argument("--replace-existing", action="store_true")
     setup.add_argument("--interactive", action="store_true")
     setup.add_argument("--search-root", type=Path, action="append", default=None)
+    setup.add_argument("--enable-capability", action="append", choices=list(CAPABILITY_IDS), default=None)
     setup.add_argument("--approve", action="store_true")
     ws_candidates = commands.add_parser("workspace-candidates")
     ws_candidates.add_argument("--cwd", type=Path, default=Path.cwd())
@@ -384,6 +404,7 @@ def parser() -> argparse.ArgumentParser:
                           action="store_true", default=None)
     register.add_argument("--no-auto-dream-source", dest="auto_dream_source",
                           action="store_false")
+    register.add_argument("--enable-capability", action="append", choices=list(CAPABILITY_IDS), default=None)
     register.add_argument("--approve", action="store_true")
     anchor = commands.add_parser("anchor")
     anchor.add_argument("workspace")
@@ -530,11 +551,22 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
         return remove_dream_collector(store, args.workspace, args.name, args.approve)
     if args.command == "dream-collector-list":
         return list_dream_collectors(store, args.workspace)
+    if args.command == "capability-list":
+        return list_capabilities(store, args.workspace)
+    if args.command == "capability-enable":
+        cfg = read_json(args.config) if args.config else None
+        return enable_capability(store, args.workspace, args.capability, config=cfg,
+                                 source=args.source, approve=args.approve)
+    if args.command == "capability-disable":
+        return disable_capability(store, args.workspace, args.capability, approve=args.approve)
+    if args.command == "capability-dismiss":
+        return dismiss_capability_hint(store, args.workspace, args.capability, approve=args.approve)
     if args.command == "setup":
         return setup_client(store, args.workspace, args.root, args.platform, args.client,
                             args.profile, args.approve, args.local_first_readonly,
                             auto_dream_source=args.auto_dream_source,
-                            replace_existing=args.replace_existing)
+                            replace_existing=args.replace_existing,
+                            enable_capabilities=args.enable_capability)
     if args.command == "workspace-candidates":
         return discover_workspace_candidates(
             store, cwd=args.cwd, search_roots=args.search_root,
@@ -715,6 +747,12 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
             registered = dict(registered, authorized=True,
                               authorized_workspaces=auth["workspaces"],
                               auto_dream_source=auth["auto_dream_source"])
+        if args.enable_capability:
+            enabled_caps = []
+            for cap_id in args.enable_capability:
+                enable_capability(store, args.workspace, cap_id, source="setup", approve=args.approve)
+                enabled_caps.append(cap_id)
+            registered = dict(registered, enabled_capabilities=enabled_caps)
         return registered
     if args.command == "anchor":
         scope = store.workspace(args.workspace)
@@ -898,12 +936,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 client_label=CLIENT_DISPLAY_NAMES[canonical_client],
             )
             chosen = selection["workspaces"]
+            caps_by_ws = selection.get("capabilities_by_workspace") or {}
             setup_argv = ["--home", str(args.home), "setup"]
             if chosen:
                 first = chosen[0]
                 setup_argv.extend([
                     first["workspace"], "--root", first["root"], "--platform", first["platform"],
                 ])
+                for cap_id in caps_by_ws.get(first["workspace"], []):
+                    setup_argv.extend(["--enable-capability", cap_id])
             setup_argv.extend(["--client", args.client, "--approve"])
             if args.profile is not None:
                 setup_argv.extend(["--profile", str(args.profile)])
@@ -925,6 +966,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         "--root", extra["root"], "--platform", extra["platform"],
                         "--authorize", "--approve",
                     ]
+                    for cap_id in caps_by_ws.get(extra["workspace"], []):
+                        reg_argv.extend(["--enable-capability", cap_id])
                     if selection["auto_dream_source"] is True:
                         reg_argv.append("--auto-dream-source")
                     elif selection["auto_dream_source"] is False:
@@ -944,6 +987,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     output["registered_workspaces"] = reg_list
                     output["authorized_workspaces"] = auth_list
         elif args.command in ("workspace-candidates", "teams-network",
+                              "capability-list", "capability-enable", "capability-disable", "capability-dismiss",
                               "menubar-snapshot", "menubar-hits", "menubar-list", "menubar-item", "menubar-status",
                               "menubar-time", "time-start", "time-pause", "time-record",
                               "menubar-start", "menubar-stop", "menubar-update", "menubar-open-portal",

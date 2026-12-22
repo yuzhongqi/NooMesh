@@ -1,0 +1,54 @@
+{
+  "max_prod_files": 35,
+  "max_total_files": 65,
+  "stacked_base_markers": ["user/"],
+  "min_layers_for_split": 3,
+  "layer_rules": {
+    "transport_layer": ["services/transport/"],
+    "core_domain": ["core/src/main/"],
+    "ui_or_host": ["ui/src/main/", "features/", "host/"]
+  },
+  "reset_methods": ["resetForContextChange", "softReset"],
+  "survivor_tag": "@IntentionalResetSurvivor",
+  "default_survivors": [],
+  "single_owner_rules": [
+    {
+      "symbol_regex": "\\bRollbackGates\\.([A-Z0-9_]+)\\b",
+      "symbol_prefix": "RollbackGates.",
+      "exempt_files": ["RollbackGateProvider.kt"],
+      "forbidden_path_substrings": ["services/transport/"],
+      "forbidden_message": "Transport layer ({file}) reads {symbol}. Emit objective wire metadata and evaluate the gate in a single :core owner.",
+      "multi_module_message": "{symbol} is read across {count} modules ({modules}). Consolidate rollback gate evaluation into one :core owner."
+    }
+  ],
+  "composite_eligibility_rules": [
+    {
+      "declaration_globs": ["*Eligibility*.kt", "*ConfigProvider*.kt"],
+      "declaration_regex": "\\bval\\s+AppConfigProvider\\.is([A-Za-z0-9_]+)Active\\s*:\\s*Boolean\\b",
+      "raw_read_regex": "\\bfeatureFlags\\.(?:enable([A-Za-z0-9_]+)|is([A-Za-z0-9_]+)Enabled)\\b",
+      "replacement_template": "configProvider.is{stem}Active",
+      "target_file_suffixes": ["UseCase.kt", "ViewModel.kt", "RepositoryImpl.kt", "Coordinator.kt"],
+      "exempt_name_contains": ["Eligibility", "ConfigProvider", "FeatureFlags"]
+    }
+  ],
+  "forbidden_pattern_rules": [
+    {
+      "subrule": "stateless_pipeline_handler",
+      "path_includes": ["services/transport/", "/handlers/"],
+      "extensions": [".kt"],
+      "regex": "\\b(?:ConcurrentHashMap|mutableMapOf|mutableSetOf|mutableListOf|MutableStateFlow)\\b|^\\s*private\\s+var\\s+",
+      "severity": "ERROR",
+      "message": "Stateful field added to transport handler `{file}`. Keep transport handlers stateless and store session state in :core."
+    }
+  ],
+  "scattered_guard_rules": [
+    {
+      "subrule": "scattered_caller_guard",
+      "caller_file_suffixes": ["UseCase.kt", "ViewModel.kt"],
+      "guard_call_regex": "\\b((?:block|hold|shouldBlock|shouldHold)[A-Za-z0-9_]*)\\s*\\(",
+      "min_files": 3,
+      "severity": "ERROR",
+      "message": "Guard `{guard}(...)` is scattered across {count} caller files ({files}). Consolidate into a single coordinator choke point."
+    }
+  ]
+}

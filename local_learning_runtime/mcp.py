@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict
 
+from .capabilities import any_workspace_has_capability
 from .core import Store, RuntimeErrorBase, canonical, require
 from .learning import search, status, run_registered
 from .discovery import discover
@@ -18,7 +19,7 @@ from .porting import submit_porting_plan
 from .structural_gates import audit_diff
 from . import __version__
 
-TOOLS = [
+CORE_TOOLS = [
     {"name": "local_learning_maintenance",
      "description": "Explain aging evidence, observed usage and maintenance priorities. "
                     "Read-only recommendations; never runs App tests, deletes data or starts learning.",
@@ -87,49 +88,6 @@ TOOLS = [
      "description": "Explain task capture, validation, publication and missing evidence.",
      "inputSchema": {"type": "object", "properties": {"task_run": {"type": "string"}},
                      "additionalProperties": False}},
-    {"name": "local_learning_porting_plan",
-     "description": "Mandatory gate before editing production code on cross-platform alignment tasks (iOS/Web -> Android). "
-                    "Verifies that black_box_behaviors contain zero foreign source leaks, that each local_precedents file "
-                    "exists in the target workspace and was already read with `view`, and that stack_plan separates "
-                    "`prerequisite` ChangeGate branches from `feature` UX branches.",
-     "inputSchema": {"type": "object", "properties": {
-         "cwd": {"type": "string"},
-         "session": {"type": "string"},
-         "platform": {"type": "string", "enum": ["android", "ios"]},
-         "black_box_behaviors": {
-             "type": "array", "minItems": 1, "maxItems": 24,
-             "items": {"type": "object", "properties": {
-                 "trigger": {"type": "string"},
-                 "expected_behavior": {"type": "string"},
-                 "protocol_fields": {"type": "string"}},
-                 "required": ["trigger", "expected_behavior"], "additionalProperties": False}},
-         "local_precedents": {
-             "type": "array", "minItems": 1, "maxItems": 16,
-             "items": {"type": "object", "properties": {
-                 "capability": {"type": "string"},
-                 "path": {"type": "string"},
-                 "notes": {"type": "string"}},
-                 "required": ["capability", "path"], "additionalProperties": False}},
-         "stack_plan": {
-             "type": "array", "minItems": 1, "maxItems": 8,
-             "items": {"type": "object", "properties": {
-                 "concern": {"type": "string"},
-                 "kind": {"type": "string", "enum": ["prerequisite", "feature"]},
-                 "branch": {"type": "string"},
-                 "gate": {"type": "string"}},
-                 "required": ["concern", "kind", "branch", "gate"], "additionalProperties": False}}},
-         "required": ["cwd", "session", "black_box_behaviors", "local_precedents", "stack_plan"],
-         "additionalProperties": False}},
-    {"name": "local_learning_audit_diff",
-     "description": "Run zero-model deterministic structural gates over git diff and modified files before committing, "
-                    "pushing, or opening/updating a PR: checks single_gate_owner, composite_eligibility_bypass, "
-                    "state_reset_completeness, layer_purity_and_choke_point, and pr_scope_and_stack_split.",
-     "inputSchema": {"type": "object", "properties": {
-         "cwd": {"type": "string"},
-         "session": {"type": "string"},
-         "base_ref": {"type": "string"},
-         "platform": {"type": "string", "enum": ["android", "ios"]}},
-         "required": ["cwd"], "additionalProperties": False}},
     {"name": "local_learning_ask_choice",
      "description": "Send an interactive Adaptive Card with multiple-choice radio buttons and a "
                     "free-text reply box to the user's Microsoft Teams Workflows private chat, and "
@@ -146,6 +104,67 @@ TOOLS = [
          "required": ["question", "options", "session"], "additionalProperties": False}}
 ]
 
+CAPABILITY_TOOLS = {
+    "cross-platform-porting": [
+        {"name": "local_learning_porting_plan",
+         "description": "Optional workspace capability ('cross-platform-porting'): register a black-box "
+                        "cross-platform porting plan before editing target-platform production code. "
+                        "Verifies zero foreign source leaks in black_box_behaviors, confirms each "
+                        "local_precedents file was read with `view`, and validates split prerequisite vs "
+                        "feature branches in stack_plan.",
+         "inputSchema": {"type": "object", "properties": {
+             "cwd": {"type": "string"},
+             "session": {"type": "string"},
+             "platform": {"type": "string", "enum": ["android", "ios", "generic"]},
+             "black_box_behaviors": {
+                 "type": "array", "minItems": 1, "maxItems": 24,
+                 "items": {"type": "object", "properties": {
+                     "trigger": {"type": "string"},
+                     "expected_behavior": {"type": "string"},
+                     "protocol_fields": {"type": "string"}},
+                     "required": ["trigger", "expected_behavior"], "additionalProperties": False}},
+             "local_precedents": {
+                 "type": "array", "minItems": 1, "maxItems": 16,
+                 "items": {"type": "object", "properties": {
+                     "capability": {"type": "string"},
+                     "path": {"type": "string"},
+                     "notes": {"type": "string"}},
+                     "required": ["capability", "path"], "additionalProperties": False}},
+             "stack_plan": {
+                 "type": "array", "minItems": 1, "maxItems": 8,
+                 "items": {"type": "object", "properties": {
+                     "concern": {"type": "string"},
+                     "kind": {"type": "string", "enum": ["prerequisite", "feature"]},
+                     "branch": {"type": "string"},
+                     "gate": {"type": "string"}},
+                     "required": ["concern", "kind", "branch", "gate"], "additionalProperties": False}}},
+             "required": ["cwd", "session", "black_box_behaviors", "local_precedents", "stack_plan"],
+             "additionalProperties": False}},
+    ],
+    "structural-diff-gates": [
+        {"name": "local_learning_audit_diff",
+         "description": "Optional workspace capability ('structural-diff-gates'): run zero-model "
+                        "deterministic structural checks configured for the target workspace over "
+                        "git diff and modified files before committing, pushing, or opening a PR.",
+         "inputSchema": {"type": "object", "properties": {
+             "cwd": {"type": "string"},
+             "session": {"type": "string"},
+             "base_ref": {"type": "string"},
+             "platform": {"type": "string", "enum": ["android", "ios", "generic"]}},
+             "required": ["cwd"], "additionalProperties": False}},
+    ],
+}
+
+TOOLS = CORE_TOOLS + [tool for group in CAPABILITY_TOOLS.values() for tool in group]
+
+
+def visible_tools(store: Store) -> list:
+    tools = list(CORE_TOOLS)
+    for cap_id, cap_tools in CAPABILITY_TOOLS.items():
+        if any_workspace_has_capability(store, cap_id):
+            tools.extend(cap_tools)
+    return tools
+
 
 def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
     method = message.get("method")
@@ -156,7 +175,7 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
     if method == "ping":
         return {}
     if method == "tools/list":
-        return {"tools": TOOLS}
+        return {"tools": visible_tools(store)}
     if method == "tools/call":
         params = message["params"]
         args = params.get("arguments", {})

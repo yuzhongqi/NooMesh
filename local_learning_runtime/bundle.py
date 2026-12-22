@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from .capabilities import (CAPABILITY_CATALOG, enabled_capability_ids,
+                           is_capability_enabled, record_capability_hint)
 from .core import (MAX_EVIDENCE_BYTES, RuntimeErrorBase, SHA256, Store, canonical,
                    check_evidence, conditions as validate_conditions, digest, file_digest,
                    identifier, now, object_fields, require, validate_anchor, verify_anchor)
@@ -356,7 +358,8 @@ def export_bundle(store: Store, workspace: Optional[str] = None,
     for sha, blob_bytes in sorted(evidence_blobs.items()):
         files_payload[f"evidence/{sha}.blob"] = blob_bytes
 
-    manifest = {
+    recommended_caps = enabled_capability_ids(store, ws, check_federated=True)
+    manifest: Dict[str, Any] = {
         "schema": BUNDLE_SCHEMA,
         "format_version": 1,
         "workspace": ws,
@@ -374,6 +377,8 @@ def export_bundle(store: Store, workspace: Optional[str] = None,
         },
         "files": {name: digest(raw) for name, raw in sorted(files_payload.items())},
     }
+    if recommended_caps:
+        manifest["recommended_capabilities"] = recommended_caps
     files_payload["manifest.json"] = canonical(manifest).encode("utf-8")
     _write_deterministic_tar_gz(out_path, files_payload)
 
@@ -402,8 +407,14 @@ def _load_and_verify_bundle_archive(bundle_path: Path) -> Tuple[Dict[str, Any], 
         manifest,
         {"schema", "format_version", "workspace", "platform", "origin_machine",
          "exported_at", "counts", "files"},
-        {"include_runtime_claims"},
+        {"include_runtime_claims", "recommended_capabilities"},
     )
+    if "recommended_capabilities" in manifest:
+        rec_caps = manifest["recommended_capabilities"]
+        require(isinstance(rec_caps, list) and len(rec_caps) <= 16,
+                "Manifest recommended_capabilities must be a list of at most 16 IDs")
+        for cap_id in rec_caps:
+            identifier(cap_id, "Recommended capability")
     require(manifest["schema"] == BUNDLE_SCHEMA and manifest["format_version"] == 1,
             "Unsupported .noomesh bundle schema or format version")
     require(manifest["platform"] in ("android", "ios", "generic"), "Invalid bundle platform")
@@ -424,11 +435,21 @@ def inspect_bundle(bundle_path: Path) -> Dict[str, Any]:
     memos = json.loads(members["doctrine/memos.json"].decode("utf-8"))
     claims = json.loads(members["doctrine/claims.json"].decode("utf-8"))
     solutions = json.loads(members["doctrine/solutions.json"].decode("utf-8"))
+    rec_meta = [
+        {
+            "id": cid,
+            "name": CAPABILITY_CATALOG[cid]["name"] if cid in CAPABILITY_CATALOG else cid,
+            "title_zh": CAPABILITY_CATALOG[cid]["title_zh"] if cid in CAPABILITY_CATALOG else cid,
+            "known": cid in CAPABILITY_CATALOG,
+        }
+        for cid in manifest.get("recommended_capabilities", [])
+    ]
     return {
         "status": "BUNDLE_VALID",
         "bundle_path": str(bundle_path.expanduser().resolve()),
         "bundle_sha256": file_digest(bundle_path.expanduser().resolve()),
         "manifest": manifest,
+        "recommended_capabilities": rec_meta,
         "titles": {
             "memos": [{"id": m["id"], "title": m["human_layer"]["title"]} for m in memos],
             "claims": [{"id": c["id"], "title": c["human_layer"]["title"]} for c in claims],
@@ -989,11 +1010,38 @@ def import_bundle(store: Store, bundle_path: Path,
         # Invalidate cached derived context views so next query reflects imported doctrine immediately
         store.db.execute("DELETE FROM context_views")
 
+    # 5) Record non-executing recommendations for optional workspace capabilities (never auto-enabled)
+    recommended_out: List[Dict[str, Any]] = []
+    for cap_id in manifest.get("recommended_capabilities", []):
+        if cap_id not in CAPABILITY_CATALOG:
+            continue
+        meta = CAPABILITY_CATALOG[cap_id]
+        already_enabled = is_capability_enabled(store, ws, cap_id, check_federated=True)
+        hint_status = "ALREADY_ENABLED"
+        if not already_enabled:
+            hint_res = record_capability_hint(
+                store,
+                ws,
+                cap_id,
+                source="bundle",
+                reason=f"导入自 {origin_machine} 的 .noomesh 团队包建议开启「{meta['title_zh']}」",
+                evidence={"origin_machine": origin_machine, "bundle_workspace": manifest["workspace"]},
+            )
+            hint_status = str(hint_res.get("status", "PENDING"))
+        recommended_out.append({
+            "id": cap_id,
+            "name": meta["name"],
+            "title_zh": meta["title_zh"],
+            "already_enabled": already_enabled,
+            "hint_status": hint_status,
+        })
+
     return {
         "status": "BUNDLE_IMPORTED",
         "workspace": ws,
         "origin_machine": origin_machine,
         "counts": counts,
         "themes_merged": themes_merged,
+        "recommended_capabilities": recommended_out,
         "items": item_reports,
     }

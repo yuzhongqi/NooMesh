@@ -113,6 +113,60 @@ def infer_repo_platform(root: Path) -> Tuple[str, str]:
     return ("generic", "default")
 
 
+def detect_multiplatform_signals(
+    root: Path,
+    platform: Optional[str] = None,
+    existing_platforms: Sequence[str] = (),
+) -> List[Dict[str, str]]:
+    """Return objective capability recommendations ONLY when multi-platform repo structure is present."""
+    resolved = root.expanduser().resolve()
+    inferred_plat = platform or infer_repo_platform(resolved)[0]
+    found_plats: set = set()
+    if inferred_plat in ("android", "ios"):
+        found_plats.add(inferred_plat)
+
+    probe_dirs: List[Path] = [resolved]
+    git_top = _git_toplevel(resolved)
+    if git_top is not None and git_top != resolved:
+        probe_dirs.append(git_top)
+    # Handle nested mobile roots like <app>/android/JavaKotlin -> inspect <app>/
+    cur = resolved
+    for _ in range(2):
+        if cur.name.lower() in ("android", "ios", "javakotlin", "java", "kotlin", "swift"):
+            if cur.parent != cur and cur.parent not in probe_dirs:
+                probe_dirs.append(cur.parent)
+            cur = cur.parent
+        else:
+            break
+
+    for base in probe_dirs:
+        if not base.is_dir():
+            continue
+        if (base / "android").is_dir():
+            found_plats.add("android")
+        if (base / "ios").is_dir():
+            found_plats.add("ios")
+        if (base / "web").is_dir():
+            found_plats.add("web")
+
+    reg_mobile = (set(existing_platforms) | ({inferred_plat} if inferred_plat in ("android", "ios") else set())) & {
+        "android", "ios",
+    }
+    if len(found_plats) >= 2:
+        ordered = ", ".join(sorted(found_plats))
+        return [{
+            "capability": "cross-platform-porting",
+            "reason": f"Detected multi-platform layout ({ordered})",
+        }]
+    if len(reg_mobile) >= 2:
+        ordered = ", ".join(sorted(reg_mobile))
+        return [{
+            "capability": "cross-platform-porting",
+            "reason": f"Multiple mobile platforms registered ({ordered})",
+        }]
+    return []
+
+
 def suggest_workspace_id(root: Path, platform: str) -> str:
     require(platform in ("android", "ios", "generic"), "Platform must be android, ios or generic")
     raw = root.expanduser().resolve().name.lower()
@@ -229,10 +283,15 @@ def discover_workspace_candidates(store: Store, cwd: Optional[Path] = None,
                 if (grandchild / ".git").exists():
                     _add_candidate(grandchild, is_current=(cwd_git == grandchild.resolve()))
 
+    existing_plats = [row["platform"] for row in registered_rows]
     candidates_out: List[Dict[str, Any]] = []
     for cand_root, is_current in candidate_roots:
         platform, reason = infer_repo_platform(cand_root)
         reg_id = registered_by_root.get(str(cand_root))
+        suggested_caps = (
+            [] if _is_noomesh_checkout(cand_root)
+            else detect_multiplatform_signals(cand_root, platform=platform, existing_platforms=existing_plats)
+        )
         candidates_out.append({
             "root": str(cand_root),
             "suggested_workspace": reg_id or suggest_workspace_id(cand_root, platform),
@@ -242,6 +301,7 @@ def discover_workspace_candidates(store: Store, cwd: Optional[Path] = None,
             "registered_workspace": reg_id,
             "is_current_cwd": is_current,
             "is_noomesh_self": _is_noomesh_checkout(cand_root),
+            "suggested_capabilities": suggested_caps,
         })
 
     return {

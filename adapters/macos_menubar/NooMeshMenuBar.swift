@@ -105,6 +105,24 @@ struct TotalsSnapshot: Decodable, Equatable {
     let active_sessions: Int
 }
 
+struct WorkspaceCapabilityItem: Decodable, Identifiable, Equatable {
+    let id: String
+    let title_zh: String
+    let summary_zh: String
+    let enabled: Bool
+    let inherited_from_federated: Bool?
+}
+
+struct CapabilityHintItem: Decodable, Identifiable, Equatable {
+    let workspace: String
+    let capability: String
+    let title_zh: String
+    let summary_zh: String
+    let source: String
+    let reason: String
+    var id: String { "\(workspace):\(capability)" }
+}
+
 struct WorkspaceSummaryItem: Decodable, Identifiable, Equatable {
     let id: String
     let root: String
@@ -117,6 +135,7 @@ struct WorkspaceSummaryItem: Decodable, Identifiable, Equatable {
     let solutions: Int
     let total_knowledge: Int
     let open_sessions: Int
+    let capabilities: [WorkspaceCapabilityItem]?
 }
 
 struct GasGaugeSnapshot: Decodable, Equatable {
@@ -218,6 +237,7 @@ struct MenuBarSnapshot: Decodable, Equatable {
     let host: HostStatusSnapshot
     let totals: TotalsSnapshot
     let workspaces: [WorkspaceSummaryItem]?
+    let capability_hints: [CapabilityHintItem]?
     let gas_gauge: GasGaugeSnapshot
     let time_gauge: TimeGaugeSnapshot?
     let investigation_time: InvestigationSummary?
@@ -241,7 +261,8 @@ struct MenuBarSnapshot: Decodable, Equatable {
                 claims: 0,
                 solutions: 0,
                 total_knowledge: 0,
-                open_sessions: 0
+                open_sessions: 0,
+                capabilities: nil
             )
         }
     }
@@ -255,6 +276,7 @@ struct MenuBarSnapshot: Decodable, Equatable {
             && host == other.host
             && totals == other.totals
             && workspaces == other.workspaces
+            && capability_hints == other.capability_hints
             && gas_gauge == other.gas_gauge
             && time_gauge == other.time_gauge
             && investigation_time == other.investigation_time
@@ -560,11 +582,18 @@ struct BundleImportCounts: Decodable {
     let inherited_acquisition_tokens: Int
 }
 
+struct BundleRecommendedCapability: Decodable {
+    let id: String
+    let title_zh: String
+    let already_enabled: Bool
+}
+
 struct BundleImportResponse: Decodable {
     let status: String
     let workspace: String
     let origin_machine: String
     let counts: BundleImportCounts
+    let recommended_capabilities: [BundleRecommendedCapability]?
 }
 
 struct MenuBarUpdateResponse: Decodable {
@@ -1039,11 +1068,54 @@ final class DashboardViewModel: ObservableObject {
                     if c.branch_mismatch > 0 { parts.append("\(c.branch_mismatch) 跨分支休眠") }
                     if c.conflicts > 0 { parts.append("\(c.conflicts) 待裁决") }
                     if added == 0 && c.noop > 0 { parts = ["已是最新（\(c.noop) 条一致）"] }
+                    let pendingRecs = (imp.recommended_capabilities ?? []).filter { !$0.already_enabled }
+                    if !pendingRecs.isEmpty {
+                        parts.append("含 \(pendingRecs.count) 项可选能力建议（见工作区）")
+                    }
                     self.showTemporaryToast("导入完成：" + parts.joined(separator: " · "))
                     self.refreshDashboardAndList()
                 } else {
                     self.showTemporaryToast("导入失败：请确认本机已注册对应工作区")
                 }
+            }
+        }
+    }
+
+    func toggleWorkspaceCapability(workspace: String, capability: String, titleZh: String, enable: Bool) {
+        guard !isBusyAction else { return }
+        isBusyAction = true
+        let localCLI = cli
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let args: [String] = enable
+                ? ["capability-enable", capability, "--workspace", workspace, "--source", "hud", "--approve"]
+                : ["capability-disable", capability, "--workspace", workspace, "--approve"]
+            let ok = localCLI.executeJSON(args) != nil
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isBusyAction = false
+                self.showTemporaryToast(
+                    ok
+                        ? (enable ? "已为 \(workspace) 启用「\(titleZh)」" : "已为 \(workspace) 关闭「\(titleZh)」")
+                        : "更新可选能力失败"
+                )
+                self.refreshDashboardAndList()
+            }
+        }
+    }
+
+    func dismissCapabilityHint(workspace: String, capability: String, titleZh: String) {
+        guard !isBusyAction else { return }
+        isBusyAction = true
+        let localCLI = cli
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let ok = localCLI.executeJSON([
+                "capability-dismiss", capability, "--workspace", workspace, "--approve"
+            ]) != nil
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isBusyAction = false
+                self.showTemporaryToast(ok ? "已忽略「\(titleZh)」建议，后续不再提示" : "忽略建议失败")
+                self.refreshDashboardAndList()
             }
         }
     }
@@ -4258,6 +4330,7 @@ struct WorkspaceListView: View {
 
     var body: some View {
         let workspaces = vm.snapshot?.resolvedWorkspaces ?? []
+        let hints = vm.snapshot?.capability_hints ?? []
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -4274,6 +4347,58 @@ struct WorkspaceListView: View {
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 8.5) {
+                    if !hints.isEmpty {
+                        VStack(alignment: .leading, spacing: 6.5) {
+                            ForEach(hints) { hint in
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "sparkles")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundColor(Color(nsColor: .systemOrange))
+                                        Text("可选能力建议 · \(hint.title_zh)")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundColor(GlassPalette.primaryLabel)
+                                        Spacer()
+                                        Text(hint.workspace)
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .foregroundColor(GlassPalette.tertiaryLabel)
+                                            .lineLimit(1)
+                                    }
+                                    Text(hint.reason)
+                                        .font(.system(size: 10))
+                                        .foregroundColor(GlassPalette.secondaryLabel)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    HStack(spacing: 8) {
+                                        Button("启用") {
+                                            vm.toggleWorkspaceCapability(
+                                                workspace: hint.workspace,
+                                                capability: hint.capability,
+                                                titleZh: hint.title_zh,
+                                                enable: true
+                                            )
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.mini)
+                                        .disabled(vm.isBusyAction)
+
+                                        Button("不再提示") {
+                                            vm.dismissCapabilityHint(
+                                                workspace: hint.workspace,
+                                                capability: hint.capability,
+                                                titleZh: hint.title_zh
+                                            )
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                        .disabled(vm.isBusyAction)
+                                    }
+                                }
+                                .padding(10)
+                                .liquidDroplet(cornerRadius: 12, emphasized: false, activeRim: false)
+                            }
+                        }
+                    }
+
                     if workspaces.isEmpty {
                         VStack(spacing: 7) {
                             Image(systemName: "folder.badge.plus")
@@ -4437,6 +4562,53 @@ struct WorkspaceListView: View {
                         ? Color(nsColor: .systemOrange)
                         : (item.authorized ? GlassPalette.onlineDot : GlassPalette.tertiaryLabel)
                 )
+            }
+
+            if let caps = item.capabilities, !caps.isEmpty {
+                HStack(spacing: 6) {
+                    Text("可选能力")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundColor(GlassPalette.tertiaryLabel)
+                    ForEach(caps) { cap in
+                        Button(action: {
+                            vm.toggleWorkspaceCapability(
+                                workspace: item.id,
+                                capability: cap.id,
+                                titleZh: cap.title_zh,
+                                enable: !cap.enabled
+                            )
+                        }) {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: cap.enabled ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundColor(
+                                        cap.enabled ? GlassPalette.onlineDot : GlassPalette.tertiaryLabel
+                                    )
+                                Text(cap.title_zh)
+                                    .font(.system(size: 9.5, weight: cap.enabled ? .semibold : .regular))
+                                    .foregroundColor(
+                                        cap.enabled ? GlassPalette.primaryLabel : GlassPalette.secondaryLabel
+                                    )
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(GlassPalette.microCapsuleFill(colorScheme)))
+                            .overlay(
+                                Capsule().strokeBorder(
+                                    cap.enabled
+                                        ? GlassPalette.onlineDot.opacity(0.45)
+                                        : GlassPalette.tertiaryLabel.opacity(0.25),
+                                    lineWidth: 0.6
+                                )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vm.isBusyAction)
+                        .help(cap.summary_zh + (cap.enabled ? "（点击关闭）" : "（点击启用）"))
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, 1)
             }
         }
         .padding(11.5)
@@ -4682,7 +4854,9 @@ struct DashboardPopoverView: View {
                         symbol: isWorkspacePillDropTargeted
                             ? "folder.fill.badge.plus"
                             : (hasWorkspaces ? "folder.fill" : "folder.badge.plus"),
-                        dotColor: nil,
+                        dotColor: (vm.snapshot?.capability_hints?.isEmpty == false)
+                            ? Color(nsColor: .systemOrange)
+                            : nil,
                         label: wsLabel,
                         symbolColor: hasWorkspaces ? WorkspaceListView.litFolderColor : nil,
                         symbolGlow: hasWorkspaces,
