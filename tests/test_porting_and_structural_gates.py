@@ -793,6 +793,100 @@ class CapabilitiesPortingAndGatesTests(unittest.TestCase):
         self.assertTrue(_path_in_boundaries("c:/users/dev/monorepo/sdk/ios/Billing.swift", boundaries))
         self.assertFalse(_path_in_boundaries("C:/Users/Dev/other-tool/MenuBar.swift", boundaries))
 
+    def test_9_porting_intent_regressions_english_web_alias_and_dual_platform_registered(self):
+        custom_cfg = {
+            "reference_platforms": ["ios", "web"],
+            "foreign_path_patterns": ["webapp/"],
+            "gate_label": "TeamChangeGate",
+            "require_explicit_porting_intent": True,
+        }
+        enable_capability(
+            self.store, "hostapp/android", "cross-platform-porting", config=custom_cfg, approve=True
+        )
+        # (a) Natural English with object between "Port" and "from iOS to Android"
+        out_en = hook(
+            self.store,
+            "copilot",
+            "userPromptSubmitted",
+            {
+                "sessionId": "reg-en",
+                "cwd": str(self.mono),
+                "prompt": "Port the billing banner behavior from iOS to Android",
+                "timestamp": 1,
+            },
+        )
+        doc_en = json.loads(out_en["additionalContext"])
+        self.assertEqual(doc_en["schema"], "llr.porting_gate.v1")
+        self.assertEqual(doc_en["reference_platforms"], ["ios"])
+
+        # (b) Single-platform reference without PR number ("参考 iOS 的计费弹窗逻辑")
+        out_ref = hook(
+            self.store,
+            "copilot",
+            "userPromptSubmitted",
+            {
+                "sessionId": "reg-ref-only",
+                "cwd": str(self.mono),
+                "prompt": "参考 iOS 的计费弹窗逻辑",
+                "timestamp": 2,
+            },
+        )
+        doc_ref = json.loads(out_ref["additionalContext"])
+        self.assertEqual(doc_ref["schema"], "llr.porting_gate.v1")
+        self.assertEqual(doc_ref["reference_platforms"], ["ios"])
+
+        # (c) Configured custom web token on a requires_platform=1 alias cold start
+        out_web = hook(
+            self.store,
+            "copilot",
+            "userPromptSubmitted",
+            {
+                "sessionId": "reg-web-alias",
+                "cwd": str(self.mono),
+                "prompt": "参考 webapp 的计费弹窗逻辑",
+                "timestamp": 3,
+            },
+        )
+        doc_web = json.loads(out_web["additionalContext"])
+        self.assertEqual(doc_web["schema"], "llr.porting_gate.v1")
+        self.assertEqual(doc_web["reference_platforms"], ["web"])
+        self.assertIn("TeamChangeGate", json.dumps(doc_web))
+
+        # (d) Casual mention of iOS without porting/reference cue must NOT trigger
+        out_casual = hook(
+            self.store,
+            "copilot",
+            "userPromptSubmitted",
+            {
+                "sessionId": "reg-casual",
+                "cwd": str(self.mono),
+                "prompt": "之前 iOS 同学提过这个需求，我们先看下 Android 单测为什么挂了",
+                "timestamp": 4,
+            },
+        )
+        self.assertNotIn("llr.porting_gate.v1", json.dumps(out_casual))
+
+        # (e) Dual-platform registered developer running inside Android checkout on Turn 1
+        ios_dir = self.root / "ios-app"
+        ios_dir.mkdir()
+        self.store.register("iosapp/ios", ios_dir, "ios")
+        authorize(self.store, ["iosapp/ios"], True)
+        out_dual = hook(
+            self.store,
+            "copilot",
+            "userPromptSubmitted",
+            {
+                "sessionId": "reg-dual-cwd",
+                "cwd": str(self.app_root),
+                "prompt": "参考 iOS PR 9981 的弹窗逻辑",
+                "timestamp": 5,
+            },
+        )
+        doc_dual = json.loads(out_dual["additionalContext"])
+        self.assertEqual(doc_dual["schema"], "llr.porting_gate.v1")
+        self.assertEqual(doc_dual["workspace"], "hostapp/android")
+        self.assertEqual(doc_dual["reference_platforms"], ["ios"])
+
 
 if __name__ == "__main__":
     unittest.main()

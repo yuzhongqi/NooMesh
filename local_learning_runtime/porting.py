@@ -17,35 +17,22 @@ _ANDROID_RE = re.compile(r"(?<![a-z0-9_])android(?![a-z0-9_])|安卓", re.I)
 _IOS_RE = re.compile(r"(?<![a-z0-9_])ios(?![a-z0-9_])|苹果|\.swift\b", re.I)
 _WEB_RE = re.compile(r"(?<![a-z0-9_])web(?![a-z0-9_])|网页端|web\s*端", re.I)
 
-_REF_CUE_PATTERNS = {
-    "ios": re.compile(
-        r"(?:看|参考|对比|对照|对齐|移植|复刻|借鉴|搬|port\s+from|align\s+with|match|compare\s+with|follow)"
-        r"[^。\n]{0,36}?(?:ios|苹果)",
-        re.I,
-    ),
-    "web": re.compile(
-        r"(?:看|参考|对比|对照|对齐|移植|复刻|借鉴|搬|port\s+from|align\s+with|match|compare\s+with|follow)"
-        r"[^。\n]{0,36}?(?:web|网页)",
-        re.I,
-    ),
-    "android": re.compile(
-        r"(?:看|参考|对比|对照|对齐|移植|复刻|借鉴|搬|port\s+from|align\s+with|match|compare\s+with|follow)"
-        r"[^。\n]{0,36}?(?:android|安卓)",
-        re.I,
-    ),
-}
+_REF_VERB_PREFIX = (
+    r"(?:看|参考|对比|对照|对齐|移植|复刻|借鉴|搬|"
+    r"(?:port|align|replicate|migrate|bring|mirror|follow|match|compare|reference)\b)"
+)
 
 _TARGET_CUE_PATTERNS = {
     "android": re.compile(
         r"(?:android|安卓)\s*(?:这边|端|侧|上|实现|架构|代码|对齐|需要|还需|风格)"
         r"|(?:保持|符合|按照|采用|搬到|迁移到|写到|落地到)\s*(?:android|安卓)"
-        r"|(?:implement|replicate|port|land|bring|build)[^.\n]{0,36}?\b(?:on|to|in)\s+android\b",
+        r"|(?:implement|replicate|port|land|bring|build|align|migrate)[^.\n]{0,80}?\b(?:on|to|in)\s+android\b",
         re.I,
     ),
     "ios": re.compile(
         r"(?:ios|苹果)\s*(?:这边|端|侧|上|实现|架构|代码|对齐|需要|还需|风格)"
         r"|(?:保持|符合|按照|采用|搬到|迁移到|写到|落地到)\s*(?:ios|苹果)"
-        r"|(?:implement|replicate|port|land|bring|build)[^.\n]{0,36}?\b(?:on|to|in)\s+ios\b",
+        r"|(?:implement|replicate|port|land|bring|build|align|migrate)[^.\n]{0,80}?\b(?:on|to|in)\s+ios\b",
         re.I,
     ),
 }
@@ -112,6 +99,42 @@ def _compile_extra_ref_patterns(config: Optional[Dict[str, Any]]) -> List[str]:
     return [str(p).strip().lower() for p in raw if isinstance(p, str) and p.strip()]
 
 
+def _extra_web_tokens(config: Optional[Dict[str, Any]]) -> List[str]:
+    cfg = config if isinstance(config, dict) else {}
+    cfg_refs = set(cfg.get("reference_platforms") or ())
+    if "web" not in cfg_refs:
+        return []
+    out: List[str] = []
+    for pat in _compile_extra_ref_patterns(cfg):
+        tok = pat.strip("/")
+        if tok and "ios" not in tok and "android" not in tok and tok not in out:
+            out.append(tok)
+    return out
+
+
+def _matches_ref_cue(query: str, platform: str, web_tokens: Sequence[str] = ()) -> bool:
+    if platform == "ios":
+        plat_alt = r"(?:ios|苹果)"
+    elif platform == "android":
+        plat_alt = r"(?:android|安卓)"
+    elif platform == "web":
+        extra_alt = "|".join(re.escape(t) for t in web_tokens)
+        plat_alt = f"(?:web|网页|{extra_alt})" if extra_alt else r"(?:web|网页)"
+    else:
+        return False
+    # Direct Chinese/English cue (e.g. "参考 iOS ...", "对齐 1JS ...", "align with web")
+    direct = re.compile(rf"{_REF_VERB_PREFIX}[^。\n]{{0,48}}?{plat_alt}(?![a-z0-9_])", re.I)
+    if direct.search(query):
+        return True
+    # Natural English with object in between (e.g. "Port the billing banner behavior from iOS to Android")
+    english_from = re.compile(
+        rf"\b(?:port|align|replicate|migrate|bring|mirror|follow|match|compare|reference)\b"
+        rf"[^.\n]{{0,80}}?\b(?:from|with)\s+(?:the\s+)?{plat_alt}(?![a-z0-9_])",
+        re.I,
+    )
+    return bool(english_from.search(query))
+
+
 def infer_porting_intent(
     query: str,
     sticky_platform: Optional[str] = None,
@@ -136,27 +159,21 @@ def infer_porting_intent(
 
     cfg = config if isinstance(config, dict) else {}
     require_explicit = bool(cfg.get("require_explicit_porting_intent", True))
-    extra_patterns = _compile_extra_ref_patterns(cfg)
+    web_tokens = _extra_web_tokens(cfg)
 
-    cfg_refs = set(cfg.get("reference_platforms") or ())
     mentioned: Set[str] = set()
     if _ANDROID_RE.search(query):
         mentioned.add("android")
     if _IOS_RE.search(query):
         mentioned.add("ios")
-    if _WEB_RE.search(query) or (
-        "web" in cfg_refs
-        and any(
-            tok in query.lower()
-            for pat in extra_patterns
-            for tok in (pat.strip("/"),)
-            if tok and "ios" not in tok and "android" not in tok
-        )
+    if _WEB_RE.search(query) or any(
+        re.search(rf"(?<![a-z0-9_]){re.escape(tok)}(?![a-z0-9_])", query, re.I)
+        for tok in web_tokens
     ):
         mentioned.add("web")
 
     reg_mobile = set(registered_platforms or ()) & {"android", "ios"}
-    ref_hits = {plat for plat, pat in _REF_CUE_PATTERNS.items() if pat.search(query)}
+    ref_hits = {plat for plat in ("ios", "web", "android") if _matches_ref_cue(query, plat, web_tokens)}
     target_hits = {plat for plat, pat in _TARGET_CUE_PATTERNS.items() if pat.search(query)}
     has_actionable_verb = bool(_ACTIONABLE_PORT_VERB_RE.search(query))
 
@@ -180,20 +197,19 @@ def infer_porting_intent(
                 }
             return {"is_porting": False, "target_platform": None, "reference_platforms": []}
         if sticky_platform in ("android", "ios") and only != sticky_platform:
-            if only in ref_hits and (not require_explicit or has_actionable_verb):
+            if only in ref_hits:
                 return {
                     "is_porting": True,
                     "target_platform": sticky_platform,
                     "reference_platforms": [only],
                 }
         if reg_mobile and only not in reg_mobile and len(reg_mobile) == 1 and only in ref_hits:
-            if not require_explicit or has_actionable_verb:
-                target = next(iter(reg_mobile))
-                return {
-                    "is_porting": True,
-                    "target_platform": target,
-                    "reference_platforms": [only],
-                }
+            target = next(iter(reg_mobile))
+            return {
+                "is_porting": True,
+                "target_platform": target,
+                "reference_platforms": [only],
+            }
         return {
             "is_porting": False,
             "target_platform": only if only in ("android", "ios") else sticky_platform,

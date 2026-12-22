@@ -382,6 +382,45 @@ def _select_hook_guardrails(
     return envelope
 
 
+def _peek_cwd_porting_context(store: Store, cwd: Path) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Peek direct checkout platform & workspace porting config before platform-qualified discovery."""
+    resolved = cwd.expanduser().resolve()
+    direct_matches: List[Tuple[int, str, str]] = []
+    for row in store.db.execute("SELECT id, root, platform FROM workspaces"):
+        root_p = Path(row["root"]).expanduser().resolve()
+        try:
+            resolved.relative_to(root_p)
+            direct_matches.append((len(root_p.parts), row["id"], row["platform"]))
+        except ValueError:
+            continue
+    if direct_matches:
+        direct_matches.sort(key=lambda item: (-item[0], item[1]))
+        top_depth = direct_matches[0][0]
+        top_rows = [m for m in direct_matches if m[0] == top_depth]
+        if len(top_rows) == 1:
+            _, ws_id, plat = top_rows[0]
+            cfg = get_capability_config(store, ws_id, "cross-platform-porting", check_federated=True)
+            return (plat if plat in ("android", "ios") else None), cfg
+
+    alias_matches: List[Tuple[int, str]] = []
+    for row in store.db.execute("SELECT workspace, root FROM workspace_aliases"):
+        root_p = Path(row["root"]).expanduser().resolve()
+        try:
+            resolved.relative_to(root_p)
+            alias_matches.append((len(root_p.parts), row["workspace"]))
+        except ValueError:
+            continue
+    if alias_matches:
+        alias_matches.sort(key=lambda item: (-item[0], item[1]))
+        top_depth = alias_matches[0][0]
+        top_ws = [m[1] for m in alias_matches if m[0] == top_depth]
+        for ws_id in top_ws:
+            cfg = get_capability_config(store, ws_id, "cross-platform-porting", check_federated=True)
+            if cfg is not None:
+                return None, cfg
+    return None, None
+
+
 def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
          defer_codex_wait: bool = False) -> Dict[str, Any]:
     require(len(canonical(payload).encode()) <= 256_000, "Hook input exceeds 256000 bytes")
@@ -434,9 +473,15 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
     registered_plats = [
         r["platform"] for r in store.db.execute("SELECT DISTINCT platform FROM workspaces")
     ]
+    cwd_plat, pre_porting_cfg = (
+        _peek_cwd_porting_context(store, Path(cwd))
+        if (prompt_text.strip() and event in ("sessionStart", "subagentStart", "userPromptSubmitted"))
+        else (None, None)
+    )
+    effective_sticky_plat = sticky_plat or cwd_plat
     port_info = (
-        infer_porting_intent(prompt_text, sticky_platform=sticky_plat,
-                             registered_platforms=registered_plats)
+        infer_porting_intent(prompt_text, sticky_platform=effective_sticky_plat,
+                             registered_platforms=registered_plats, config=pre_porting_cfg)
         if (prompt_text.strip() and event in ("sessionStart", "subagentStart", "userPromptSubmitted"))
         else {"is_porting": False, "target_platform": None, "reference_platforms": []}
     )
@@ -492,7 +537,7 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
             and event in ("sessionStart", "subagentStart", "userPromptSubmitted")):
         port_info = infer_porting_intent(
             prompt_text,
-            sticky_platform=sticky_plat,
+            sticky_platform=effective_sticky_plat,
             registered_platforms=registered_plats,
             config=porting_cfg,
         )
