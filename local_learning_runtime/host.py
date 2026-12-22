@@ -268,6 +268,8 @@ class AgentServer(_BaseAgentServer):
 
     def server_close(self) -> None:
         self.stopping.set()
+        if hasattr(self, "worker") and self.worker.is_alive() and threading.current_thread() is not self.worker:
+            self.worker.join(timeout=3)
         super().server_close()
         path = self.socket_path
         if path.exists():
