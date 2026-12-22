@@ -786,6 +786,13 @@ class CapabilitiesPortingAndGatesTests(unittest.TestCase):
             raw_caps = json.loads(caps_file.read_text(encoding="utf-8"))
             self.assertNotIn("sdk/android", raw_caps.get("workspaces", {}))
 
+    def test_8_windows_drive_path_boundaries_are_isolated_and_case_insensitive(self):
+        from local_learning_runtime.porting import _path_in_boundaries
+
+        boundaries = ["C:/Users/Dev/Monorepo"]
+        self.assertTrue(_path_in_boundaries("c:/users/dev/monorepo/sdk/ios/Billing.swift", boundaries))
+        self.assertFalse(_path_in_boundaries("C:/Users/Dev/other-tool/MenuBar.swift", boundaries))
+
 
 if __name__ == "__main__":
     unittest.main()

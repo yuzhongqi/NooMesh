@@ -334,9 +334,16 @@ def _repo_boundaries(
     return roots
 
 
+_WIN_ABS_RE = re.compile(r"^[A-Za-z]:/")
+
+
+def _is_abs_norm_path(norm: str) -> bool:
+    return norm.startswith("/") or bool(_WIN_ABS_RE.match(norm))
+
+
 def _resolve_norm_path(raw: str) -> str:
     norm = normalize_track_path(raw)
-    if norm.startswith("/"):
+    if _is_abs_norm_path(norm):
         try:
             return normalize_track_path(str(Path(norm).expanduser().resolve()))
         except OSError:
@@ -345,14 +352,17 @@ def _resolve_norm_path(raw: str) -> str:
 
 
 def _path_in_boundaries(norm_path: str, boundaries: Sequence[str]) -> bool:
-    if not boundaries or not norm_path.startswith("/"):
+    if not boundaries or not _is_abs_norm_path(norm_path):
         return True
     resolved = _resolve_norm_path(norm_path)
-    return any(
-        cand == b or cand.startswith(b + "/")
-        for cand in (norm_path, resolved)
-        for b in boundaries
-    )
+    case_fold = bool(_WIN_ABS_RE.match(norm_path) or _WIN_ABS_RE.match(resolved))
+    for cand in (norm_path, resolved):
+        c_cmp = cand.lower() if case_fold else cand
+        for b in boundaries:
+            b_cmp = b.lower() if case_fold else b
+            if c_cmp == b_cmp or c_cmp.startswith(b_cmp + "/"):
+                return True
+    return False
 
 
 def is_foreign_reference_source(
@@ -418,12 +428,16 @@ def is_target_production_source(
         return False
     if low.endswith(("test.kt", "tests.kt", "test.swift", "tests.swift")):
         return False
-    if norm.startswith("/"):
+    if _is_abs_norm_path(norm):
         resolved_norm = _resolve_norm_path(norm)
+        case_fold = bool(_WIN_ABS_RE.match(norm) or _WIN_ABS_RE.match(resolved_norm))
         for root in workspace_roots:
             root_str = normalize_track_path(str(root.resolve()))
-            if norm.startswith(root_str + "/") or resolved_norm.startswith(root_str + "/"):
-                return True
+            r_cmp = root_str.lower() if case_fold else root_str
+            for cand in (norm, resolved_norm):
+                c_cmp = cand.lower() if case_fold else cand
+                if c_cmp.startswith(r_cmp + "/"):
+                    return True
         return False
     return "/src/main/" in low or "/sources/" in low or "/loc/" in low
 
