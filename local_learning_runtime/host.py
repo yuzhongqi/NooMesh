@@ -387,7 +387,7 @@ def stop_host(home: Path) -> Dict[str, Any]:
     pid: Optional[int] = None
     if pid_file.is_file():
         try:
-            pid = int(pid_file.read_text(encoding="utf-8").strip())
+            pid = int(pid_file.read_text(encoding="utf-8-sig").strip())
         except (OSError, ValueError):
             pid = None
     result = raw_call(resolved, {"method": "shutdown"})

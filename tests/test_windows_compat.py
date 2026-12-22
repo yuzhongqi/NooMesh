@@ -13,6 +13,7 @@ from unittest import mock
 from local_learning_runtime.clients import _is_llr_command
 from local_learning_runtime.core import RuntimeErrorBase, Store, canonical
 from local_learning_runtime.menubar import (
+    _read_pid,
     _windows_csc_reference_args,
     build_windows_tray_app,
     windows_tray_source_path,
@@ -62,6 +63,11 @@ class WindowsCompatTests(unittest.TestCase):
         self.assertIn("KnowledgeKindInfo", text)
         self.assertIn("menubar-update", text)
         self.assertIn("menubar-workspace-add", text)
+        self.assertIn("new UTF8Encoding(false)", text)
+
+        bom_pid = self.home / "bom.pid"
+        bom_pid.write_bytes(b"\xef\xbb\xbf11428\n")
+        self.assertEqual(_read_pid(bom_pid), 11428)
 
         fake_fx = self.root / "v4.0.30319"
         fake_wpf = fake_fx / "WPF"

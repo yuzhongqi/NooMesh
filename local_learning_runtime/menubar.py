@@ -53,7 +53,7 @@ def _read_pid(pid_file: Path) -> Optional[int]:
     if not pid_file.is_file():
         return None
     try:
-        val = int(pid_file.read_text(encoding="utf-8").strip())
+        val = int(pid_file.read_text(encoding="utf-8-sig").strip())
         return val if val > 1 else None
     except (OSError, ValueError):
         return None

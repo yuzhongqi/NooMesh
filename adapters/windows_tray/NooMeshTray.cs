@@ -2684,7 +2684,7 @@ namespace NooMeshTray
                 _lockStream = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
                 _lockStream.Lock(0, 1);
                 string pidPath = Path.Combine(homePath, "menubar.pid");
-                File.WriteAllText(pidPath, Process.GetCurrentProcess().Id.ToString(), Encoding.UTF8);
+                File.WriteAllText(pidPath, Process.GetCurrentProcess().Id.ToString(), new UTF8Encoding(false));
                 return true;
             }
             catch
