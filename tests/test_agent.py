@@ -586,10 +586,12 @@ class AgentTests(unittest.TestCase):
         self.assertFalse(doc_idle_only["client_mounted"])
         self.assertIsNotNone(doc_idle_only["client_mount_hint"])
 
-        # Once a real IDE client hook fires -> client_mounted flips True and hint clears
+        # Even a workspace-free sessionStart hook (recorded in live_sessions) flips client_mounted to True
+        unregistered_dir = self.root / "unregistered-repo"
+        unregistered_dir.mkdir()
         hook(self.store, "copilot", "sessionStart", {
             "sessionId": "sess-mounted-check",
-            "cwd": str(self.repo),
+            "cwd": str(unregistered_dir),
             "timestamp": 1,
         })
         doc_after = doctor(self.store)

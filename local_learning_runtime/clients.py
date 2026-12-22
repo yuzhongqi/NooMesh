@@ -1106,6 +1106,10 @@ def doctor(store: Store) -> Dict[str, Any]:
     mounted_row = store.db.execute(
         "SELECT 1 FROM client_receipts WHERE client != 'host-idle' AND event != 'autoDreamPass' LIMIT 1"
     ).fetchone()
+    if mounted_row is None:
+        mounted_row = store.db.execute(
+            "SELECT 1 FROM live_sessions WHERE client != 'host-idle' LIMIT 1"
+        ).fetchone()
     client_mounted = mounted_row is not None
     client_mount_hint = (
         None if client_mounted else
