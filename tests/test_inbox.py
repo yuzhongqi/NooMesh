@@ -122,6 +122,39 @@ class ProactiveInboxTests(unittest.TestCase):
         self.assertFalse(exec_res["isError"])
         self.assertIn("LOCAL_SOLVED", exec_res["content"][0]["text"])
 
+    def test_poll_proactive_inbox_handles_batch_over_5_and_isolates_poison_pill_messages(self):
+        register_live_session(self.store, "sess-app-1111", "copilot", str(self.repo_a), "Theme setup")
+        poll_proactive_inbox(self.store, messages_override=[{"id": "500"}])
+
+        # Batch of 10 messages with a malformed poison-pill body in the middle (#505)
+        batch = []
+        for idx in range(1, 11):
+            mid = str(500 + idx)
+            if idx == 5:
+                batch.append({
+                    "id": mid, "messageType": "message",
+                    "from": {"user": {"displayName": "User"}},
+                    "body": "not-a-dict-poison-pill",
+                })
+            else:
+                batch.append({
+                    "id": mid, "messageType": "message",
+                    "from": {"user": {"displayName": "User"}},
+                    "body": {"content": f"<p>task {idx}</p>"},
+                })
+
+        out = poll_proactive_inbox(self.store, messages_override=batch)
+        by_id = {item["message_id"]: item for item in out["processed"]}
+        self.assertEqual(by_id["505"]["action"], "ERROR_SKIPPED")
+        # All 9 valid messages (including #6..#10 after the poison pill) were queued cleanly!
+        queued = [item for item in out["processed"] if item["action"] == "QUEUED_TO_LIVE_SESSION"]
+        self.assertEqual(len(queued), 9)
+        self.assertEqual(out["last_message_id"], "510")
+
+        # Polling the same batch again does NOT replay or infinite-loop on poison-pill #505!
+        replay = poll_proactive_inbox(self.store, messages_override=batch)
+        self.assertEqual(replay["processed"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

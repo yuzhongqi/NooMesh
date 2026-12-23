@@ -19,7 +19,7 @@ from .core import RuntimeErrorBase, Store, canonical, digest, now, require
 from .gateway_transport import NoRedirect
 from .learning import privacy_key
 from .lifecycle import parsed
-from .platform_compat import detached_popen_kwargs
+from .platform_compat import detached_popen_kwargs, reap_detached_process, safe_chmod
 from .privacy import sanitize
 
 ALLOWED_WEBHOOK_SUFFIXES = (
@@ -203,7 +203,7 @@ def configure_teams_network(store: Store, allow_private_network: Optional[bool],
         data = {}
     data["teams_allow_private_network"] = bool(allow_private_network)
     policy_path.write_text(canonical(data), encoding="utf-8")
-    policy_path.chmod(0o600)
+    safe_chmod(policy_path, 0o600)
     return evaluate_teams_network_gate(store)
 
 
@@ -293,7 +293,7 @@ def configure_notifier(store: Store, approve: bool,
     }
     target = config_path(store)
     target.write_text(canonical(record), encoding="utf-8")
-    target.chmod(0o600)
+    safe_chmod(target, 0o600)
     return notifier_status(store)
 
 
@@ -493,6 +493,7 @@ def dispatch_background(home: Path, payload: Dict[str, Any]) -> None:
             proc.stdin.close()
         except OSError:
             pass
+    reap_detached_process(proc)
 
 
 def maybe_notify_turn_end(store: Store, client: str, session: str,

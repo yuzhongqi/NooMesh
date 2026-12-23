@@ -1,7 +1,11 @@
 name: Tests
 on:
   push:
+    branches: [main]
   pull_request:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -17,16 +21,21 @@ jobs:
             os: ubuntu-latest
           - python: "3.12"
             os: windows-latest
+          - python: "3.12"
+            os: macos-15-intel
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m unittest discover -s tests -v
+      - run: python -W error::ResourceWarning -m unittest discover -s tests -v
       - run: python -m examples.demo
       - run: python -m examples.agent_demo
       - run: python -m examples.lifecycle_demo --output "${{ runner.temp }}/llr-lifecycle"
       - if: runner.os == 'Windows'
         name: Compile native Windows Tray HUD with built-in .NET Framework csc.exe
         run: python -c "from pathlib import Path; from local_learning_runtime.menubar import build_windows_tray_app; exe = build_windows_tray_app(Path(r'${{ runner.temp }}') / 'llr-win-tray-check'); assert exe.is_file(), exe; print('Compiled:', exe)"
+      - if: runner.os == 'macOS'
+        name: Compile native macOS Menu Bar HUD with xcrun swiftc
+        run: python -c "from pathlib import Path; from local_learning_runtime.menubar import build_macos_menubar_app; app = build_macos_menubar_app(Path('${{ runner.temp }}') / 'llr-mac-menubar-check'); assert app.is_file(), app; print('Compiled:', app)"
       - run: python -m pip wheel . --no-deps --wheel-dir dist

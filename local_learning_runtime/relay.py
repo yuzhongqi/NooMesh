@@ -18,6 +18,7 @@ from .lifecycle import parsed
 from .notifier import (_acquire_flow_bearer_token, default_machine_name,
                        detect_user_presence, evaluate_teams_network_gate,
                        format_duration, validate_webhook_url)
+from .platform_compat import safe_chmod
 from .privacy import sanitize
 
 FLOW_API_HOST = "api.flow.microsoft.com"
@@ -55,7 +56,7 @@ def _cached_bearer_token(store: Store) -> str:
             "token": token,
             "expires_at": (clock + timedelta(minutes=25)).isoformat(),
         }), encoding="utf-8")
-        cache_file.chmod(0o600)
+        safe_chmod(cache_file, 0o600)
     except OSError:
         pass
     return token
@@ -116,7 +117,7 @@ def configure_relay(store: Store, approve: bool,
     }
     target = relay_config_path(store)
     target.write_text(canonical(record), encoding="utf-8")
-    target.chmod(0o600)
+    safe_chmod(target, 0o600)
     return relay_status(store)
 
 

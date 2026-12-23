@@ -13,6 +13,7 @@ from .core import (MAX_PACKET_BYTES, RuntimeErrorBase, Store, canonical, digest,
 from .learning import load_policy, privacy_key
 from .lifecycle import SOURCE_PROVENANCE_KINDS, assess, parsed, record as record_usage
 from .memos import verify_memo_spec
+from .platform_compat import safe_chmod
 from .privacy import sanitize
 
 
@@ -41,7 +42,7 @@ def _save_collectors_map(store: Store, mapping: Dict[str, List[Dict[str, Any]]])
             path.unlink()
         return
     path.write_text(canonical(clean), encoding="utf-8")
-    path.chmod(0o600)
+    safe_chmod(path, 0o600)
 
 
 def register_dream_collector(store: Store, workspace: str, name: str,

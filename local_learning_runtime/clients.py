@@ -17,6 +17,7 @@ from .learning import (LOW_SALIENCE_TERMS, begin_task, ingest, load_policy,
                        matching_theme_members, privacy_key, record_tool_trace,
                        relevance_score, search, status, tokenize)
 from .notifier import maybe_notify_turn_end, notifier_status
+from .platform_compat import safe_chmod
 from .porting import (EDIT_TOOLS, READ_TOOLS, build_porting_directive,
                       collect_workspace_precedents, get_porting_state,
                       infer_porting_intent, is_foreign_reference_source,
@@ -813,7 +814,7 @@ def install_copilot(store: Store, root: Path, profile: Path, approve: bool,
         require(previous_mcp is None or previous_mcp == entry, "Existing MCP adapter differs")
     mcp_config["mcpServers"]["local_learning"] = entry
     mcp_path.write_text(json.dumps(mcp_config, indent=2), encoding="utf-8")
-    mcp_path.chmod(0o600)
+    safe_chmod(mcp_path, 0o600)
     ext_template = root.resolve() / "adapters" / "teams-remote-extension.mjs"
     if not ext_template.is_file():
         fallback_ext = Path.home() / "Developer" / "NooMesh" / "adapters" / "teams-remote-extension.mjs"
@@ -831,6 +832,104 @@ def install_copilot(store: Store, root: Path, profile: Path, approve: bool,
             "notice": "Actual harness must load and invoke these hooks. Fully quit and reopen all VS Code windows (Reload Window alone does not restart the shared Agent Host daemon) or restart Copilot CLI."}
 
 
+def _parse_toml_string_array(raw_snippet: str) -> List[Any]:
+    """Parse a TOML assignment `notify = [...]` (single/multi-line, comments, single/double quotes)."""
+    try:
+        import tomllib  # Python 3.11+
+        parsed_doc = tomllib.loads(raw_snippet)
+        val = parsed_doc.get("notify")
+        require(isinstance(val, list), "Unsupported existing notify format")
+        return val
+    except ModuleNotFoundError:
+        pass
+    eq_idx = raw_snippet.find("=")
+    require(eq_idx >= 0, "Unsupported existing notify format")
+    body = raw_snippet[eq_idx + 1:].strip()
+    require(body.startswith("[") and body.endswith("]"), "Unsupported existing notify format")
+    inner = body[1:-1]
+    items: List[str] = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch in " \t\r\n,":
+            i += 1
+            continue
+        if ch == "#":
+            while i < n and inner[i] != "\n":
+                i += 1
+            continue
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if inner[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if inner[j] == '"':
+                    break
+                j += 1
+            require(j < n and inner[j] == '"', "Unterminated double-quoted string in notify")
+            items.append(json.loads(inner[i:j + 1]))
+            i = j + 1
+            continue
+        if ch == "'":
+            j = inner.find("'", i + 1)
+            require(j > i, "Unterminated single-quoted string in notify")
+            items.append(inner[i + 1:j])
+            i = j + 1
+            continue
+        raise RuntimeErrorBase("Unsupported existing notify format")
+    return items
+
+
+def _find_toml_notify_span(text: str) -> Optional[Tuple[int, int, List[Any]]]:
+    """Locate a top-level `notify = [...]` assignment (single or multi-line) before the first TOML section."""
+    first_section = re.search(r"(?m)^\s*\[", text)
+    search_end = first_section.start() if first_section else len(text)
+    head = text[:search_end]
+    m = re.search(r"(?m)^notify\s*=\s*\[", head)
+    if not m:
+        return None
+    start = m.start()
+    i = m.end() - 1  # points at opening '['
+    depth = 0
+    in_double = False
+    in_single = False
+    n = len(head)
+    while i < n:
+        ch = head[i]
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == "#":
+                while i < n and head[i] != "\n":
+                    i += 1
+                continue
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    while end < n and head[end] in " \t":
+                        end += 1
+                    snippet = head[start:i + 1]
+                    return (start, end, _parse_toml_string_array(snippet))
+        i += 1
+    raise RuntimeErrorBase("Unterminated notify array in Codex config.toml")
+
+
 def install_codex(store: Store, root: Path, profile: Path, approve: bool,
                   replace_existing: bool = False) -> Dict[str, Any]:
     require(approve, "Explicit permission needed to install Codex adapters")
@@ -838,28 +937,28 @@ def install_codex(store: Store, root: Path, profile: Path, approve: bool,
     config = profile / "config.toml"
     profile.mkdir(parents=True, exist_ok=True, mode=0o700)
     launcher = launcher_at(root)
-    text = config.read_text() if config.exists() else ""
+    text = config.read_text(encoding="utf-8") if config.exists() else ""
     marker = "[mcp_servers.local_learning]"
     block = (marker + "\ncommand = " + json.dumps(sys.executable) + "\nargs = "
              + json.dumps([str(launcher), "--home", str(store.home), "mcp"]) + "\n")
-    notify = re.search(r"(?m)^notify\s*=\s*(\[[^\n]*\])\s*$", text)
-    previous = json.loads(notify.group(1)) if notify else []
+    notify_span = _find_toml_notify_span(text)
+    previous = notify_span[2] if notify_span else []
     chain_file = store.home / "codex-notify-chain.json"
     new_notify = [sys.executable, str(launcher), "--home", str(store.home), "notify"]
     backup = store.home / "client-backups"
     backup.mkdir(exist_ok=True, mode=0o700)
     original_path = backup / ("codex-" + digest(text.encode()) + ".toml")
     if not original_path.exists():
-        original_path.write_text(text)
-        original_path.chmod(0o600)
+        original_path.write_text(text, encoding="utf-8")
+        safe_chmod(original_path, 0o600)
     if previous != new_notify:
         require(all(isinstance(arg, str) for arg in previous), "Unsupported existing notify format")
         if not _is_llr_notify_argv(previous):
             chain_file.write_text(canonical(previous), encoding="utf-8")
-            chain_file.chmod(0o600)
+            safe_chmod(chain_file, 0o600)
         line = "notify = " + json.dumps(new_notify)
-        if notify:
-            text = text[:notify.start()] + line + text[notify.end():]
+        if notify_span:
+            text = text[:notify_span[0]] + line + text[notify_span[1]:]
         else:
             text = line + "\n" + text
     if marker not in text:
@@ -868,7 +967,7 @@ def install_codex(store: Store, root: Path, profile: Path, approve: bool,
         require(replace_existing, "Existing local_learning MCP differs; manual merge needed")
         section_re = re.compile(r"(?ms)^\[mcp_servers\.local_learning\]\s*\n.*?(?=^\[|\Z)")
         text = section_re.sub(block + "\n", text, count=1)
-    config.write_text(text)
+    config.write_text(text, encoding="utf-8")
     return {"status": "INSTALLED_NOT_YET_ATTESTED", "profile": str(profile),
             "backup": str(original_path),
             "capabilities": ["MCP task search", "chained end-of-turn notification"],

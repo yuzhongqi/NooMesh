@@ -17,7 +17,8 @@ from typing import Any, Dict, Optional
 
 from .core import Store, RuntimeErrorBase, canonical, digest, require, require_private_location
 from .platform_compat import (IS_POSIX, detached_popen_kwargs, is_lock_held,
-                              lock_file_exclusive, safe_chmod, terminate_process, unlock_file)
+                              lock_file_exclusive, reap_detached_process, safe_chmod,
+                              terminate_process, unlock_file)
 from . import __version__
 
 MAX_FRAME = 256_000
@@ -127,7 +128,9 @@ def ensure_host(home: Path) -> Dict[str, Any]:
                 if process.poll() is not None:
                     raise RuntimeErrorBase("Shared Host failed to start; inspect private host.log")
                 try:
-                    return raw_call(home, {"method": "health"}, timeout=1)
+                    health = raw_call(home, {"method": "health"}, timeout=1)
+                    reap_detached_process(process)
+                    return health
                 except (FileNotFoundError, ConnectionRefusedError, socket.timeout, OSError):
                     time.sleep(0.05)
             process.terminate()

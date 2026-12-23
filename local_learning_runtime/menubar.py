@@ -23,7 +23,7 @@ from .knowledge import export_portal
 from .lifecycle import parsed
 from .notifier import default_machine_name, evaluate_teams_network_gate, load_notifier_config
 from .platform_compat import (detached_popen_kwargs, is_lock_held, open_path_in_os,
-                              safe_chmod, terminate_process)
+                              reap_detached_process, safe_chmod, terminate_process)
 from .relay import load_relay_config
 from .tokens import build_token_profiles, evaluate_hit_events, fallback_profile, format_tokens
 
@@ -1943,7 +1943,7 @@ def build_macos_menubar_app(home: Path, runtime_root: Optional[Path] = None) -> 
     try:
         completed = subprocess.run(
             cmd + ["-O", "-parse-as-library", str(src), "-o", str(tmp_binary)],
-            capture_output=True, text=True, timeout=90,
+            capture_output=True, text=True, timeout=240,
         )
         require(completed.returncode == 0,
                 "Failed to compile macOS menu bar app: " + (completed.stderr or completed.stdout)[:500])
@@ -2190,10 +2190,11 @@ def start_menubar(home: Path, approve: bool, install_login: bool = False,
         }
     argv = _launcher_command_args(home, binary, runtime_root)
     with (home / "menubar.log").open("ab") as log_stream:
-        subprocess.Popen(
+        proc = subprocess.Popen(
             argv, stdin=subprocess.DEVNULL, stdout=log_stream, stderr=log_stream,
             **detached_popen_kwargs(hide_window=True),
         )
+    reap_detached_process(proc)
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
         probed = probe_menubar_running(home)
@@ -2232,10 +2233,11 @@ def ensure_menubar_if_enabled(home: Path) -> None:
                 return
         argv = _launcher_command_args(home, binary)
         with (home / "menubar.log").open("ab") as log_stream:
-            subprocess.Popen(
+            proc = subprocess.Popen(
                 argv, stdin=subprocess.DEVNULL, stdout=log_stream, stderr=log_stream,
                 **detached_popen_kwargs(hide_window=True),
             )
+        reap_detached_process(proc)
     except (OSError, ValueError, RuntimeErrorBase):
         return
 

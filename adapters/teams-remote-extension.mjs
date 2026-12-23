@@ -27,9 +27,11 @@ function resolveRuntimePaths() {
             // Fall through to standard paths
         }
     }
-    const xcodePy = "/Applications/Xcode_26.4.1.app/Contents/Developer/usr/bin/python3";
-    const venvPy = join(home, ".local", "share", "noomesh", "venv", "bin", "python");
-    const py = existsSync(venvPy) ? venvPy : existsSync(xcodePy) ? xcodePy : "python3";
+    const isWin = process.platform === "win32";
+    const venvPy = isWin
+        ? join(home, ".local", "share", "noomesh", "venv", "Scripts", "python.exe")
+        : join(home, ".local", "share", "noomesh", "venv", "bin", "python");
+    const py = existsSync(venvPy) ? venvPy : isWin ? "python" : "python3";
     const scriptCandidates = [
         join(home, "Developer", "NooMesh", "tools", "llr.py"),
         join(home, "NooMesh", "tools", "llr.py"),
