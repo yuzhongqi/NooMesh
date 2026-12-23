@@ -1,10 +1,12 @@
 # NooMesh
 
-**NooMesh — Human-readable doctrine. Machine-executable contracts. One session across macOS, Windows, and every agent.**
+**NooMesh is a local-first AI companion that learns from your work, grows with you, and shares what it learns, so you both get better over time.**
 
-Most coding-agent "memory" features are invisible, single-vendor prose scratchpads: you cannot see when a memory fired, you cannot share it across VS Code Copilot, Codex, and terminal agents, and you have no protection when source code changes turn yesterday's note into today's hallucination.
+A long debugging session can leave behind a short, useful lesson. When you return to the project, you can read why the decision was made, see what supported it and correct it. Your next agent can use the same experience, even if you switch tools. Your knowledge stays in a private local workspace until you choose to share it.
 
-**NooMesh** is a local-first, zero-dependency experience engine and cross-agent command mesh for **macOS, Windows 10/11, and Linux**. Every piece of engineering wisdom lives as a **single canonical record with two synchronized faces**:
+[Read the shared learning design and implementation plan](docs/shared-learning.md)
+
+NooMesh runs on macOS, Windows 10/11 and Linux with no third-party runtime dependencies. A single versioned record serves two readers.
 - **For Humans**: crisp `<Phenomenon / Scenario>: <Root Cause & Actionable Conclusion>` titles, a native **macOS Liquid Glass Menu Bar HUD** and **Windows 10/11 System Tray WPF HUD**, live source-integrity lights, clickable knowledge-kind definition cards, and twin **Token & Time Savings Gas Gauges** proving exact ROI.
 - **For Machines**: symbol-anchored `When / Rule / Trap / Verification` guardrails, epistemic salience gating (`L0 → L1 → L2 → L3`), and deterministic **zero-model `P/R/Q` contracts** (`Preconditions → Steps → Postconditions`) shared across every local agent and re-attested safely across every Mac and Windows machine.
 
