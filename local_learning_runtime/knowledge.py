@@ -365,6 +365,8 @@ def export_portal(store: Store, workspace: str, output: Path) -> Dict[str, Any]:
             recent = ("<h3>近 7 天新增和修订</h3><ul>" + "".join(reading) + "</ul>") if reading else ""
             related = "".join('<p><strong>' + escaped(group["tag"]) + '</strong> · '
                               + " / ".join(memo_link(m["id"], m["title"]) for m in group["examples"]) + '</p>'
+                              + ('<p>共同做法，待复核 · ' + escaped(group["candidate"]) + '</p>'
+                                 if "candidate" in group else "")
                               for group in groups)
             if related:
                 related = "<h3>同一主题下，哪些经验可以互相借鉴？</h3><p>共同标签只供对照，请逐条核对适用条件。</p>" + related

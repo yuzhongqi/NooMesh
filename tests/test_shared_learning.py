@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -6,12 +7,14 @@ from unittest.mock import patch
 
 from local_learning_runtime.bundle import export_bundle, import_bundle
 from local_learning_runtime.cli import dispatch, parser
+from local_learning_runtime.clients import _select_hook_guardrails
 from local_learning_runtime.context import packet, session_index
 from local_learning_runtime.core import RuntimeErrorBase, Store, file_digest
 from local_learning_runtime.dream import dream_pass
 from local_learning_runtime.knowledge import export_portal
 from local_learning_runtime.learning import authorize, search
 from local_learning_runtime.lifecycle import usage
+from local_learning_runtime.mcp import respond
 from local_learning_runtime.memos import get_memo, invalidate_memo, propose_memo, revise_memo
 from local_learning_runtime.menubar import menubar_item_detail, menubar_list
 from local_learning_runtime.reflection import learning_digest
@@ -56,6 +59,7 @@ class SharedLearningTests(unittest.TestCase):
         lesson = self.spec["lesson"]
         detail = menubar_item_detail(self.store, "memo", self.key, self.ws)
         self.assertIn("原因推断", detail["copy_markdown"])
+        self.assertIn("memo-revise", detail["reading"]["ask"])
         self.assertIn(lesson["why"], detail["copy_markdown"])
         self.assertIn(lesson["transfer"], menubar_list(self.store, "memo")["items"][0]["preview"])
         export_portal(self.store, self.ws, self.root / "site")
@@ -107,6 +111,33 @@ class SharedLearningTests(unittest.TestCase):
         with self.assertRaises(RuntimeErrorBase):
             self.spec.pop("lesson")
             self.publish()
+
+    def test_hook_and_read_only_digest_keep_uncertainty_and_workspace_scope(self):
+        self.publish()
+        hook = _select_hook_guardrails(self.store, "session", 1, self.ws, "settings",
+                                       [self.file.name], "subagentStart", record_session_dedup=False)
+        self.assertEqual(hook["memos"][0]["basis"], "inferred")
+        self.assertEqual(hook["memos"][0]["when"], self.spec["when"])
+        for i in range(10):
+            self.publish(id=f"extra-{i}", lesson=dict(self.spec["lesson"], transfer="验" * 600))
+        args = {"workspace": self.ws}
+        msg = {"method": "tools/call", "params": {"name": "local_learning_digest", "arguments": args}}
+        before = self.store.db.total_changes
+        subjects = []
+        for _ in range(12):
+            raw = respond(self.store, msg)["content"][0]["text"]
+            self.assertLessEqual(len(raw.encode()), 12000)
+            page = json.loads(raw)
+            subjects.extend(i["subject"] for i in page["items"])
+            if page["next_cursor"] is None:
+                break
+            args["cursor"] = page["next_cursor"]
+        self.assertEqual(len(set(subjects)), 11)
+        self.assertEqual(len(subjects), 11)
+        self.assertEqual(self.store.db.total_changes, before)
+        args["workspace"] = None
+        with self.assertRaises(RuntimeErrorBase):
+            respond(self.store, msg)
 
     def test_bundle_preserves_lesson(self):
         self.publish()
@@ -195,6 +226,15 @@ class SharedLearningTests(unittest.TestCase):
         self.assertEqual(len(groups), 1)
         self.assertEqual(groups[0]["status"], "FOR_REVIEW")
         self.assertEqual(groups[0]["count"], 2)
+        self.assertNotIn("candidate", groups[0])
+        second = self.repo / "Preferences.kt"
+        second.write_text("class Preferences", encoding="utf-8")
+        self.publish(id="profile", title="Reload preferences after a profile change", tags=["cache"],
+                     verification=dict(self.spec["verification"], anchors=[{
+                         "path": second.name, "sha256": file_digest(second), "symbols": ["class Preferences"]}]))
+        grouped = dream_pass(self.store, self.ws)["compare_lessons"][0]
+        self.assertEqual(grouped["candidate"], self.spec["lesson"]["transfer"])
+        self.assertEqual(grouped["status"], "FOR_REVIEW")
         self.assertEqual(get_memo(self.store, self.ws, self.key)["version"], 1)
         export_portal(self.store, self.ws, self.root / "review")
         html = (self.root / "review/index.html").read_text(encoding="utf-8")

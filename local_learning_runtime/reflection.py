@@ -4,7 +4,7 @@ import json
 from datetime import timedelta
 from typing import Any, Dict, Optional
 
-from .core import Store, now, require
+from .core import MAX_PACKET_BYTES, Store, canonical, now, require
 from .lifecycle import parsed
 
 
@@ -47,13 +47,31 @@ def learning_digest(store: Store, workspace: Optional[str], days: int = 1) -> Di
             "notice": "Reading history only. Check the source and scope before applying a lesson."}
 
 
+def digest_page(store: Store, workspace: str, days: int, cursor: int) -> Dict[str, Any]:
+    """Only the local HUD may request an all-workspace overview."""
+    require(isinstance(workspace, str) and bool(workspace), "Specify a workspace")
+    require(type(cursor) is int and cursor >= 0, "Invalid digest cursor")
+    page = learning_digest(store, workspace, days)
+    items = page["items"]
+    page["items"] = []
+    page["next_cursor"] = None
+    for index in range(cursor, len(items)):
+        page["items"].append(items[index])
+        if len(canonical(page).encode()) > MAX_PACKET_BYTES - 32:
+            page["items"].pop()
+            require(bool(page["items"]), "Lesson exceeds the MCP packet budget. Use the local reading list.")
+            page["next_cursor"] = index
+            break
+    return page
+
+
 def reflection_groups(specs, limit: int = 8) -> list:
     """Suggest comparisons across distinct records with the same author-assigned tag."""
     groups = {}
     for spec in specs:
         for tag in spec.get("tags", []):
             key = tag.strip().casefold()
-            groups.setdefault(key, {})[spec["id"]] = spec["title"]
+            groups.setdefault(key, {})[spec["id"]] = spec
     result = []
     seen = set()
     for tag, members in sorted(groups.items(), key=lambda pair: (-len(pair[1]), pair[0])):
@@ -61,8 +79,17 @@ def reflection_groups(specs, limit: int = 8) -> list:
         if len(ids) < 2 or ids in seen:
             continue
         seen.add(ids)
-        result.append({"tag": tag, "count": len(ids), "status": "FOR_REVIEW",
-                       "examples": [{"id": key, "title": members[key]} for key in ids[:3]]})
+        group = {"tag": tag, "count": len(ids), "status": "FOR_REVIEW",
+                 "examples": [{"id": key, "title": members[key]["title"],
+                               "basis": members[key].get("lesson", {}).get("basis", "unspecified")}
+                              for key in ids[:3]]}
+        # Repeat the authors' words only when every record agrees. A shared tag alone
+        # cannot tell us the cause or even whether the situations are comparable.
+        takeaways = {m.get("lesson", {}).get("transfer", "").strip() for m in members.values()}
+        sources = {tuple(sorted(a["path"] for a in m["verification"]["anchors"])) for m in members.values()}
+        if len(sources) > 1 and len(takeaways) == 1 and "" not in takeaways:
+            group["candidate"] = takeaways.pop()
+        result.append(group)
         if len(result) >= limit:
             break
     return result

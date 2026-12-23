@@ -2354,6 +2354,16 @@ namespace NooMeshTray
                 sp.Children.Add(MakeCard(stepBox, new Thickness(10), null));
             }
 
+            string review = JsonHelpers.Str(reading, "ask", "");
+            if (kind == "memo" && !string.IsNullOrEmpty(review))
+            {
+                sp.Children.Add(MakePillButton("复制复核请求给 Agent", null, null, null, "只复制，不发送或执行", delegate
+                {
+                    try { Clipboard.SetText(review); ShowToast("已复制到剪贴板"); }
+                    catch { ShowToast("复制失败，请重试"); }
+                }));
+            }
+
             // Source anchors
             List<Dictionary<string, object>> anchors = JsonHelpers.DictList(_detailData, "anchors");
             if (anchors.Count > 0)

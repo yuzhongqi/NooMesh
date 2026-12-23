@@ -1131,6 +1131,10 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
         if steps:
             guide[1] = dict(guide[1], label="先做哪一步", body=steps[0])
         note = "仅提供指引，不会自动执行或修复。"
+        if lifecycle == "active":
+            ask = (f"请复核 NooMesh 工作区 {resolved_ws} 的经验 {subject}（版本 {version}）。"
+                   "请用一句话概括值得记住的结论，解释原因和适用范围，标出仍待验证的推断。"
+                   "先展示建议修订的内容，等我确认后再用 memo-revise 保存。")
         if "lesson" in spec:
             guide[1:1] = lesson_sections(spec)
             sections = guide + supporting
@@ -1778,7 +1782,10 @@ def open_live_portal(store: Store, workspace: Optional[str] = None,
     target_ws = workspace or _select_primary_workspace(store)
     require(bool(target_ws), "No registered workspace available to export portal")
     from .context import knowledge_revision
-    rev = (knowledge_revision(store) or "empty")[:12]
+    from .reflection import learning_digest
+    # Expiration from the seven-day reading list also invalidates the cached page.
+    recent = learning_digest(store, target_ws, 7)["items"]
+    rev = digest(canonical([knowledge_revision(store), recent]).encode())[:12]
     base_dir = store.home / "portal-live"
     base_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     out_dir = base_dir / f"{target_ws.replace('/', '_')}-{rev}"
