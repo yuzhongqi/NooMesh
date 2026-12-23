@@ -83,7 +83,9 @@ def _validate_rule(rule: Any, index: int) -> None:
     if "severity" in rule:
         require(rule["severity"] in SEVERITIES, f"rules[{index}].severity must be ERROR or WARN")
 
-    common_opt = {"rule_name", "subrule", "severity"}
+    if "memo_id" in rule:
+        identifier(rule["memo_id"], f"rules[{index}].memo_id")
+    common_opt = {"rule_name", "subrule", "severity", "memo_id"}
 
     if kind == "single_symbol_owner":
         object_fields(
@@ -503,7 +505,8 @@ def merge_rulepack_specs(specs: Sequence[Dict[str, Any]],
             rid = rule["id"]
             if rid not in seen_rule_ids:
                 seen_rule_ids.add(rid)
-                rules_out.append(rule)
+                # The selected rule owns its reference, even in federated workspaces.
+                rules_out.append(dict(rule, memo_workspace=spec["workspace"]) if "memo_id" in rule else rule)
 
     default_exts = PLATFORM_DEFAULT_SOURCE_EXTENSIONS.get(
         default_platform or "generic", DEFAULT_TARGET_SOURCE_EXTENSIONS

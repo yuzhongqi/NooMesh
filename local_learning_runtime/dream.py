@@ -255,7 +255,7 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
                 store.db.execute("INSERT INTO memo_versions VALUES (?,?,?,?,?)",
                                  (workspace, row["id"], version, body, fingerprint))
                 record_usage(store, workspace, "memo", row["id"], version,
-                             "verified_success", "dream-pass",
+                             "anchor_refreshed", "dream-pass",
                              "dream-memo:" + fingerprint[:24], occurred_at=ts)
             reanchored.append({"kind": "memo", "id": row["id"], "version": version})
 

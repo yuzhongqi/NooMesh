@@ -163,7 +163,7 @@ def propose_memo(store: Store, spec: Dict[str, Any], expected_version: int,
                          (safe["workspace"], safe["id"], version, body, fingerprint))
         from .lifecycle import record as record_usage
         record_usage(store, safe["workspace"], "memo", safe["id"], version,
-                     "verified_success", session, "memo-publish:" + fingerprint[:24],
+                     "memo_published", session, "memo-publish:" + fingerprint[:24],
                      occurred_at=timestamp)
     from .tokens import estimate_text_tokens, probe_copilot_turn_tokens, record_token_baseline
     inj_est = max(60, estimate_text_tokens(

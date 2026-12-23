@@ -11,9 +11,11 @@ from local_learning_runtime.core import RuntimeErrorBase, Store, file_digest
 from local_learning_runtime.dream import dream_pass
 from local_learning_runtime.knowledge import export_portal
 from local_learning_runtime.learning import authorize, search
+from local_learning_runtime.lifecycle import usage
 from local_learning_runtime.memos import get_memo, invalidate_memo, propose_memo, revise_memo
 from local_learning_runtime.menubar import menubar_item_detail, menubar_list
 from local_learning_runtime.reflection import learning_digest
+from local_learning_runtime.structural_gates import audit_diff
 
 
 class SharedLearningTests(unittest.TestCase):
@@ -116,6 +118,46 @@ class SharedLearningTests(unittest.TestCase):
         import_bundle(other, path, approve=True)
         self.assertEqual(get_memo(other, self.ws, self.key)["spec"]["lesson"], self.spec["lesson"])
         self.assertEqual(learning_digest(other, self.ws)["items"], [])
+        self.assertEqual(usage(other, self.ws, "memo", self.key, 1)["counts"]["memo_imported"], 1)
+
+    def test_source_refresh_is_not_a_successful_application(self):
+        self.publish()
+        stats = usage(self.store, self.ws, "memo", self.key, 1)
+        self.assertEqual(stats["counts"]["memo_published"], 1)
+        self.assertIsNone(stats["success_rate"])
+        # An older store can still contain receipts with the original event name.
+        with self.store.transaction():
+            self.store.db.execute("UPDATE memory_events SET event='verified_success' WHERE kind='memo'")
+        self.assertEqual(usage(self.store, self.ws, "memo", self.key, 1)["counts"]["verified_success"], 0)
+        self.assertEqual(len(learning_digest(self.store, self.ws)["items"]), 1)
+        self.file.write_text("class Settings // unchanged declaration", encoding="utf-8")
+        dream_pass(self.store, self.ws, True, True)
+        stats = usage(self.store, self.ws, "memo", self.key, 2)
+        self.assertEqual(stats["counts"]["anchor_refreshed"], 1)
+        self.assertEqual(stats["counts"]["verified_success"], 0)
+        self.assertIsNone(stats["success_rate"])
+
+    def test_adapter_reports_failure_even_with_fresh_or_unavailable_memo(self):
+        self.publish()
+        path = "demo/src/main/java/Settings.kt"
+        diff = (f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+                "@@ -1 +1,2 @@\n+import cache.StaticSettings\n class Settings\n")
+        pack = {"schema": "llr.rulepack.v1", "workspace": self.ws, "id": "example",
+                "layers": [{"name": "core", "path_any_contains": ["demo/src/main/"]}],
+                "rules": [{"id": "avoid-cache", "layer": "core", "kind": "forbidden_pattern_in_layer",
+                           "forbidden_regex": "import cache[.]StaticSettings", "memo_id": self.key}]}
+        result = audit_diff(self.store, self.repo, diff_text=diff, rulepack_override=pack)
+        self.assertEqual(result["changed_files"], 1)
+        self.assertEqual(result["verdict"], "FAIL")
+        link = result["violations"][0]["memo"]
+        self.assertEqual(link["source_status"], "EXACT")
+        self.assertEqual(link["title"], self.spec["title"])
+        self.assertEqual(link["basis"], "inferred")
+        self.file.write_text("class Other", encoding="utf-8")
+        again = audit_diff(self.store, self.repo, diff_text=diff, rulepack_override=pack)
+        self.assertEqual(again["verdict"], "FAIL")
+        self.assertEqual(again["violations"][0]["memo"]["source_status"], "UNAVAILABLE")
+        self.assertNotIn("title", again["violations"][0]["memo"])
 
     def test_digest_uses_local_publication_time_and_scope(self):
         self.publish()

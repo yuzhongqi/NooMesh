@@ -20,7 +20,7 @@ from .core import (RuntimeErrorBase, Store, canonical, file_digest, identifier, 
 from .inbox import load_inbox_config
 from .investigation import time_gauge_summary, time_report, time_summary
 from .knowledge import export_portal
-from .lifecycle import parsed
+from .lifecycle import event_kind, parsed
 from .notifier import default_machine_name, evaluate_teams_network_gate, load_notifier_config
 from .platform_compat import (detached_popen_kwargs, is_lock_held, open_path_in_os,
                               reap_detached_process, safe_chmod, terminate_process)
@@ -692,8 +692,10 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
         "selected": ("路由匹配", "hit"),
         "executed": ("零模型执行", "hit"),
         "verified_success": ("验证沉淀", "learned"),
+        "memo_published": ("记录经验", "learned"),
     }
     reuse_priority = {
+        "memo_published": 1,
         "executed": 5,
         "selected": 4,
         "expanded": 3,
@@ -701,6 +703,7 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
         "verified_success": 1,
     }
     author_priority = {
+        "memo_published": 5,
         "verified_success": 5,
         "executed": 4,
         "selected": 3,
@@ -717,10 +720,15 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
     folded_groups: List[Dict[str, Any]] = []
     latest_group_by_key: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
     for row in store.db.execute(
-        "SELECT id,workspace,kind,subject,version,event,session,occurred_at FROM memory_events "
-        "WHERE event IN ('retrieved','expanded','selected','executed','verified_success') "
+        "SELECT id,workspace,kind,subject,version,event,source,session,occurred_at FROM memory_events "
+        "WHERE event IN ('retrieved','expanded','selected','executed','verified_success','memo_published') "
         "ORDER BY occurred_at DESC LIMIT 120"
     ):
+        normalized = event_kind(row["kind"], row["event"], row["source"])
+        if normalized not in event_labels:
+            continue
+        if normalized != row["event"]:
+            row = dict(row, event=normalized)
         group_key = (row["session"], row["workspace"], row["subject"])
         row_ts = parsed(row["occurred_at"])
         minute_bucket = str(row["occurred_at"])[:16]
