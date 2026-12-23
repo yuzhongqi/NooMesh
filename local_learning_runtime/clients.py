@@ -348,6 +348,14 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
                         gated=f"epoch:{new_epoch}")
         return {}
     prompt = payload.get("prompt") or payload.get("initialPrompt") or payload.get("initial_prompt")
+    if event == "notify" and not prompt:
+        msgs = payload.get("input-messages") or payload.get("input_messages")
+        if isinstance(msgs, list) and msgs:
+            last_msg = msgs[-1]
+            if isinstance(last_msg, str):
+                prompt = last_msg
+            elif isinstance(last_msg, dict):
+                prompt = str(last_msg.get("content") or last_msg.get("text") or "")
     if event == "subagentStart" and not prompt:
         agent_parts = [
             str(payload.get(k) or "")
@@ -362,12 +370,12 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
             agent_parts.append(str(parent_task["title"]))
         prompt = " ".join(p for p in agent_parts if p.strip())
     prompt_text = prompt[:2000] if isinstance(prompt, str) else ""
-    if event in ("sessionStart", "userPromptSubmitted", "postToolUse", "agentStop"):
+    if event in ("sessionStart", "userPromptSubmitted", "postToolUse", "agentStop", "notify"):
         register_live_session(
             store, session, client=client, cwd=cwd,
-            title=prompt_text if event == "userPromptSubmitted" else "",
-            state="idle" if event in ("sessionStart", "agentStop") else "active",
-            touch_activity=(event == "userPromptSubmitted"),
+            title=prompt_text if event in ("userPromptSubmitted", "notify") else "",
+            state="idle" if event in ("sessionStart", "agentStop", "notify") else "active",
+            touch_activity=(event in ("userPromptSubmitted", "notify")),
         )
     if event == "userPromptSubmitted" and client in ("codex", "codex-hooks"):
         set_codex_remote_turn(store, session, False)
@@ -407,7 +415,7 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
             found = discover(store, Path(cwd), session, sticky_plat)
     if found["status"] == "UNKNOWN_WORKSPACE":
         auto_ws = None
-        if event == "userPromptSubmitted" and prompt_text.strip():
+        if event in ("userPromptSubmitted", "notify") and prompt_text.strip():
             auto_ws = observe_active_repo(store, Path(cwd), signal="prompt", session=session)
         elif event == "postToolUse":
             t_name = payload.get("toolName", payload.get("tool_name", "unknown"))
@@ -774,6 +782,66 @@ def _is_llr_notify_argv(argv: List[Any]) -> bool:
     return any(_is_llr_command(arg) for arg in argv) and "notify" in argv
 
 
+def _has_codex_hooks_feature(config_path: Path) -> bool:
+    if not config_path.is_file():
+        return False
+    try:
+        lines = config_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    in_features = False
+    for raw in lines:
+        stripped = raw.split("#", 1)[0].strip()
+        if not stripped:
+            continue
+        if stripped.startswith("["):
+            in_features = stripped == "[features]"
+            continue
+        if in_features and re.match(r"^codex_hooks\s*=\s*true$", stripped):
+            return True
+    return False
+
+
+def _ensure_codex_hooks_feature(config_path: Path) -> bool:
+    """Ensure `[features]\\ncodex_hooks = true` is set in Codex config.toml without clobbering other settings."""
+    if _has_codex_hooks_feature(config_path):
+        return False
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    text = config_path.read_text(encoding="utf-8") if config_path.is_file() else ""
+    lines = text.splitlines()
+    out: List[str] = []
+    found_features = False
+    in_features = False
+    updated_key = False
+    for raw in lines:
+        stripped = raw.split("#", 1)[0].strip()
+        if stripped.startswith("["):
+            if in_features and not updated_key:
+                out.append("codex_hooks = true")
+                updated_key = True
+            in_features = stripped == "[features]"
+            if in_features:
+                found_features = True
+            out.append(raw)
+            continue
+        if in_features and re.match(r"^codex_hooks\s*=", stripped):
+            out.append("codex_hooks = true")
+            updated_key = True
+            continue
+        out.append(raw)
+    if found_features and not updated_key:
+        out.append("codex_hooks = true")
+    elif not found_features:
+        if out and out[-1].strip():
+            out.append("")
+        out.extend(["[features]", "codex_hooks = true"])
+    tmp_path = config_path.with_name(f"{config_path.name}.tmp.{os.getpid()}")
+    tmp_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    safe_chmod(tmp_path, 0o600)
+    os.replace(str(tmp_path), str(config_path))
+    return True
+
+
 def install_codex_hooks(store: Store, root: Path, profile: Path, approve: bool,
                         replace_existing: bool = False) -> Dict[str, Any]:
     require(approve, "Explicit permission needed to install trusted-review Codex hooks")
@@ -799,7 +867,10 @@ def install_codex_hooks(store: Store, root: Path, profile: Path, approve: bool,
                     "Existing hook handlers require a reviewed merge")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(config, indent=2))
+    feature_updated = _ensure_codex_hooks_feature(profile.expanduser() / "config.toml")
     return {"status": "INSTALLED_REQUIRES_CLIENT_TRUST", "path": str(target),
+            "codex_hooks_feature_enabled": True,
+            "codex_config_updated": feature_updated,
             "restart_required": True,
             "post_install_action": CLIENT_RESTART_GUIDANCE["codex-hooks"],
             "notice": "Review and trust via Codex hook UI, then restart Codex so the hooks take effect. No trust bypass flag or database edit is used."}
@@ -1258,6 +1329,21 @@ def doctor(store: Store) -> Dict[str, Any]:
         "(macOS: Cmd+Q; Windows/Linux: File -> Exit — Reload Window alone does not restart the "
         "shared Agent Host daemon) or restart your Codex / Copilot CLI process, then start a chat turn."
     )
+    codex_dir = Path.home() / ".codex"
+    codex_hooks_json = codex_dir / "hooks.json"
+    codex_config_toml = codex_dir / "config.toml"
+    codex_hooks_installed = False
+    if codex_hooks_json.is_file():
+        try:
+            codex_hooks_installed = _is_llr_codex_hooks(json.loads(codex_hooks_json.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            codex_hooks_installed = False
+    codex_hooks_feature_enabled = _has_codex_hooks_feature(codex_config_toml)
+    codex_hooks_hint = (
+        "~/.codex/hooks.json is installed, but `[features] codex_hooks = true` is missing from "
+        "~/.codex/config.toml. Add `codex_hooks = true` under `[features]` and restart Codex."
+        if (codex_hooks_installed and not codex_hooks_feature_enabled) else None
+    )
     return {"status": "OK", "state_home": str(store.home), "host_pid": os.getpid(),
             "registered_workspaces": [dict(row) for row in store.db.execute("SELECT * FROM workspaces")],
             "auto_dream_source": bool(policy.get("auto_dream_source", False)),
@@ -1268,6 +1354,8 @@ def doctor(store: Store) -> Dict[str, Any]:
             "recent_handoffs": receipts,
             "client_mounted": client_mounted,
             "client_mount_hint": client_mount_hint,
+            "codex_hooks_feature_enabled": codex_hooks_feature_enabled,
+            "codex_hooks_hint": codex_hooks_hint,
             "client_trust": "Must be verified in the actual client UI; file presence is not invocation.",
             "local_only_default": True, "model_gateway_configured": (store.home / "model-gateway.json").exists(),
             "notice": "Configured gateway is not independently proven to enforce provider billing caps."}

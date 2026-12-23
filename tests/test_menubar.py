@@ -1630,6 +1630,59 @@ class MenuBarDashboardTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         mock_call.assert_called_once()
 
+    def test_codex_notify_registers_live_session_survives_4h_window_and_install_enables_feature(self):
+        from datetime import datetime, timedelta, timezone
+        from local_learning_runtime.clients import (
+            _ensure_codex_hooks_feature, _has_codex_hooks_feature, hook, install_codex_hooks
+        )
+
+        # 1. Codex notify registers live_sessions with input-messages title
+        codex_sid = "01a27cae-38f1-78a1-9ce7-8c87a06b6912"
+        hook(self.store, "codex", "notify", {
+            "thread-id": codex_sid,
+            "cwd": str(self.android_repo),
+            "input-messages": ["Review PR architecture boundaries"],
+        })
+        snap = menubar_snapshot(self.store)
+        codex_card = next((s for s in snap["live_sessions"] if s["session"] == codex_sid), None)
+        self.assertIsNotNone(codex_card)
+        self.assertEqual(codex_card["client"], "Codex")
+        self.assertIn("Review PR architecture boundaries", codex_card["title"])
+
+        # 2. Codex sessions remain visible after 10 minutes (>90s), while stale Copilot (>90s) expires
+        ten_min_ago = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        with self.store.transaction():
+            self.store.db.execute(
+                "UPDATE live_sessions SET heartbeat_at=? WHERE session=?",
+                (ten_min_ago, codex_sid),
+            )
+            self.store.db.execute(
+                "INSERT INTO live_sessions (session,client,cwd,workspace,title,state,heartbeat_at,updated_at,display_title) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                ("stale-copilot-sess", "copilot", str(self.android_repo), "demo/android",
+                 "Old VS Code tab", "idle", ten_min_ago, ten_min_ago, ""),
+            )
+        snap2 = menubar_snapshot(self.store)
+        visible_ids = {s["session"] for s in snap2["live_sessions"]}
+        self.assertIn(codex_sid, visible_ids)
+        self.assertNotIn("stale-copilot-sess", visible_ids)
+
+        # 3. install_codex_hooks automatically sets [features] codex_hooks = true without clobbering existing keys
+        codex_profile = self.root / "codex_prof"
+        codex_profile.mkdir()
+        cfg = codex_profile / "config.toml"
+        cfg.write_text("[features]\nstandalone_web_search = true\n\n[desktop]\nfoo = 1\n", encoding="utf-8")
+        self.assertFalse(_has_codex_hooks_feature(cfg))
+        res = install_codex_hooks(self.store, Path(__file__).resolve().parents[1], codex_profile, True)
+        self.assertTrue(res["codex_hooks_feature_enabled"])
+        self.assertTrue(res["codex_config_updated"])
+        self.assertTrue(_has_codex_hooks_feature(cfg))
+        final_cfg = cfg.read_text(encoding="utf-8")
+        self.assertIn("standalone_web_search = true", final_cfg)
+        self.assertIn("foo = 1", final_cfg)
+        # Idempotent second run
+        self.assertFalse(_ensure_codex_hooks_feature(cfg))
+
 
 if __name__ == "__main__":
     unittest.main()
