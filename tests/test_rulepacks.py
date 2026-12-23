@@ -328,6 +328,36 @@ class RulepacksTests(unittest.TestCase):
                         hits.append(f"{path.relative_to(repo_root)} -> {token}")
         self.assertEqual(hits, [], "Repository hygiene violation(s) found:\n" + "\n".join(hits))
 
+    def test_mcp_platform_enums_and_default_source_extensions_support_generic_workspaces(self):
+        from local_learning_runtime.mcp import TOOLS
+
+        checked = 0
+        for tool in TOOLS:
+            plat_prop = tool["inputSchema"]["properties"].get("platform")
+            if plat_prop and "enum" in plat_prop:
+                self.assertIn("generic", plat_prop["enum"], msg=tool["name"])
+                self.assertIn("android", plat_prop["enum"], msg=tool["name"])
+                self.assertIn("ios", plat_prop["enum"], msg=tool["name"])
+                checked += 1
+        self.assertEqual(checked, 4)
+
+        py_root = self.mono / "py-service"
+        py_root.mkdir()
+        self.store.register("py-service/generic", py_root, "generic")
+        ios_root = self.mono / "ios-app"
+        ios_root.mkdir()
+        self.store.register("ios-app/ios", ios_root, "ios")
+
+        py_exts = load_effective_rulepack(self.store, "py-service/generic")["porting"]["target_source_extensions"]
+        ios_exts = load_effective_rulepack(self.store, "ios-app/ios")["porting"]["target_source_extensions"]
+        and_exts = load_effective_rulepack(self.store, "demo-sdk/android")["porting"]["target_source_extensions"]
+        self.assertIn(".py", py_exts)
+        self.assertIn(".ts", py_exts)
+        self.assertIn(".go", py_exts)
+        self.assertIn(".swift", ios_exts)
+        self.assertNotIn(".kt", ios_exts)
+        self.assertIn(".kt", and_exts)
+
 
 if __name__ == "__main__":
     unittest.main()
