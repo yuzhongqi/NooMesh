@@ -7,18 +7,21 @@ A long debugging session can leave behind a short, useful lesson. When you retur
 [Read the shared learning design and implementation plan](docs/shared-learning.md)
 
 NooMesh runs on macOS, Windows 10/11 and Linux with no third-party runtime dependencies. A single versioned record serves two readers.
-- **For Humans**: crisp `<Phenomenon / Scenario>: <Root Cause & Actionable Conclusion>` titles, a native **macOS Liquid Glass Menu Bar HUD** and **Windows 10/11 System Tray WPF HUD**, live source-integrity lights, clickable knowledge-kind definition cards, and twin **Token & Time Savings Gas Gauges** proving exact ROI.
-- **For Machines**: symbol-anchored `When / Rule / Trap / Verification` guardrails, epistemic salience gating (`L0 → L1 → L2 → L3`), and deterministic **zero-model `P/R/Q` contracts** (`Preconditions → Steps → Postconditions`) shared across every local agent and re-attested safely across every Mac and Windows machine.
+
+- **Developers** can browse a day or week of lessons, see how someone reached a conclusion, compare related experiences and correct a record from the CLI. The macOS menu bar and Windows tray can copy a review request for your agent.
+- **Agents** can look up a rule, its scope and its source. An explanation carries the author's assessment of whether it was observed or inferred. Only a separate check can establish a task outcome.
+
+Try the [offline reading list](docs/shared-learning.md#try-it) with two synthetic lessons, without changing your personal history.
 
 ---
 
 ## Current Capabilities
 
 - **Dual-Layer Experience Doctrine (`Memo`, `Claim`, `Solution`)**
-  - **Closed-Loop Rule & Trap Memos (`llr.memo.v1`)**: Capture architectural boundaries and debugging pitfalls as `When + Rule + Trap + Verification`, anchored to repo-relative file `SHA-256` digests and symbol invariants (`class`, `fun`, `object`, etc.).
+  - **Rule and trap Memos (`llr.memo.v1` and `llr.memo.v2`)**: Capture architectural boundaries and debugging pitfalls as `When + Rule + Trap + Verification`, anchored to repo-relative file `SHA-256` digests and symbol invariants (`class`, `fun`, `object`, etc.).
   - **Evidence-Backed Claims**: Publish observations only when registered local predicates (`json_equals`, unique UI node selectors) pass against immutable, content-addressed evidence blobs.
   - **Zero-Model `P/R/Q` Solution Contracts (`llr.solution.v1`)**: Compile repeatable read-only checks and pre-authorized validator workflows into typed-enum parameterized procedures that execute locally with `model_calls = 0`.
-  - **Enforced Human-Readable Title Standard**: Every doctrine and session title follows `<Phenomenon / Scenario>: <Root Cause or Core Rule>`—rejecting bare URLs and raw predicate dumps at publication time.
+  - **Shared lessons** add a reason, its basis and a practical takeaway. A title should teach one thing on its own. Authors review meaning and the runtime checks for common task labels and raw machine output.
 - **4-Layer Progressive Memory & Salience Gating (`L0 → L1 → L2 → L3`)**
   - **Compact `L0` Session Index (`<= 1024 B`)**: `sessionStart` injects only workspace counts, sharded theme pointers, explicit preferences, and up to two top title pointers—automatically silenced on unrelated prompts inside monorepo parent roots.
   - **Epistemic `L2` Ranking**: Ranks candidates by verification strength (`verified solution > active claim/memo > SOFT_DRIFT > BLOCKED warning > unverified legacy > candidate`) within strict UTF-8 byte budgets (`6 KB` default, `12 KB` max).
@@ -214,7 +217,7 @@ Instead of dumping raw chat transcripts into a vector store, NooMesh enforces **
 flowchart LR
     A["Debugging / Verification Turn"] --> B{"Salience & Attestation Gate"}
     B -->|"Routine Tool Output<br/>(No Assertions)"| T["tool_traces<br/>(Bounded Diagnostic Log · Never Injected)"]
-    B -->|"Reviewed Source Contract<br/>(When + Rule + Trap + Symbols)"| M["Rule / Trap Memo<br/>(llr.memo.v1)"]
+    B -->|"Reviewed Source Contract<br/>(When + Rule + Trap + Symbols)"| M["Rule / Trap Memo<br/>(v1 or v2)"]
     B -->|"Trusted Validator Pass<br/>(JSON / UI Predicates)"| C["Published Claim<br/>+ Immutable Evidence Blob"]
     B -->|"Verified Parameterized Workflow<br/>(Preconditions P · Steps R · Checks Q)"| S["Zero-Model Solution<br/>(llr.solution.v1)"]
 
@@ -278,7 +281,7 @@ Human explanations and machine execution steps never drift apart because both ar
 #### B. Resilient Symbol Anchors (`PASS` vs `SOFT_DRIFT` vs `BLOCKED`)
 Pure `SHA-256` file pinning breaks the moment someone adds an unrelated method or comment to a 1,500-line file, whereas unanchored prose silently rots when an API is refactored. NooMesh solves both with `llr anchor <workspace> <file> --symbol <identifier>`:
 - **`PASS`**: File `SHA-256` matches the verified baseline and freshness policy (`memory_policies`) is valid.
-- **`SOFT_DRIFT`**: File `SHA-256` changed due to edits elsewhere in the file, **but every declared symbol still exists** in the file—knowledge remains usable with an explicit drift notice, and `llr dream-pass --apply --approve` can re-anchor it offline with zero LLM calls.
+- **`SOFT_DRIFT`**: The file changed and the declared symbol strings remain present. Dream can refresh source anchors offline. Check the actual behavior separately.
 - **`BLOCKED`**: Any declared symbol was removed/renamed, evidence failed integrity checks, or the freshness window expired—NooMesh fails closed and warns the agent instead of feeding stale advice.
 
 #### C. Honest Token Savings Accounting
@@ -359,6 +362,8 @@ llr audit-diff --cwd <path> --base-ref HEAD
 # Authoring & consolidating dual-layer doctrine
 llr anchor <workspace> <relative_file_path> --symbol "<symbol_declaration>"
 llr memo-propose /private/path/memo.json --expected-version 0 --approve
+llr learning-digest --workspace <workspace> --days 7
+llr memo-revise <id> --workspace <workspace> --expected-version <version> --why "<corrected explanation>" --basis inferred --approve
 llr solution-propose /private/path/solution.json --expected-version 0 --approve
 llr dream-pass --workspace <workspace> --apply --approve
 llr prune-noise --approve --vacuum
@@ -402,6 +407,7 @@ llr teams-network --auto-pause-private-ip --approve  # Restore default private-I
 | `local_experience_context` | Progressive `L0 / L1 / L2 / L3` memory packets with pinned knowledge revisions and byte-bounded pagination. |
 | `local_experience_route` | Deterministic check whether an approved `P/R/Q` contract covers the exact request and parameter enum. |
 | `local_experience_execute` | Execute a verified `P/R/Q` contract locally (`model_calls = 0`) with full pre/postcondition proof recording. |
+| `local_learning_digest` | Read a bounded page of local lessons from the past day or week in one workspace. |
 | `local_learning_dream` | Read-only offline consolidation report (symbol-anchor drift, theme link/bloat checks, `fail -> pass` episodes). |
 | `local_learning_maintenance` | Inspect aging items, freshness windows, and observed reuse priorities. |
 | `local_learning_validators` / `local_learning_validate` | Discover and execute pre-authorized app/workspace validators with automatic evidence & claim publication. |

@@ -27,3 +27,54 @@ Work in priority order. Test each stage in an isolated local workspace.
 Keep the existing store and version history. Use an explicit schema for richer records so older Memos remain valid and older clients can reject unsupported records cleanly. Upgrade readers before sharing new records in bundles. Keep drafts out of automatic context. No checkout registration, background schedule or model permission changes are required.
 
 Test two workspaces sharing an identifier, an unrelated edit, a removed symbol, conflicting edits and a correction after publication. Exercise CLI dispatch, HTML escaping, HUD reading and copy, search, pinned detail, bundle round trips and a failing adapter check. Run the repository suite and examples before publishing.
+
+## Try it
+
+Run the [synthetic example](../examples/lesson_demo.py) from the repository root. Choose a new output directory outside a Git checkout. Open the printed HTML path to compare an observation with an inference, then follow each title to its source details. The example discards its temporary store on exit.
+
+```sh
+python3 -m examples.lesson_demo --output "$HOME/noomesh-lesson-example"
+```
+
+### Read and correct a lesson
+
+In the macOS menu bar or Windows tray, open the knowledge catalog and choose 经验. Select 近 24 小时 or 近 7 天 for the latest local publications and revisions. Open a lesson to check its evidence. The copy action prepares a review request for your agent and leaves sending it to you. The offline portal includes the weekly list and comparisons.
+
+The CLI exposes the same reading list for a single workspace. The read-only MCP tool `local_learning_digest` accepts `workspace`, `days` and an optional `cursor`. Continue with `next_cursor` until it is null. Each page reflects the current store. The time window rolls from the time of the request.
+
+```sh
+llr learning-digest --workspace example/generic --days 7
+llr menubar-item --kind memo --workspace example/generic --subject language
+```
+
+For a real workspace, substitute your IDs and current version. Review the wording and evidence before approving the change. The following example also upgrades a v1 record by supplying the three required lesson fields. Later corrections may update individual fields. Changing an anchor requires a full reviewed proposal.
+
+```sh
+llr memo-revise language --workspace example/generic --expected-version 1 \
+  --title "Refresh the selected language when accounts change" \
+  --why "The startup path reads the language once. Check whether switching reloads it." \
+  --basis inferred \
+  --transfer "Switch between accounts with different language settings in one session." \
+  --approve
+```
+
+### Author a new lesson
+
+Use the [v2 schema](../schemas/memo.v2.schema.json) and publish the reviewed JSON through `llr memo-propose`. The developer or host agent supplies the title and prose. Keep the title in the reader's language and explain what a future reader should remember. The runtime rejects some common task labels, links and machine output. Human review remains essential.
+
+| Memo field | What to write |
+| --- | --- |
+| `title` | One sentence with a consequence or a useful action, 6–120 characters |
+| `when`, `rule`, `trap` | Scope, recommended action and the pitfall |
+| `lesson.why` | Explain the decision or likely cause in up to 600 characters |
+| `lesson.basis` | Use `observed` for direct observations and `inferred` for hypotheses |
+| `lesson.transfer` | A concrete step the reader could try in another task, up to 600 characters |
+| `verification` | The actual check, what it established and its workspace-relative source anchors |
+
+Existing v1 Memos keep their original fields. Their digest uses the rule and marks the basis as unspecified. Bundle transfers preserve the lesson, including its wording. Check it for private details before exporting. Imports, repeated reads and Dream refreshes do not count as new local lessons. Publication, source maintenance and import have separate event types and are excluded from task success rates. Historical Memo receipts are classified at read time.
+
+### Compare experiences and explain a check
+
+Dream groups distinct active Memos by shared tags and offers up to eight groups for comparison. If a group spans different sets of source paths and every entry has the same takeaway, it can suggest that wording as a candidate. Review the individual examples before generalizing. This deterministic pass neither invents a cause nor publishes a rule.
+
+Optionally add `"memo_id": "language"` to a workspace rule in a [rulepack](../schemas/rulepack.v1.schema.json). A matching diff violation can point to the current lesson from the owning workspace. Check its `source_status` separately from the diff verdict. Missing or stale knowledge leaves the finding intact. This link does not run checks on its own, change CI, or grant permission to execute a validator.
