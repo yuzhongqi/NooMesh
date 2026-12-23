@@ -88,10 +88,10 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {"task_run": {"type": "string"}},
                      "additionalProperties": False}},
     {"name": "local_learning_porting_plan",
-     "description": "Mandatory gate before editing production code on cross-platform alignment tasks (iOS/Web -> Android). "
+     "description": "Mandatory gate before editing production code on cross-platform alignment tasks. "
                     "Verifies that black_box_behaviors contain zero foreign source leaks, that each local_precedents file "
                     "exists in the target workspace and was already read with `view`, and that stack_plan separates "
-                    "`prerequisite` ChangeGate branches from `feature` UX branches.",
+                    "`prerequisite` gated branches from `feature` UX branches.",
      "inputSchema": {"type": "object", "properties": {
          "cwd": {"type": "string"},
          "session": {"type": "string"},
@@ -121,9 +121,9 @@ TOOLS = [
          "required": ["cwd", "session", "black_box_behaviors", "local_precedents", "stack_plan"],
          "additionalProperties": False}},
     {"name": "local_learning_audit_diff",
-     "description": "Run zero-model deterministic structural gates over git diff and modified files before committing, "
-                    "pushing, or opening/updating a PR: checks single_gate_owner, composite_eligibility_bypass, "
-                    "state_reset_completeness, layer_purity_and_choke_point, and pr_scope_and_stack_split.",
+     "description": "Run zero-model deterministic structural gates configured by the workspace's active rulepacks "
+                    "(plus baseline diff-scope limits) over git diff and modified files before committing, "
+                    "pushing, or opening/updating a PR.",
      "inputSchema": {"type": "object", "properties": {
          "cwd": {"type": "string"},
          "session": {"type": "string"},

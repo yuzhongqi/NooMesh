@@ -393,6 +393,22 @@ class Store:
                 body TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 PRIMARY KEY(session, epoch));
+            CREATE TABLE IF NOT EXISTS rulepacks (
+                id TEXT NOT NULL,
+                workspace TEXT NOT NULL REFERENCES workspaces(id),
+                version INTEGER NOT NULL,
+                lifecycle TEXT NOT NULL,
+                body TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(workspace, id));
+            CREATE TABLE IF NOT EXISTS rulepack_versions (
+                workspace TEXT NOT NULL,
+                id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                body TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                PRIMARY KEY(workspace, id, version));
         """)
         trace_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(tool_traces)")}
         if "detail" not in trace_cols:

@@ -18,6 +18,7 @@ from .lifecycle import SOURCE_PROVENANCE_KINDS, record as record_usage
 from .memos import validate_memo
 from .notifier import default_machine_name
 from .privacy import sanitize
+from .rulepacks import validate_rulepack
 from .solutions import all_steps, check_preconditions, validate_spec as validate_solution_spec
 from .tokens import build_token_profiles, record_token_baseline
 
@@ -341,6 +342,46 @@ def export_bundle(store: Store, workspace: Optional[str] = None,
         _assert_no_local_paths(safe_theme, f"Theme {row['id']}")
         themes_out.append(safe_theme)
 
+    # 5) Active Workspace Rulepacks + lineage chain
+    rulepacks_out: List[Dict[str, Any]] = []
+    for row in store.db.execute(
+        "SELECT * FROM rulepacks WHERE workspace=? AND lifecycle='active' ORDER BY id", (ws,)
+    ):
+        spec = json.loads(row["body"])
+        safe_spec, redactions = sanitize(spec, key)
+        require(not redactions, f"Rulepack {row['id']} contains unredacted sensitive data")
+        _assert_no_local_paths(safe_spec, f"Rulepack {row['id']}")
+
+        history_rows = store.db.execute(
+            "SELECT version, body FROM rulepack_versions WHERE workspace=? AND id=? ORDER BY version ASC",
+            (ws, row["id"]),
+        ).fetchall()
+        lineage_chain = [_portable_fingerprint("rulepack", json.loads(h["body"])) for h in history_rows]
+        cur_sha = _portable_fingerprint("rulepack", safe_spec)
+        if not lineage_chain or lineage_chain[-1] != cur_sha:
+            lineage_chain.append(cur_sha)
+        parent_sha = lineage_chain[-2] if len(lineage_chain) >= 2 else None
+
+        rulepacks_out.append({
+            "schema": ITEM_SCHEMA,
+            "kind": "rulepack",
+            "id": row["id"],
+            "workspace": ws,
+            "platform": platform,
+            "lineage": {
+                "content_sha256": cur_sha,
+                "parent_sha256": parent_sha,
+                "ancestors": lineage_chain[:-1][-16:],
+                "origin_machine": origin,
+                "updated_at": row["updated_at"],
+            },
+            "human_layer": {
+                "title": str(safe_spec.get("title") or row["id"]),
+                "rule_count": len(safe_spec.get("rules", [])),
+            },
+            "spec": safe_spec,
+        })
+
     total_acq_tokens = (
         sum(m["economics"]["acquisition_tokens"] for m in memos_out)
         + sum(c["economics"]["acquisition_tokens"] for c in claims_out)
@@ -352,6 +393,7 @@ def export_bundle(store: Store, workspace: Optional[str] = None,
         "doctrine/claims.json": canonical(claims_out).encode("utf-8"),
         "doctrine/solutions.json": canonical(solutions_out).encode("utf-8"),
         "doctrine/themes.json": canonical(themes_out).encode("utf-8"),
+        "doctrine/rulepacks.json": canonical(rulepacks_out).encode("utf-8"),
     }
     for sha, blob_bytes in sorted(evidence_blobs.items()):
         files_payload[f"evidence/{sha}.blob"] = blob_bytes
@@ -369,6 +411,7 @@ def export_bundle(store: Store, workspace: Optional[str] = None,
             "claims": len(claims_out),
             "solutions": len(solutions_out),
             "themes": len(themes_out),
+            "rulepacks": len(rulepacks_out),
             "evidence_blobs": len(evidence_blobs),
             "acquisition_tokens": total_acq_tokens,
         },
@@ -424,6 +467,10 @@ def inspect_bundle(bundle_path: Path) -> Dict[str, Any]:
     memos = json.loads(members["doctrine/memos.json"].decode("utf-8"))
     claims = json.loads(members["doctrine/claims.json"].decode("utf-8"))
     solutions = json.loads(members["doctrine/solutions.json"].decode("utf-8"))
+    rulepacks = (
+        json.loads(members["doctrine/rulepacks.json"].decode("utf-8"))
+        if "doctrine/rulepacks.json" in members else []
+    )
     return {
         "status": "BUNDLE_VALID",
         "bundle_path": str(bundle_path.expanduser().resolve()),
@@ -433,6 +480,7 @@ def inspect_bundle(bundle_path: Path) -> Dict[str, Any]:
             "memos": [{"id": m["id"], "title": m["human_layer"]["title"]} for m in memos],
             "claims": [{"id": c["id"], "title": c["human_layer"]["title"]} for c in claims],
             "solutions": [{"id": s["id"], "title": s["human_layer"]["title"]} for s in solutions],
+            "rulepacks": [{"id": r["id"], "title": r["human_layer"]["title"]} for r in rulepacks],
         },
     }
 
@@ -511,6 +559,10 @@ def import_bundle(store: Store, bundle_path: Path,
     claims_in = json.loads(members["doctrine/claims.json"].decode("utf-8"))
     solutions_in = json.loads(members["doctrine/solutions.json"].decode("utf-8"))
     themes_in = json.loads(members["doctrine/themes.json"].decode("utf-8"))
+    rulepacks_in = (
+        json.loads(members["doctrine/rulepacks.json"].decode("utf-8"))
+        if "doctrine/rulepacks.json" in members else []
+    )
     for item in (*memos_in, *claims_in, *solutions_in):
         validate_portable_baselines(item.get("economics", {}).get("investigation_baselines", []))
 
@@ -988,6 +1040,85 @@ def import_bundle(store: Store, bundle_path: Path,
                     themes_merged += 1
         # Invalidate cached derived context views so next query reflects imported doctrine immediately
         store.db.execute("DELETE FROM context_views")
+
+    # 5) Import Workspace Rulepacks with lineage merge & fail-closed validation
+    for item in rulepacks_in:
+        rid = str(item["id"])
+        identifier(rid, "Rulepack ID")
+        remote_spec = _rewrite_workspace_spec("rulepack", item["spec"], ws)
+        safe_spec, redactions = sanitize(remote_spec, key)
+        require(not redactions, f"Bundle rulepack {rid} failed local privacy check")
+        _assert_no_local_paths(safe_spec, f"Bundle rulepack {rid}")
+        validate_rulepack(store, safe_spec)
+
+        remote_sha = _portable_fingerprint("rulepack", safe_spec)
+        lineage = item.get("lineage", {})
+        require(lineage.get("content_sha256") == remote_sha, f"Lineage SHA mismatch on rulepack {rid}")
+        ancestors = set(lineage.get("ancestors") or [])
+        if lineage.get("parent_sha256"):
+            ancestors.add(lineage["parent_sha256"])
+
+        body_str = canonical(safe_spec)
+        fp = digest(body_str.encode("utf-8"))
+        ts = now()
+        action = "IMPORTED"
+        with store.transaction():
+            local_row = store.db.execute(
+                "SELECT * FROM rulepacks WHERE workspace=? AND id=?", (ws, rid)
+            ).fetchone()
+            if local_row is not None:
+                local_sha = _portable_fingerprint("rulepack", json.loads(local_row["body"]))
+                if local_sha == remote_sha and local_row["lifecycle"] == "active":
+                    counts["noop"] += 1
+                    action = "NOOP"
+                else:
+                    local_hist = {
+                        _portable_fingerprint("rulepack", json.loads(r["body"]))
+                        for r in store.db.execute(
+                            "SELECT body FROM rulepack_versions WHERE workspace=? AND id=?", (ws, rid)
+                        )
+                    }
+                    if remote_sha in local_hist:
+                        counts["noop"] += 1
+                        action = "LOCAL_NEWER_KEPT"
+                    elif local_sha in ancestors:
+                        new_ver = int(local_row["version"]) + 1
+                        store.db.execute(
+                            "UPDATE rulepacks SET version=?,lifecycle='active',body=?,fingerprint=?,updated_at=? "
+                            "WHERE workspace=? AND id=?",
+                            (new_ver, body_str, fp, ts, ws, rid),
+                        )
+                        store.db.execute(
+                            "INSERT INTO rulepack_versions VALUES (?,?,?,?,?)",
+                            (ws, rid, new_ver, body_str, fp),
+                        )
+                        counts["fast_forwarded"] += 1
+                        action = "FAST_FORWARDED"
+                    else:
+                        _record_conflict(store, ws, "rulepack", rid, local_sha, remote_sha, origin_machine, item)
+                        counts["conflicts"] += 1
+                        action = "CONFLICT_PENDING"
+            else:
+                store.db.execute(
+                    "INSERT INTO rulepacks VALUES (?,?,?,?,?,?,?)",
+                    (rid, ws, 1, "active", body_str, fp, ts),
+                )
+                store.db.execute(
+                    "INSERT INTO rulepack_versions VALUES (?,?,?,?,?)",
+                    (ws, rid, 1, body_str, fp),
+                )
+                counts["imported"] += 1
+            store.db.execute("DELETE FROM context_views")
+
+        if action != "CONFLICT_PENDING":
+            counts["applicable"] += 1
+        item_reports.append({
+            "kind": "rulepack",
+            "id": rid,
+            "title": str(safe_spec.get("title") or rid),
+            "action": action,
+            "local_status": "APPLICABLE" if action != "CONFLICT_PENDING" else "CONFLICT_PENDING",
+        })
 
     return {
         "status": "BUNDLE_IMPORTED",

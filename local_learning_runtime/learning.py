@@ -10,7 +10,7 @@ import sqlite3
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import AbstractSet, Any, Dict, List, Optional
 
 from .core import (Store, RuntimeErrorBase, canonical, digest, file_digest, identifier,
                    json_pointer, now, object_fields, require)
@@ -29,7 +29,7 @@ EN_STOPWORDS = {
     "upon", "very", "via", "was", "we", "were", "what", "when", "where", "which",
     "while", "who", "whom", "why", "will", "with", "within", "without", "would",
     "you", "your", "also", "just", "now", "after", "before", "between", "during",
-    "all", "any", "both", "each", "more", "most", "android", "ios", "officemobile",
+    "all", "any", "both", "each", "more", "most", "android", "ios",
 }
 LOW_SALIENCE_TERMS = {
     "pr", "ui", "fix", "bug", "issue", "error", "test", "tests", "debug", "build",
@@ -393,16 +393,17 @@ def graph(store: Store, workspace: str) -> Dict[str, Any]:
             "authority": "Projection of task_runs/milestones/claims, not a second fact store."}
 
 
-def tokenize(text: str) -> set:
+def tokenize(text: str, extra_stopwords: Optional[AbstractSet[str]] = None) -> set:
+    stopwords = EN_STOPWORDS | extra_stopwords if extra_stopwords else EN_STOPWORDS
     lower = text.lower()
     words = {
         word for word in re.findall(r"[a-z0-9_]+", lower)
-        if len(word) >= 2 and word not in EN_STOPWORDS
+        if len(word) >= 2 and word not in stopwords
     }
     for camel in re.findall(r"[A-Za-z][A-Za-z0-9]*[a-z][A-Z][A-Za-z0-9]*|[A-Z]{2,}[a-z][A-Za-z0-9]*", text):
         for part in re.findall(r"[A-Z]+(?=[A-Z][a-z]|\b)|[A-Z]?[a-z]+|[0-9]+", camel):
             sub = part.lower()
-            if len(sub) >= 2 and sub not in EN_STOPWORDS:
+            if len(sub) >= 2 and sub not in stopwords:
                 words.add(sub)
     cleaned = lower
     for phrase in ZH_STOP_PHRASES:
@@ -479,7 +480,9 @@ def search(store: Store, cwd: Path, query: str, session: str,
     workspace = found["workspace"]
     scope_workspaces = federated_workspaces(store, workspace)
     scope_set = set(scope_workspaces)
-    terms = tokenize(query)
+    from .rulepacks import load_effective_rulepack
+    extra_sw = load_effective_rulepack(store, workspace)["extra_stopwords"]
+    terms = tokenize(query, extra_sw)
     theme_members = matching_theme_members(store, scope_set, terms)
     candidates = []
     owner_by_key: Dict[Any, str] = {}
@@ -890,6 +893,8 @@ def forget_workspace(store: Store, workspace: str, approve: bool) -> Dict[str, A
         store.db.execute("DELETE FROM solutions WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM memo_versions WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM memos WHERE workspace=?", (workspace,))
+        store.db.execute("DELETE FROM rulepack_versions WHERE workspace=?", (workspace,))
+        store.db.execute("DELETE FROM rulepacks WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM state WHERE key=?", ("last_dream:" + workspace,))
         store.db.execute("DELETE FROM themes WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM preferences WHERE workspace=?", (workspace,))

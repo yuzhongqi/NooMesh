@@ -16,15 +16,15 @@ class ProactiveInboxTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.repo_a = self.root / "officemobile"
-        self.repo_b = self.root / "ocm"
+        self.repo_a = self.root / "demo-app"
+        self.repo_b = self.root / "demo-sdk"
         self.repo_a.mkdir()
         self.repo_b.mkdir()
-        (self.repo_a / "bxlconfig.json").write_text("{}\n", encoding="utf-8")
+        (self.repo_a / "buildconfig.json").write_text("{}\n", encoding="utf-8")
         self.store = Store(self.root / "state")
-        self.store.register("officemobile/android", self.repo_a, "android")
-        self.store.register("ocm/android", self.repo_b, "android")
-        authorize(self.store, ["officemobile/android", "ocm/android"], True)
+        self.store.register("demo-app/android", self.repo_a, "android")
+        self.store.register("demo-sdk/android", self.repo_b, "android")
+        authorize(self.store, ["demo-app/android", "demo-sdk/android"], True)
         configure_inbox(
             self.store, True,
             reader_url="http://127.0.0.1:9999/reader?sig=secret123",
@@ -43,10 +43,10 @@ class ProactiveInboxTests(unittest.TestCase):
         self.assertEqual(d["prompt"], "check git status")
         self.assertTrue(parse_proactive_directive("/session")["list_only"])
         self.assertTrue(parse_proactive_directive("/sessions")["list_only"])
-        self.assertTrue(parse_proactive_directive("/new @ocm inspect WidgetService")["force_new"])
+        self.assertTrue(parse_proactive_directive("/new @demo-sdk inspect WidgetService")["force_new"])
 
-        register_live_session(self.store, "sess-om-1111", "copilot", str(self.repo_a), "Theme setup")
-        register_live_session(self.store, "sess-ocm-2222", "copilot", str(self.repo_b), "OCM SDK banner")
+        register_live_session(self.store, "sess-app-1111", "copilot", str(self.repo_a), "Theme setup")
+        register_live_session(self.store, "sess-sdk-2222", "copilot", str(self.repo_b), "SDK banner")
 
         # 1) First poll initializes cursor without replaying historical chat messages.
         init_res = poll_proactive_inbox(self.store, messages_override=[
@@ -54,27 +54,27 @@ class ProactiveInboxTests(unittest.TestCase):
              "body": {"content": "<p>old message</p>"}},
         ])
         self.assertEqual(init_res["status"], "INITIALIZED_CURSOR")
-        self.assertEqual(claim_proactive_message(self.store, "sess-ocm-2222")["status"], "EMPTY")
+        self.assertEqual(claim_proactive_message(self.store, "sess-sdk-2222")["status"], "EMPTY")
 
-        # 2) Bot message, other-Mac message, and domain-matched OCM message arrive.
+        # 2) Bot message, other-Mac message, and domain-matched SDK message arrive.
         second = poll_proactive_inbox(self.store, messages_override=[
             {"id": "101", "messageType": "message", "from": {"application": {"displayName": "Workflows"}},
              "body": {"content": "<p>Bot notification</p>"}},
             {"id": "102", "messageType": "message", "from": {"user": {"displayName": "User"}},
              "body": {"content": "<p>@MacStudio check status</p>"}},
             {"id": "103", "messageType": "message", "from": {"user": {"displayName": "User"}},
-             "body": {"content": "<p>@MBP-3 check ocm banner logic</p>"}},
+             "body": {"content": "<p>@MBP-3 check sdk banner logic</p>"}},
         ])
         actions = {item["message_id"]: item for item in second["processed"]}
         self.assertNotIn("101", actions)
         self.assertEqual(actions["102"]["action"], "IGNORED_OTHER_MACHINE")
         self.assertEqual(actions["103"]["action"], "QUEUED_TO_LIVE_SESSION")
-        self.assertEqual(actions["103"]["session"], "sess-ocm-2222")
+        self.assertEqual(actions["103"]["session"], "sess-sdk-2222")
 
-        claimed = claim_proactive_message(self.store, "sess-ocm-2222")
+        claimed = claim_proactive_message(self.store, "sess-sdk-2222")
         self.assertEqual(claimed["status"], "CLAIMED")
-        self.assertEqual(claimed["prompt"], "check ocm banner logic")
-        self.assertEqual(claim_proactive_message(self.store, "sess-ocm-2222")["status"], "EMPTY")
+        self.assertEqual(claimed["prompt"], "check sdk banner logic")
+        self.assertEqual(claim_proactive_message(self.store, "sess-sdk-2222")["status"], "EMPTY")
 
     def test_spawns_new_session_when_no_live_session_or_forced_new(self):
         poll_proactive_inbox(self.store, messages_override=[{"id": "200"}])
@@ -82,7 +82,7 @@ class ProactiveInboxTests(unittest.TestCase):
             out = poll_proactive_inbox(self.store, messages_override=[
                 {"id": "201", "messageType": "message",
                  "from": {"user": {"displayName": "User"}},
-                 "body": {"content": "<p>/new @ocm summarize recent commits</p>"}},
+                 "body": {"content": "<p>/new @demo-sdk summarize recent commits</p>"}},
             ])
         self.assertEqual(out["processed"][0]["action"], "SPAWNED_NEW_SESSION")
         self.assertEqual(out["processed"][0]["cwd"], str(self.repo_b.resolve()))
@@ -97,26 +97,26 @@ class ProactiveInboxTests(unittest.TestCase):
         self.assertFalse(ctx_res["isError"])
 
         # Invocation containing spaces is normalized cleanly instead of failing validation.
-        sha = file_digest(self.repo_a / "bxlconfig.json")
+        sha = file_digest(self.repo_a / "buildconfig.json")
         spec = {
-            "schema": "llr.solution.v1", "id": "cfg-id", "workspace": "officemobile/android",
-            "problem": {"intent": "cfg", "goal": "Verify bxlconfig", "patterns": ["check {p}"]},
-            "parameters": {"p": {"type": "string", "enum": ["bxlconfig.json"]}},
+            "schema": "llr.solution.v1", "id": "cfg-id", "workspace": "demo-app/android",
+            "problem": {"intent": "cfg", "goal": "Verify buildconfig", "patterns": ["check {p}"]},
+            "parameters": {"p": {"type": "string", "enum": ["buildconfig.json"]}},
             "preconditions": [{"kind": "file_sha256", "path": {"input": "p"}, "expected": sha}],
             "steps": [{"id": "s1", "op": "inspect_file", "path": {"input": "p"}}],
             "postconditions": [{"step": "s1", "pointer": "/sha256", "expected": sha}],
             "result": {"sha256": {"step": "s1", "pointer": "/sha256"}},
-            "boundaries": ["bxlconfig only"],
+            "boundaries": ["buildconfig only"],
         }
         propose_solution(self.store, spec, 0, True)
-        execute_solution(self.store, "officemobile/android", "cfg-id", "train", "c1",
-                         {"p": "bxlconfig.json"}, {}, True, True)
+        execute_solution(self.store, "demo-app/android", "cfg-id", "train", "c1",
+                         {"p": "buildconfig.json"}, {}, True, True)
         exec_res = respond(self.store, {"method": "tools/call", "params": {
             "name": "local_experience_execute",
             "arguments": {
-                "workspace": "officemobile/android", "solution": "cfg-id",
+                "workspace": "demo-app/android", "solution": "cfg-id",
                 "session": "s-mcp", "invocation": "eval task 3a with spaces",
-                "parameters": {"p": "bxlconfig.json"}, "conditions": {},
+                "parameters": {"p": "buildconfig.json"}, "conditions": {},
             },
         }})
         self.assertFalse(exec_res["isError"])

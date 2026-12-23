@@ -7,10 +7,11 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .core import RuntimeErrorBase, Store, canonical, now, object_fields, require
 from .discovery import discover, federated_workspaces
+from .rulepacks import DEFAULT_TARGET_SOURCE_EXTENSIONS, load_effective_rulepack
 
 _ANDROID_RE = re.compile(r"(?<![a-z0-9_])android(?![a-z0-9_])|安卓", re.I)
 _IOS_RE = re.compile(r"(?<![a-z0-9_])ios(?![a-z0-9_])|苹果|\.swift\b", re.I)
-_WEB_RE = re.compile(r"(?<![a-z0-9_])(?:web|1js)(?![a-z0-9_])|网页端|web\s*端", re.I)
+_WEB_RE = re.compile(r"(?<![a-z0-9_])web(?![a-z0-9_])|网页端|web\s*端", re.I)
 
 _REF_CUE_Patterns = {
     "ios": re.compile(
@@ -20,7 +21,7 @@ _REF_CUE_Patterns = {
     ),
     "web": re.compile(
         r"(?:看|参考|对比|对照|对齐|移植|复刻|借鉴|port\s+from|align\s+with|match|compare\s+with)"
-        r"[^。\n]{0,36}?(?:web|1js|网页)",
+        r"[^。\n]{0,36}?(?:web|网页)",
         re.I,
     ),
     "android": re.compile(
@@ -45,10 +46,7 @@ _TARGET_CUE_PATTERNS = {
     ),
 }
 
-_FOREIGN_LEAK_RE = re.compile(
-    r"\.swift\b|\.tsx\b|ocm/ios/|officemobile/ios/|CopilotChatViewModel\+|\b1js/",
-    re.I,
-)
+_BASE_FOREIGN_LEAK_RE = re.compile(r"\.swift\b|\.tsx\b|\.jsx\b", re.I)
 
 EDIT_TOOLS = frozenset({
     "edit", "create", "apply_patch", "MultiEdit", "Write", "Edit",
@@ -248,38 +246,81 @@ def has_viewed_file(store: Store, session: str, epoch: int, resolved_file: Path)
     return False
 
 
-def is_foreign_reference_source(
-    path: str,
-    target_platform: str,
-    reference_platforms: Sequence[str],
-) -> bool:
-    norm = normalize_track_path(path).lower()
-    refs = set(reference_platforms)
-    if target_platform == "android":
-        if "ios" in refs:
-            if norm.endswith((".swift", ".m", ".mm")) or "/ios/" in norm or norm.startswith("ios/"):
-                return True
-        if "web" in refs:
-            if norm.endswith((".tsx", ".jsx")) or "/1js/" in norm or norm.startswith("1js/"):
-                return True
-    elif target_platform == "ios" and "android" in refs:
-        if norm.endswith(".kt") or "/android/" in norm or norm.startswith("android/"):
+def _matches_foreign_prefix(norm_lower: str, prefixes: Sequence[str]) -> bool:
+    for pref in prefixes:
+        clean = pref.strip().replace("\\", "/").lower()
+        if not clean:
+            continue
+        stripped = clean.lstrip("/")
+        if clean in norm_lower or norm_lower.startswith(stripped) or ("/" + stripped) in norm_lower:
             return True
     return False
 
 
-def is_target_production_source(path: str, workspace_roots: Sequence[Path]) -> bool:
+def _has_foreign_leak(text: str, porting_cfg: Optional[Dict[str, Any]] = None) -> bool:
+    if _BASE_FOREIGN_LEAK_RE.search(text):
+        return True
+    if porting_cfg:
+        for rx in porting_cfg.get("foreign_leak_regexes") or ():
+            if re.search(rx, text, re.I):
+                return True
+    return False
+
+
+def is_foreign_reference_source(
+    path: str,
+    target_platform: str,
+    reference_platforms: Sequence[str],
+    porting_cfg: Optional[Dict[str, Any]] = None,
+) -> bool:
+    norm = normalize_track_path(path).lower()
+    refs = set(reference_platforms)
+    extra_prefixes = (porting_cfg or {}).get("foreign_path_prefixes") or {}
+    if target_platform == "android":
+        if "ios" in refs:
+            if (norm.endswith((".swift", ".m", ".mm")) or "/ios/" in norm or norm.startswith("ios/")
+                    or _matches_foreign_prefix(norm, extra_prefixes.get("ios", ()))):
+                return True
+        if "web" in refs:
+            if (norm.endswith((".tsx", ".jsx")) or "/web/" in norm or norm.startswith("web/")
+                    or _matches_foreign_prefix(norm, extra_prefixes.get("web", ()))):
+                return True
+    elif target_platform == "ios" and "android" in refs:
+        if (norm.endswith(".kt") or "/android/" in norm or norm.startswith("android/")
+                or _matches_foreign_prefix(norm, extra_prefixes.get("android", ()))):
+            return True
+    return False
+
+
+def is_target_production_source(
+    path: str,
+    workspace_roots: Sequence[Path],
+    porting_cfg: Optional[Dict[str, Any]] = None,
+) -> bool:
     norm = normalize_track_path(path)
     low = norm.lower()
-    if not low.endswith((".kt", ".java", ".xml", ".resT".lower(), ".gradle.kts")):
+    exts = tuple(
+        ext.lower()
+        for ext in ((porting_cfg or {}).get("target_source_extensions") or DEFAULT_TARGET_SOURCE_EXTENSIONS)
+    )
+    if not low.endswith(exts):
         return False
     if "/test/" in low or "/androidtest/" in low or low.endswith("test.kt") or low.endswith("tests.kt"):
         return False
     if "/.copilot/" in low or "/.codex/" in low or "/.local-learning-runtime/" in low:
         return False
+    candidates = [norm]
+    try:
+        as_path = Path(norm)
+        if as_path.is_absolute():
+            resolved_norm = normalize_track_path(str(as_path.resolve()))
+            if resolved_norm != norm:
+                candidates.append(resolved_norm)
+    except OSError:
+        pass
     for root in workspace_roots:
         root_str = normalize_track_path(str(root.resolve()))
-        if norm.startswith(root_str + "/"):
+        if any(c.startswith(root_str + "/") for c in candidates):
             return True
     return "/src/main/" in low or "/loc/" in low
 
@@ -318,6 +359,10 @@ def build_porting_directive(
     epoch: int,
 ) -> Dict[str, Any]:
     precedents = collect_workspace_precedents(store, primary_workspace)
+    porting_cfg = load_effective_rulepack(store, primary_workspace)["porting"]
+    gate_term = porting_cfg.get("prerequisite_gate_term", "ChangeGate")
+    target_plat = store.workspace(primary_workspace)["platform"]
+    target_label = "Android" if target_plat == "android" else ("iOS" if target_plat == "ios" else "target-platform")
     return {
         "schema": "llr.porting_gate.v1",
         "workspace": primary_workspace,
@@ -325,9 +370,9 @@ def build_porting_directive(
         "porting_state": "NEEDS_PLAN",
         "reference_platforms": list(reference_platforms),
         "mandatory_workflow": [
-            "STEP 1 (Black-Box Subagent Isolation): NEVER read iOS (*.swift / ocm/ios/**) or Web (1JS *.ts*) source/PR diffs in the main agent. Delegate reference reading to a read-only `explore` subagent that returns ONLY a code-free Black-Box Behavior & Protocol Table (triggers, network call counts, DTO fields, UI state transitions, edge cases; zero foreign class/method/file names).",
-            "STEP 2 (1:1 Local Android Precedent Mapping): Read the matching existing Android precedent files in `precedent_catalog` below with `view` before designing any class or UseCase.",
-            "STEP 3 (Baseline-Gap vs Feature Stack Split): Call `local_learning_porting_plan` to register (a) the black-box behaviors, (b) the viewed Android precedent files, and (c) `stack_plan` separating `prerequisite` baseline/transport/catalog fixes (each with its own default-on `OcmChangeGate` and separate PR branch) from `feature` UX changes.",
+            "STEP 1 (Black-Box Subagent Isolation): NEVER read foreign-platform source files or PR diffs directly in the main agent. Delegate reference reading to a read-only `explore` subagent that returns ONLY a code-free Black-Box Behavior & Protocol Table (triggers, network call counts, DTO fields, UI state transitions, edge cases; zero foreign class/method/file names).",
+            f"STEP 2 (1:1 Local {target_label} Precedent Mapping): Read the matching existing {target_label} precedent files in `precedent_catalog` below with `view` before designing any class or UseCase.",
+            f"STEP 3 (Baseline-Gap vs Feature Stack Split): Call `local_learning_porting_plan` to register (a) the black-box behaviors, (b) the viewed {target_label} precedent files, and (c) `stack_plan` separating `prerequisite` baseline/transport/catalog fixes (each with its own default-on `{gate_term}` and separate PR branch) from `feature` UX changes.",
         ],
         "precedent_catalog": precedents[:12],
     }
@@ -381,6 +426,7 @@ def submit_porting_plan(
     require(found["status"] == "DISCOVERED", "Porting plan workspace discovery: " + found["status"])
     workspace = found["workspace"]
 
+    porting_cfg = load_effective_rulepack(store, workspace)["porting"]
     require(isinstance(black_box_behaviors, list) and 1 <= len(black_box_behaviors) <= 24,
             "black_box_behaviors must contain 1-24 behavior rows")
     for idx, row in enumerate(black_box_behaviors):
@@ -389,7 +435,7 @@ def submit_porting_plan(
             val = row.get(key)
             require(isinstance(val, str) and 1 <= len(val.strip()) <= 600,
                     f"black_box_behaviors[{idx}].{key} must be 1-600 chars")
-            require(not _FOREIGN_LEAK_RE.search(val),
+            require(not _has_foreign_leak(val, porting_cfg),
                     f"black_box_behaviors[{idx}].{key} leaks foreign source paths/classes; keep strictly black-box")
 
     require(isinstance(local_precedents, list) and 1 <= len(local_precedents) <= 16,

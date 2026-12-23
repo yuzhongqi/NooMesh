@@ -14,7 +14,9 @@ from local_learning_runtime.learning import authorize, register_runner, search
 from local_learning_runtime.investigation import record_time, time_report, time_summary
 from local_learning_runtime.menubar import menubar_snapshot
 from local_learning_runtime.memos import propose_memo
+from local_learning_runtime.rulepacks import set_rulepack
 from local_learning_runtime.solutions import execute_solution, propose_solution, route
+from local_learning_runtime.structural_gates import audit_diff
 
 
 class PortableBundleTests(unittest.TestCase):
@@ -31,7 +33,7 @@ class PortableBundleTests(unittest.TestCase):
         (self.repo_a / "FeatureOnlyOnBranchA.kt").write_text(
             "object FeatureOnlyOnBranchA {\n    const val ENABLED = true\n}\n", encoding="utf-8"
         )
-        (self.repo_a / "bxlconfig.json").write_text('{"SealSourceDirectory": false}\n', encoding="utf-8")
+        (self.repo_a / "buildconfig.json").write_text('{"strictMode": false}\n', encoding="utf-8")
 
         self.store_a = Store(self.root / "mac_a_state")
         self.store_a.register("demo/android", self.repo_a, "android")
@@ -40,14 +42,14 @@ class PortableBundleTests(unittest.TestCase):
         # Simulate Mac B checkout at a completely different path (/.../mac_b/checkout):
         # - NetworkService.kt has extra comments (different SHA-256, same symbols -> SOFT_DRIFT!)
         # - FeatureOnlyOnBranchA.kt does NOT exist on Mac B yet (-> BRANCH_MISMATCH!)
-        # - bxlconfig.json is identical (-> APPLICABLE zero-model P/R/Q execution!)
+        # - buildconfig.json is identical (-> APPLICABLE zero-model P/R/Q execution!)
         self.repo_b = self.root / "mac_b" / "checkout"
         self.repo_b.mkdir(parents=True)
         (self.repo_b / "NetworkService.kt").write_text(
             "// Local edit on Mac B\nclass NetworkService {\n    fun connect() = true\n}\n",
             encoding="utf-8",
         )
-        (self.repo_b / "bxlconfig.json").write_text('{"SealSourceDirectory": false}\n', encoding="utf-8")
+        (self.repo_b / "buildconfig.json").write_text('{"strictMode": false}\n', encoding="utf-8")
 
         self.store_b = Store(self.root / "mac_b_state")
         self.store_b.register("demo/android", self.repo_b, "android")
@@ -141,24 +143,24 @@ class PortableBundleTests(unittest.TestCase):
         })
         self.store_a.accept(cand["candidate_id"], 0, None, True)
 
-        # 4) Verified pure-file P/R/Q Solution contract on bxlconfig.json
-        bxl_sha = file_digest(self.repo_a / "bxlconfig.json")
+        # 4) Verified pure-file P/R/Q Solution contract on buildconfig.json
+        cfg_sha = file_digest(self.repo_a / "buildconfig.json")
         propose_solution(self.store_a, {
             "schema": "llr.solution.v1",
-            "id": "verify-bxlconfig-seal",
+            "id": "verify-buildconfig-strict",
             "workspace": "demo/android",
             "problem": {
-                "intent": "bxlconfig-check",
-                "goal": "Verify bxlconfig.json baseline digest with zero model calls",
+                "intent": "buildconfig-check",
+                "goal": "Verify buildconfig.json baseline digest with zero model calls",
                 "patterns": ["verify {target_file} baseline"],
             },
             "parameters": {
-                "target_file": {"type": "string", "enum": ["bxlconfig.json"]},
+                "target_file": {"type": "string", "enum": ["buildconfig.json"]},
             },
             "preconditions": [{
                 "kind": "file_sha256",
                 "path": {"input": "target_file"},
-                "expected": bxl_sha,
+                "expected": cfg_sha,
             }],
             "steps": [{
                 "id": "inspect",
@@ -168,14 +170,14 @@ class PortableBundleTests(unittest.TestCase):
             "postconditions": [{
                 "step": "inspect",
                 "pointer": "/sha256",
-                "expected": bxl_sha,
+                "expected": cfg_sha,
             }],
             "result": {"verified_sha": {"step": "inspect", "pointer": "/sha256"}},
-            "boundaries": ["Only attests bxlconfig.json file digest"],
+            "boundaries": ["Only attests buildconfig.json file digest"],
         }, expected_version=0, approve=True)
         execute_solution(
-            self.store_a, "demo/android", "verify-bxlconfig-seal", "train-a",
-            "case-bxl", {"target_file": "bxlconfig.json"}, {},
+            self.store_a, "demo/android", "verify-buildconfig-strict", "train-a",
+            "case-cfg", {"target_file": "buildconfig.json"}, {},
             verify_candidate=True, approve=True,
         )
 
@@ -184,7 +186,7 @@ class PortableBundleTests(unittest.TestCase):
         runner_script.write_text('print(\'{"ok": true}\')\n', encoding="utf-8")
         register_runner(self.store_a, "demo/android", "local-check", {
             "argv": [sys.executable, str(runner_script)],
-            "conditions": {"artifact_sha256": bxl_sha},
+            "conditions": {"artifact_sha256": cfg_sha},
             "checks": [{"pointer": "/ok", "expected": True}],
             "title": "Local runner check",
             "anchors": [],
@@ -201,7 +203,7 @@ class PortableBundleTests(unittest.TestCase):
                 "patterns": ["run local script check"],
             },
             "parameters": {},
-            "preconditions": [{"kind": "file_sha256", "path": "bxlconfig.json", "expected": bxl_sha}],
+            "preconditions": [{"kind": "file_sha256", "path": "buildconfig.json", "expected": cfg_sha}],
             "steps": [{
                 "id": "run1",
                 "op": "run_validator",
@@ -249,7 +251,7 @@ class PortableBundleTests(unittest.TestCase):
         self.assertEqual(imp["counts"]["conflicts"], 0)
         # NetworkService.kt memo + claim -> SOFT_DRIFT (2)
         # FeatureOnlyOnBranchA.kt memo -> BRANCH_MISMATCH (1)
-        # bxlconfig.json pure-file solution -> APPLICABLE (1)
+        # buildconfig.json pure-file solution -> APPLICABLE (1)
         # runner-backed-sol -> RUNNER_REAPPROVAL_REQUIRED (1)
         self.assertEqual(imp["counts"]["soft_drift"], 2)
         self.assertEqual(imp["counts"]["branch_mismatch"], 1)
@@ -285,13 +287,13 @@ class PortableBundleTests(unittest.TestCase):
         # Pure-file P/R/Q contract imported from Mac A executes on Mac B with 0 model calls!
         routed = route(
             self.store_b, self.repo_b,
-            "verify bxlconfig.json baseline",
+            "verify buildconfig.json baseline",
             "mac-b-sess-2",
         )
         self.assertEqual(routed["status"], "LOCAL_READY")
         solved = execute_solution(
-            self.store_b, "demo/android", "verify-bxlconfig-seal",
-            "mac-b-sess-2", "inv-1", {"target_file": "bxlconfig.json"}, {},
+            self.store_b, "demo/android", "verify-buildconfig-strict",
+            "mac-b-sess-2", "inv-1", {"target_file": "buildconfig.json"}, {},
         )
         self.assertEqual(solved["status"], "LOCAL_SOLVED")
         self.assertEqual(solved["model_calls"], 0)
@@ -308,7 +310,7 @@ class PortableBundleTests(unittest.TestCase):
         self._seed_mac_a_doctrine()
         ws = "demo/android"
         entries = [("memo", "emulator-dns-deadlock", {}), ("claim", "network-service-singleton-claim", {}),
-                   ("solution", "verify-bxlconfig-seal", {"target_file": "bxlconfig.json"})]
+                   ("solution", "verify-buildconfig-strict", {"target_file": "buildconfig.json"})]
         for kind, subject, case in entries:
             for role, seconds in (("baseline", 600), ("reuse", 120)):
                 record_time(self.store_a, ws, f"private-task-{role}-{kind}", role, kind, subject, 1,
@@ -458,6 +460,96 @@ class PortableBundleTests(unittest.TestCase):
             tf.addfile(info, io.BytesIO(raw))
         with self.assertRaises(RuntimeErrorBase):
             inspect_bundle(evil)
+
+    def test_rulepack_bundle_sync_remapping_lineage_and_legacy_v1_compat(self):
+        pack_v1 = {
+            "schema": "llr.rulepack.v1",
+            "id": "demo-arch-pack",
+            "workspace": "demo/android",
+            "title": "Demo Architecture Pack v1",
+            "layers": [{"name": "core", "path_any_contains": ["core/src/main/"]}],
+            "rules": [{
+                "id": "no_vendor_in_core",
+                "kind": "forbidden_pattern_in_layer",
+                "severity": "ERROR",
+                "layer": "core",
+                "forbidden_regex": r'"(VendorX_[A-Za-z0-9_]+)"',
+            }],
+        }
+        set_rulepack(self.store_a, pack_v1, approve=True)
+        bundle_v1 = self.root / "rp-v1.noomesh"
+        exp = export_bundle(self.store_a, workspace="demo/android", output=bundle_v1, approve=True)
+        self.assertEqual(exp["manifest"]["counts"]["rulepacks"], 1)
+        inspected = inspect_bundle(bundle_v1)
+        self.assertEqual(inspected["titles"]["rulepacks"], [{"id": "demo-arch-pack", "title": "Demo Architecture Pack v1"}])
+
+        # Import onto a differently-named workspace on Mac B and confirm rulepack immediately enforces!
+        repo_b_remapped = self.root / "mac_b_remapped" / "checkout"
+        repo_b_remapped.mkdir(parents=True)
+        self.store_b.register("remapped/android", repo_b_remapped, "android")
+        authorize(self.store_b, ["remapped/android"], True)
+        imp = import_bundle(self.store_b, bundle_v1, target_workspace="remapped/android", approve=True)
+        self.assertEqual(imp["counts"]["imported"], 1)
+        sample_diff = (
+            "diff --git a/core/src/main/java/Foo.kt b/core/src/main/java/Foo.kt\n"
+            "+++ b/core/src/main/java/Foo.kt\n"
+            "@@ -1,0 +1,1 @@\n"
+            '+val x = "VendorX_Model"\n'
+        )
+        res = audit_diff(self.store_b, repo_b_remapped, diff_text=sample_diff)
+        self.assertEqual(res["verdict"], "FAIL")
+        self.assertEqual(res["violations"][0]["rule"], "no_vendor_in_core")
+
+        # Fast-forward v1 -> v2 on Mac A and import on Mac B
+        pack_v2 = dict(pack_v1, title="Demo Architecture Pack v2")
+        set_rulepack(self.store_a, pack_v2, approve=True, expected_version=1)
+        bundle_v2 = self.root / "rp-v2.noomesh"
+        export_bundle(self.store_a, workspace="demo/android", output=bundle_v2, approve=True)
+        ff = import_bundle(self.store_b, bundle_v2, target_workspace="remapped/android", approve=True)
+        self.assertEqual(ff["counts"]["fast_forwarded"], 1)
+        self.assertEqual(ff["counts"]["conflicts"], 0)
+
+        # Divergent edit on Mac B vs Mac A -> conflict recorded cleanly instead of silent overwrite
+        set_rulepack(self.store_b, dict(pack_v2, workspace="remapped/android", title="Mac B Fork"), approve=True)
+        set_rulepack(self.store_a, dict(pack_v2, title="Mac A Fork"), approve=True)
+        bundle_div = self.root / "rp-div.noomesh"
+        export_bundle(self.store_a, workspace="demo/android", output=bundle_div, approve=True)
+        div = import_bundle(self.store_b, bundle_div, target_workspace="remapped/android", approve=True)
+        self.assertEqual(div["counts"]["conflicts"], 1)
+        self.assertEqual(list_conflicts(self.store_b, workspace="remapped/android")["pending_conflicts"], 1)
+
+        # Legacy v1 bundle (NO doctrine/rulepacks.json and NO counts.rulepacks) imports cleanly!
+        legacy_bundle = self.root / "legacy-v1.noomesh"
+        legacy_files = {
+            "doctrine/memos.json": b"[]",
+            "doctrine/claims.json": b"[]",
+            "doctrine/solutions.json": b"[]",
+            "doctrine/themes.json": b"[]",
+        }
+        legacy_manifest = {
+            "schema": "noomesh.bundle.v1",
+            "format_version": 1,
+            "workspace": "demo/android",
+            "platform": "android",
+            "origin_machine": "OldMac",
+            "exported_at": "2026-01-01T00:00:00+00:00",
+            "counts": {
+                "memos": 0, "claims": 0, "solutions": 0, "themes": 0,
+                "evidence_blobs": 0, "acquisition_tokens": 0,
+            },
+            "files": {k: digest(v) for k, v in legacy_files.items()},
+        }
+        legacy_files["manifest.json"] = canonical(legacy_manifest).encode("utf-8")
+        with tarfile.open(legacy_bundle, "w:gz") as tf:
+            for name, raw in sorted(legacy_files.items()):
+                info = tarfile.TarInfo(name=name)
+                info.size = len(raw)
+                tf.addfile(info, io.BytesIO(raw))
+        legacy_insp = inspect_bundle(legacy_bundle)
+        self.assertEqual(legacy_insp["status"], "BUNDLE_VALID")
+        self.assertEqual(legacy_insp["titles"]["rulepacks"], [])
+        legacy_imp = import_bundle(self.store_b, legacy_bundle, approve=True)
+        self.assertEqual(legacy_imp["status"], "BUNDLE_IMPORTED")
 
 
 if __name__ == "__main__":
