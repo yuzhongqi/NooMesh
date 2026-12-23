@@ -346,6 +346,7 @@ def export_portal(store: Store, workspace: str, output: Path) -> Dict[str, Any]:
                     + ("".join(solution_cards) or "<p>尚无完整解决 memo；验证观察不会自动升级为解决流程。</p>")
                     + "</section>")
     if data.get("memos"):
+        from .memos import lesson_sections
         memo_cards = []
         for memo_item in data["memos"]:
             spec = memo_item["body"]
@@ -358,6 +359,8 @@ def export_portal(store: Store, workspace: str, output: Path) -> Dict[str, Any]:
                 '<article class="card"><span class="badge ' + ("pass" if ok else "warn") + '">'
                 + badge + "</span><h3>" + escaped(spec["title"]) + "</h3>"
                 + "<p><strong>触发场景：</strong>" + escaped(spec["when"]) + "</p>"
+                + "".join("<p><strong>" + escaped(section["label"]) + "</strong> "
+                          + escaped(section["body"]) + "</p>" for section in lesson_sections(spec))
                 + "<p><strong>核心规则：</strong>" + escaped(spec["rule"]) + "</p>"
                 + '<div class="callout"><strong>踩坑警告（Trap）</strong><p>'
                 + escaped(spec["trap"]) + "</p></div>"

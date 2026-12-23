@@ -33,7 +33,7 @@ from .inbox import (claim_proactive_message, configure_inbox, inbox_status,
 from .menubar import (menubar_add_workspaces, menubar_hits_detail, menubar_item_detail,
                       menubar_list, menubar_remove_workspace, menubar_snapshot, open_live_portal,
                       probe_menubar_running, start_menubar, stop_menubar, update_noomesh)
-from .memos import invalidate_memo, propose_memo
+from .memos import invalidate_memo, propose_memo, revise_memo
 from .investigation import ENDPOINTS, mark_time, record_time, sync_hook_investigation_time, time_report
 from .tokens import record_token_baseline
 from .notifier import (configure_notifier, configure_teams_network,
@@ -228,6 +228,14 @@ def parser() -> argparse.ArgumentParser:
     theme.add_argument("--expected-version", type=int)
     theme.add_argument("--strict-links", action="store_true")
     theme.add_argument("--approve", action="store_true")
+    revise = commands.add_parser("memo-revise", help="Correct a lesson or enrich an existing memo")
+    revise.add_argument("memo")
+    revise.add_argument("--workspace", required=True)
+    revise.add_argument("--expected-version", type=int, required=True)
+    revise.add_argument("--basis", choices=["observed", "inferred"])
+    for field in ("title", "when", "rule", "trap", "summary", "why", "transfer"):
+        revise.add_argument("--" + field)
+    revise.add_argument("--approve", action="store_true")
     memo_prop = commands.add_parser("memo-propose")
     memo_prop.add_argument("spec")
     memo_prop.add_argument("--expected-version", type=int, required=True)
@@ -648,6 +656,10 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
     if args.command == "define-theme":
         return define_theme(store, args.workspace, read_json(args.spec), args.approve,
                             args.expected_version, args.strict_links)
+    if args.command == "memo-revise":
+        edits = {key: getattr(args, key) for key in ("title", "when", "rule", "trap", "summary",
+                                                     "why", "transfer", "basis") if getattr(args, key) is not None}
+        return revise_memo(store, args.workspace, args.memo, args.expected_version, edits, args.approve)
     if args.command == "memo-propose":
         return propose_memo(store, read_json(args.spec), args.expected_version,
                             args.approve, args.session, args.acquisition_tokens)

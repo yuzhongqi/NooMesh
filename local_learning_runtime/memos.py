@@ -1,6 +1,7 @@
 """Closed-loop Rule & Trap Memos grounded in verified workspace source/symbol anchors."""
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -13,11 +14,39 @@ MEMO_KINDS = ("rule", "trap")
 VERIFICATION_METHODS = ("source_symbol_contract", "test_case", "incident_fix")
 
 
+def _validate_lesson(spec: Dict[str, Any]) -> None:
+    title = spec["title"].strip()
+    # Catch obvious task labels and machine output. The author judges the actual lesson.
+    require(6 <= len(title) <= 120 and title.casefold() != spec["id"].casefold()
+            and not re.search(r"[\r\n{}]|https?://|\b[a-f0-9]{32,}\b", title, re.I)
+            and not re.fullmatch(r"(?:fix|update|refactor|add|implement|debug)\s+\S+(?:\s+\S+)?[.!]?"
+                                 r"|(?:修复|处理|更新|解决)(?:了)?(?:问题|任务|故障|缺陷|bug)[。！]?", title, re.I)
+            and (len(re.findall(r"\w+", title)) >= 3 or len(re.findall(r"[\u3400-\u9fff]", title)) >= 4),
+            "Write a one-line lesson title that explains a consequence or useful action")
+    lesson = spec["lesson"]
+    object_fields(lesson, {"basis", "why", "transfer"})
+    require(lesson["basis"] in ("observed", "inferred"), "Label the explanation observed or inferred")
+    for field in ("why", "transfer"):
+        require(isinstance(lesson[field], str) and 0 < len(lesson[field].strip()) <= 600,
+                f"lesson.{field} must be 1-600 non-whitespace characters")
+
+
+def lesson_sections(spec: Dict[str, Any]) -> list:
+    """Use the same attribution in the reader, Markdown and offline portal."""
+    lesson = spec.get("lesson")
+    if not lesson:
+        return []
+    label = "原因推断，待验证" if lesson["basis"] == "inferred" else "记录者观察到的原因"
+    return [{"label": label, "icon": "lightbulb", "body": lesson["why"]},
+            {"label": "下次可以怎样做", "icon": "arrow.forward", "body": lesson["transfer"]}]
+
+
 def validate_memo(store: Store, spec: Dict[str, Any]) -> None:
-    object_fields(spec, {"schema", "id", "workspace", "kind", "title",
-                         "when", "rule", "trap", "verification"},
-                  {"tags", "precedents", "acquisition_tokens"})
-    require(spec["schema"] == "llr.memo.v1", "Unknown memo schema")
+    fields = {"schema", "id", "workspace", "kind", "title", "when", "rule", "trap", "verification"}
+    if isinstance(spec, dict) and spec.get("schema") == "llr.memo.v2":
+        fields.add("lesson")
+    object_fields(spec, fields, {"tags", "precedents", "acquisition_tokens"})
+    require(spec["schema"] in ("llr.memo.v1", "llr.memo.v2"), "Unknown memo schema")
     identifier(spec["id"], "Memo ID")
     store.workspace(spec["workspace"])
     require(spec["kind"] in MEMO_KINDS, "Memo kind must be rule or trap")
@@ -30,6 +59,8 @@ def validate_memo(store: Store, spec: Dict[str, Any]) -> None:
             and "recorded runtime predicates" not in title_clean.lower()
             and not title_clean.startswith(("[{" , "{\"")),
             "Memo title must be a human-readable summary (<phenomenon/scenario>: <cause/rule>), not a URL or raw predicate dump")
+    if "lesson" in spec:
+        _validate_lesson(spec)
     if "tags" in spec:
         tags = spec["tags"]
         require(isinstance(tags, list) and len(tags) <= 16
@@ -149,6 +180,26 @@ def propose_memo(store: Store, spec: Dict[str, Any], expected_version: int,
                                   turn_tok, injected_tokens=inj_est, basis="turn_telemetry")
     return {"status": "PUBLISHED", "workspace": safe["workspace"], "id": safe["id"],
             "version": version, "fingerprint": fingerprint, "verification": verification}
+
+
+def revise_memo(store: Store, workspace: str, memo_id: str, expected_version: int,
+                edits: Dict[str, str], approve: bool) -> Dict[str, Any]:
+    """Edit the explanation in place, preserving source identity and history."""
+    current = get_memo(store, workspace, memo_id)
+    require(current["lifecycle"] == "active", "Only active memos can be revised")
+    require(current["version"] == expected_version, "Memo version conflict")
+    require(bool(edits), "Supply a correction or a lesson")
+    object_fields(edits, set(), {"title", "when", "rule", "trap", "summary", "why", "basis", "transfer"})
+    spec = current["spec"]
+    spec["schema"] = "llr.memo.v2"
+    for field, value in edits.items():
+        if field in ("why", "basis", "transfer"):
+            spec.setdefault("lesson", {})[field] = value
+        elif field == "summary":
+            spec["verification"][field] = value
+        else:
+            spec[field] = value
+    return propose_memo(store, spec, expected_version, approve)
 
 
 def invalidate_memo(store: Store, workspace: str, memo_id: str, expected_version: int,

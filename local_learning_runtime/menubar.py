@@ -334,7 +334,9 @@ def _knowledge_title_catalog(store: Store, only_kind: Optional[str] = None) -> _
                     if kind == "solution":
                         preview = "可以这样说：" + body["problem"]["patterns"][0]
                     elif kind == "memo":
-                        preview = body["when"]
+                        preview = body.get("lesson", {}).get("transfer", body["when"])
+                        if body.get("lesson", {}).get("basis") == "inferred":
+                            preview = "推断待验证 · " + preview
                     else:
                         preview = prov.get("task") or spec["statement"]
                     meta["preview"] = " ".join(str(preview).split())[:240]
@@ -1059,7 +1061,7 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
     related_claims: List[Dict[str, str]] = []
 
     if kind == "memo":
-        from .memos import verify_memo_live
+        from .memos import lesson_sections, verify_memo_live
         if workspace:
             row = store.db.execute(
                 "SELECT * FROM memos WHERE workspace=? AND id=?", (workspace, subject)
@@ -1109,6 +1111,10 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
         if steps:
             guide[1] = dict(guide[1], label="先做哪一步", body=steps[0])
         note = "仅提供指引，不会自动执行或修复。"
+        if "lesson" in spec:
+            guide[1:1] = lesson_sections(spec)
+            sections = guide + supporting
+            note = "源码锚点只核对出处。请结合当前情境判断这条经验是否适用。"
         display_title = title
 
     elif kind == "claim":

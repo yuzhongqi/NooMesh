@@ -591,6 +591,8 @@ def search(store: Store, cwd: Path, query: str, session: str,
                 "memory": _compact_memory(assess_memory(store, ws_item, "memo", row["id"])),
                 "reuse": reuse, "reason": reason,
             }
+            if "lesson" in spec:
+                memo_card["lesson"] = spec["lesson"]
             if spec.get("precedents"):
                 memo_card["precedents"] = [
                     {"role": p["role"], "path": p["path"], "symbols": p.get("symbols", [])}

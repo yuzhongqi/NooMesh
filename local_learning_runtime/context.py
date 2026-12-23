@@ -164,6 +164,7 @@ def build_view(store: Store) -> Dict[str, Any]:
         nodes[node_id] = {
             "id": node_id, "workspace": row["workspace"], "kind": "memo",
             "memo_kind": spec["kind"], "title": spec["title"],
+            **({"basis": spec["lesson"]["basis"]} if "lesson" in spec else {}),
             "summary": spec["rule"] + " | Trap: " + spec["trap"],
             "when": spec["when"], "rule": spec["rule"], "trap": spec["trap"],
             "conditions": {"when": spec["when"], "method": spec["verification"]["method"]},
@@ -515,6 +516,8 @@ def session_index(store: Store, cwd: Path, query: str, session: str,
                         reuse = "BLOCKED"
                 probe = {"id": node_id, "kind": item["kind"],
                          "title": item["title"][:72], "reuse": reuse}
+                if "basis" in item:
+                    probe["basis"] = item["basis"]
                 matched.append(((kind_tier(probe), -score, node_id), probe, item))
             matched.sort(key=lambda entry: entry[0])
             top_hits = [entry[1] for entry in matched[:2]]
