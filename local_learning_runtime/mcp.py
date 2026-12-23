@@ -66,11 +66,11 @@ TOOLS = [
          "session": {"type": "string"}, "conditions": {"type": "object"}},
          "required": ["cwd", "query", "session"], "additionalProperties": False}},
     {"name": "local_learning_validators",
-     "description": "Discover preauthorized local App runtime validators for a task. Returns only "
-                    "names and scopes, never runs an App or adds authorization.",
+     "description": "Discover preauthorized local workspace runtime validators for a task. Returns only "
+                    "names and scopes, never runs a validator or adds authorization.",
      "inputSchema": {"type": "object", "properties": {
          "cwd": {"type": "string"}, "session": {"type": "string"},
-         "platform": {"type": "string", "enum": ["android", "ios"]}},
+         "platform": {"type": "string", "enum": ["android", "ios", "generic"]}},
          "required": ["cwd", "session"], "additionalProperties": False}},
     {"name": "local_learning_validate",
      "description": "Execute one previously user-approved bounded local validator. Automatically "
@@ -78,7 +78,7 @@ TOOLS = [
                     "and updates the graph in the same workflow. No extra save request needed. "
                     "Cannot register validators or expand their action scope. Include actual session/task.",
      "inputSchema": {"type": "object", "properties": {
-         "cwd": {"type": "string"}, "platform": {"type": "string", "enum": ["android", "ios"]},
+         "cwd": {"type": "string"}, "platform": {"type": "string", "enum": ["android", "ios", "generic"]},
          "runner": {"type": "string"}, "session": {"type": "string"},
          "task": {"type": "string"}, "milestone": {"type": "string"}},
          "required": ["cwd", "runner", "session", "task", "milestone"],
@@ -95,7 +95,7 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "cwd": {"type": "string"},
          "session": {"type": "string"},
-         "platform": {"type": "string", "enum": ["android", "ios"]},
+         "platform": {"type": "string", "enum": ["android", "ios", "generic"]},
          "black_box_behaviors": {
              "type": "array", "minItems": 1, "maxItems": 24,
              "items": {"type": "object", "properties": {
@@ -128,7 +128,7 @@ TOOLS = [
          "cwd": {"type": "string"},
          "session": {"type": "string"},
          "base_ref": {"type": "string"},
-         "platform": {"type": "string", "enum": ["android", "ios"]}},
+         "platform": {"type": "string", "enum": ["android", "ios", "generic"]}},
          "required": ["cwd"], "additionalProperties": False}},
     {"name": "local_learning_ask_choice",
      "description": "Send an interactive Adaptive Card with multiple-choice radio buttons and a "

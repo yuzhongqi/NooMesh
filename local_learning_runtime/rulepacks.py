@@ -31,6 +31,11 @@ DEFAULT_DIFF_LIMITS = {
     "stacked_base_prefix": "user/",
 }
 DEFAULT_TARGET_SOURCE_EXTENSIONS = [".kt", ".java", ".xml", ".gradle.kts"]
+PLATFORM_DEFAULT_SOURCE_EXTENSIONS = {
+    "android": [".kt", ".java", ".xml", ".gradle.kts"],
+    "ios": [".swift", ".m", ".mm", ".h"],
+    "generic": [".py", ".ts", ".tsx", ".js", ".go", ".rs", ".cs", ".cpp", ".c", ".h", ".java", ".kt", ".swift"],
+}
 DEFAULT_STATE_COLLECTION_REGEX = (
     r"^\s*private\s+(?:val|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=\n]+)?=\s*"
     r"(?:MutableStateFlow|mutableMapOf|mutableSetOf|mutableListOf|HashMap|HashSet|"
@@ -433,7 +438,8 @@ def list_rulepacks(store: Store, workspace: Optional[str] = None,
 
 
 def merge_rulepack_specs(specs: Sequence[Dict[str, Any]],
-                         workspaces: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+                         workspaces: Optional[Sequence[str]] = None,
+                         default_platform: Optional[str] = None) -> Dict[str, Any]:
     """Deterministically merge rulepacks in priority order (earlier specs override later specs on scalars/ids)."""
     extra_stopwords: List[str] = []
     seen_sw = set()
@@ -499,12 +505,15 @@ def merge_rulepack_specs(specs: Sequence[Dict[str, Any]],
                 seen_rule_ids.add(rid)
                 rules_out.append(rule)
 
+    default_exts = PLATFORM_DEFAULT_SOURCE_EXTENSIONS.get(
+        default_platform or "generic", DEFAULT_TARGET_SOURCE_EXTENSIONS
+    )
     return {
         "workspaces": list(workspaces or []),
         "rulepack_ids": pack_ids,
         "extra_stopwords": frozenset(extra_stopwords),
         "porting": {
-            "target_source_extensions": target_exts or list(DEFAULT_TARGET_SOURCE_EXTENSIONS),
+            "target_source_extensions": target_exts or list(default_exts),
             "foreign_path_prefixes": foreign_prefixes,
             "foreign_leak_regexes": foreign_leak_regexes,
             "prerequisite_gate_term": gate_term or "ChangeGate",
@@ -521,6 +530,8 @@ def merge_rulepack_specs(specs: Sequence[Dict[str, Any]],
 def load_effective_rulepack(store: Store, workspace: Optional[str]) -> Dict[str, Any]:
     if not workspace:
         return merge_rulepack_specs([], [])
+    ws_row = store.db.execute("SELECT platform FROM workspaces WHERE id=?", (workspace,)).fetchone()
+    ws_plat = str(ws_row["platform"]) if ws_row is not None else "generic"
     scope = federated_workspaces(store, workspace)
     specs: List[Dict[str, Any]] = []
     for ws_id in scope:
@@ -531,4 +542,4 @@ def load_effective_rulepack(store: Store, workspace: Optional[str]) -> Dict[str,
             require(digest(row["body"].encode("utf-8")) == row["fingerprint"],
                     f"Rulepack fingerprint mismatch in workspace {ws_id}")
             specs.append(json.loads(row["body"]))
-    return merge_rulepack_specs(specs, scope)
+    return merge_rulepack_specs(specs, scope, default_platform=ws_plat)
