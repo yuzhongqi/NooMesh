@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .core import (RuntimeErrorBase, Store, canonical, file_digest, identifier, now,
+from .core import (RuntimeErrorBase, Store, canonical, digest, file_digest, identifier, now,
                    require, require_private_location, verify_anchor, workspace_file)
 from .inbox import load_inbox_config
 from .investigation import time_gauge_summary, time_report, time_summary

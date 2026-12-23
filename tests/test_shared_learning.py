@@ -16,7 +16,7 @@ from local_learning_runtime.learning import authorize, search
 from local_learning_runtime.lifecycle import usage
 from local_learning_runtime.mcp import respond
 from local_learning_runtime.memos import get_memo, invalidate_memo, propose_memo, revise_memo
-from local_learning_runtime.menubar import menubar_item_detail, menubar_list
+from local_learning_runtime.menubar import menubar_item_detail, menubar_list, open_live_portal
 from local_learning_runtime.reflection import learning_digest
 from local_learning_runtime.structural_gates import audit_diff
 
@@ -217,6 +217,16 @@ class SharedLearningTests(unittest.TestCase):
             self.assertEqual(weekly["items"][0]["published_at"], revised["items"][0]["published_at"])
         invalidate_memo(self.store, self.ws, self.key, 3, "stale", "Replaced", True)
         self.assertEqual(learning_digest(self.store, self.ws)["items"], [])
+
+    def test_live_portal_refreshes_when_a_lesson_leaves_the_week(self):
+        self.publish()
+        before = Path(open_live_portal(self.store, self.ws, False)["html"])
+        self.assertIn("近 7 天新增和修订", before.read_text(encoding="utf-8"))
+        later = datetime.now(timezone.utc) + timedelta(days=8)
+        with patch("local_learning_runtime.reflection.now", return_value=later.isoformat()):
+            after = Path(open_live_portal(self.store, self.ws, False)["html"])
+        self.assertNotEqual(before, after)
+        self.assertNotIn("近 7 天新增和修订", after.read_text(encoding="utf-8"))
 
     def test_dream_groups_distinct_lessons_without_promoting_them(self):
         self.publish(tags=["Cache", "cache"])
