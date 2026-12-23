@@ -1372,6 +1372,104 @@ class MenuBarDashboardTests(unittest.TestCase):
         self.assertEqual(snap["host"]["last_dream_at"], ts)
         self.assertNotEqual(snap["host"]["last_dream_ago"], "尚无记录")
 
+    def test_probe_turn_tokens_reverse_tail_scan_matches_forward_reference_and_utf8_boundaries(self):
+        import time as _time
+        from local_learning_runtime.tokens import _probe_turn_tokens_from_file
+
+        def forward_ref(events_file: Path):
+            if not events_file.is_file() or events_file.stat().st_size > 32 * 1024 * 1024:
+                return None
+            turn_tokens = 0
+            prev_inp = 0
+            saw_usage = False
+            with events_file.open("r", encoding="utf-8", errors="ignore") as handle:
+                for line in handle:
+                    if '"user.message"' in line:
+                        try:
+                            ev = json.loads(line)
+                            if ev.get("type") == "user.message":
+                                turn_tokens = 0
+                                saw_usage = False
+                        except ValueError:
+                            continue
+                    elif '"session.usage_record"' in line:
+                        try:
+                            ev = json.loads(line)
+                            if ev.get("type") == "session.usage_record":
+                                usage = ev.get("data", {}).get("usage", {})
+                                inp = int(usage.get("inputTokens", 0) or 0)
+                                cached = int(usage.get("cacheReadTokens", 0) or 0)
+                                out = int(usage.get("outputTokens", 0) or 0)
+                                step_delta = (
+                                    max(0, inp - prev_inp)
+                                    if (prev_inp > 0 and inp >= prev_inp)
+                                    else min(max(0, inp - cached), 24_000)
+                                )
+                                non_cached = max(0, inp - cached) if cached > 0 else step_delta
+                                incremental = min(non_cached, step_delta) + max(0, out)
+                                prev_inp = inp
+                                turn_tokens += incremental
+                                saw_usage = True
+                        except (TypeError, ValueError):
+                            continue
+            return turn_tokens if (saw_usage and 200 <= turn_tokens <= 120_000) else None
+
+        def u_msg(text):
+            return json.dumps({"type": "user.message", "data": {"text": text}}, ensure_ascii=False)
+
+        def u_rec(inp, cached, out, note=""):
+            return json.dumps({
+                "type": "session.usage_record",
+                "data": {"note": note, "usage": {"inputTokens": inp, "cacheReadTokens": cached, "outputTokens": out}},
+            }, ensure_ascii=False)
+
+        cases = {
+            "empty": [],
+            "single_turn": [
+                u_msg("排查网络问题"),
+                u_rec(10_000, 7_000, 400),
+            ],
+            "multi_turn_prev_inp_and_cjk_chunk_splits": [
+                u_msg("第一轮中文问题" * 12),
+                u_rec(12_000, 8_000, 500, "第一轮备注" * 15),
+                u_msg("第二轮对齐问题，包含超长多字节中文以跨越128字节块边界" * 8),
+                u_rec(15_500, 11_000, 650, "步骤一中文说明" * 10),
+                u_rec(17_200, 14_000, 320, "步骤二中文说明" * 10),
+            ],
+            "trailing_user_message_no_usage_yet": [
+                u_msg("turn 1"),
+                u_rec(8_000, 4_000, 300),
+                u_msg("turn 2 waiting"),
+            ],
+            "no_user_message_at_all": [
+                u_rec(5_000, 2_000, 300),
+                u_rec(6_500, 4_500, 250),
+            ],
+        }
+        for name, lines in cases.items():
+            f = self.root / f"events-{name}.jsonl"
+            f.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+            expected = forward_ref(f)
+            # Tiny 128-byte chunks force splits right through multi-byte UTF-8 and JSON lines!
+            actual = _probe_turn_tokens_from_file(f, chunk_size=128)
+            self.assertEqual(actual, expected, f"Mismatch on case {name}: got {actual}, expected {expected}")
+
+        # Large 4 MiB historical log with fresh tail turn: exact match + fast (< 0.25s)
+        big = self.root / "events-big.jsonl"
+        filler = json.dumps({"type": "tool.execution", "data": {"blob": "x" * 2000}}) + "\n"
+        with big.open("w", encoding="utf-8") as fh:
+            fh.write(u_msg("old turn") + "\n")
+            fh.write(u_rec(20_000, 15_000, 400) + "\n")
+            for _ in range(2000):
+                fh.write(filler)
+            fh.write(u_msg("latest turn") + "\n")
+            fh.write(u_rec(22_400, 19_000, 350) + "\n")
+        t0 = _time.monotonic()
+        big_actual = _probe_turn_tokens_from_file(big)
+        elapsed = _time.monotonic() - t0
+        self.assertEqual(big_actual, forward_ref(big))
+        self.assertLess(elapsed, 0.25)
+
 
 if __name__ == "__main__":
     unittest.main()

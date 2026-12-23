@@ -52,50 +52,95 @@ def estimate_text_tokens(text: str) -> int:
     return max(1, int(round(cjk * 0.9 + ascii_and_other_bytes / 4.0)))
 
 
-def probe_copilot_turn_tokens(session_id: Optional[str]) -> Optional[int]:
-    """Read incremental non-cached tokens from the latest turn of a local Copilot session if available."""
-    if not session_id or len(session_id) < 8:
-        return None
-    events_file = Path.home() / ".copilot" / "session-state" / session_id / "events.jsonl"
+def _iter_lines_reverse(events_file: Path, chunk_size: int = 65_536) -> Iterable[bytes]:
+    """Yield complete raw lines from EOF backwards without splitting UTF-8 sequences."""
+    with events_file.open("rb") as handle:
+        handle.seek(0, 2)
+        pos = handle.tell()
+        carry = b""
+        while pos > 0:
+            read_len = min(chunk_size, pos)
+            pos -= read_len
+            handle.seek(pos)
+            buf = handle.read(read_len) + carry
+            lines = buf.split(b"\n")
+            carry = lines[0]
+            for raw_line in reversed(lines[1:]):
+                cleaned = raw_line.rstrip(b"\r")
+                if cleaned:
+                    yield cleaned
+        if carry:
+            cleaned = carry.rstrip(b"\r")
+            if cleaned:
+                yield cleaned
+
+
+def _probe_turn_tokens_from_file(events_file: Path, chunk_size: int = 65_536) -> Optional[int]:
     if not events_file.is_file():
         return None
     try:
         if events_file.stat().st_size > 32 * 1024 * 1024:
             return None
-        turn_tokens = 0
+        latest_turn_usage: List[Dict[str, Any]] = []
+        saw_user_msg = False
         prev_inp = 0
-        saw_usage = False
-        with events_file.open("r", encoding="utf-8", errors="ignore") as handle:
-            for line in handle:
-                if '"user.message"' in line:
+        for raw_line in _iter_lines_reverse(events_file, chunk_size=chunk_size):
+            has_user = b'"user.message"' in raw_line
+            has_usage = b'"session.usage_record"' in raw_line
+            if not has_user and not has_usage:
+                continue
+            try:
+                ev = json.loads(raw_line.decode("utf-8", errors="ignore"))
+            except ValueError:
+                continue
+            ev_type = ev.get("type")
+            if not saw_user_msg:
+                if ev_type == "user.message":
+                    saw_user_msg = True
+                elif ev_type == "session.usage_record":
+                    latest_turn_usage.append(ev)
+            else:
+                if ev_type == "session.usage_record":
                     try:
-                        ev = json.loads(line)
-                        if ev.get("type") == "user.message":
-                            turn_tokens = 0
-                            saw_usage = False
-                    except ValueError:
-                        continue
-                elif '"session.usage_record"' in line:
-                    try:
-                        ev = json.loads(line)
-                        if ev.get("type") == "session.usage_record":
-                            usage = ev.get("data", {}).get("usage", {})
-                            inp = int(usage.get("inputTokens", 0) or 0)
-                            cached = int(usage.get("cacheReadTokens", 0) or 0)
-                            out = int(usage.get("outputTokens", 0) or 0)
-                            step_delta = max(0, inp - prev_inp) if (prev_inp > 0 and inp >= prev_inp) else min(max(0, inp - cached), 24_000)
-                            non_cached = max(0, inp - cached) if cached > 0 else step_delta
-                            incremental = min(non_cached, step_delta) + max(0, out)
-                            prev_inp = inp
-                            turn_tokens += incremental
-                            saw_usage = True
+                        prev_inp = int((ev.get("data", {}).get("usage", {}) or {}).get("inputTokens", 0) or 0)
                     except (TypeError, ValueError):
-                        continue
+                        prev_inp = 0
+                    break
+        if not latest_turn_usage:
+            return None
+        turn_tokens = 0
+        saw_usage = False
+        for ev in reversed(latest_turn_usage):
+            try:
+                usage = ev.get("data", {}).get("usage", {})
+                inp = int(usage.get("inputTokens", 0) or 0)
+                cached = int(usage.get("cacheReadTokens", 0) or 0)
+                out = int(usage.get("outputTokens", 0) or 0)
+                step_delta = (
+                    max(0, inp - prev_inp)
+                    if (prev_inp > 0 and inp >= prev_inp)
+                    else min(max(0, inp - cached), 24_000)
+                )
+                non_cached = max(0, inp - cached) if cached > 0 else step_delta
+                incremental = min(non_cached, step_delta) + max(0, out)
+                prev_inp = inp
+                turn_tokens += incremental
+                saw_usage = True
+            except (TypeError, ValueError):
+                continue
         if saw_usage and 200 <= turn_tokens <= 120_000:
             return turn_tokens
     except OSError:
         return None
     return None
+
+
+def probe_copilot_turn_tokens(session_id: Optional[str]) -> Optional[int]:
+    """Read incremental non-cached tokens from the latest turn of a local Copilot session if available."""
+    if not session_id or len(session_id) < 8:
+        return None
+    events_file = Path.home() / ".copilot" / "session-state" / session_id / "events.jsonl"
+    return _probe_turn_tokens_from_file(events_file)
 
 
 def record_token_baseline(store: Store, workspace: str, kind: str, subject: str,

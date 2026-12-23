@@ -681,6 +681,27 @@ class AgentTests(unittest.TestCase):
                 if locker.stdout is not None:
                     locker.stdout.close()
 
+    def test_learning_worker_idle_backoff_and_instant_shutdown_wakeup(self):
+        server = AgentServer(self.home, idle_seconds=60)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        try:
+            # Stay completely idle for 1.6s: worker wakes once after initial 0.5s then backs off to 5s (<= 2 iterations).
+            time.sleep(1.6)
+            self.assertLessEqual(server.worker_iterations, 2)
+            # Closing server must wake the sleeping worker immediately (< 0.8s) rather than waiting 5s.
+            t0 = time.monotonic()
+            server.shutdown()
+            thread.join(timeout=3)
+            server.server_close()
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.8)
+        finally:
+            if server.worker.is_alive():
+                server.shutdown()
+                thread.join(timeout=3)
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

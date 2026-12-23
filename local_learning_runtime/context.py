@@ -130,85 +130,86 @@ def knowledge_revision(store: Store) -> str:
 
 
 def build_view(store: Store) -> Dict[str, Any]:
+    revision = knowledge_revision(store)
+    existing = store.db.execute("SELECT body FROM context_views WHERE revision=?",
+                                (revision,)).fetchone()
+    if existing:
+        return json.loads(existing["body"])
+    nodes = {}
+    for claim_id, claim in store.snapshot().items():
+        spec = claim["spec"]
+        node_id = "claim:" + claim_id
+        nodes[node_id] = {"id": node_id, "workspace": spec["workspace"], "kind": "claim",
+                          "title": spec.get("provenance", {}).get("title", spec["task_type"]),
+                          "summary": spec["statement"], "conditions": spec["conditions"],
+                          "status": claim["lifecycle"], "detail": claim}
+    for row in store.db.execute("SELECT * FROM solutions ORDER BY id"):
+        spec = json.loads(row["body"])
+        cases = [json.loads(case["body"]).get("parameters", {}) for case in store.db.execute(
+            "SELECT r.body FROM solution_cases c JOIN solution_runs r ON r.id=c.run_id "
+            "WHERE c.workspace=? AND c.solution=? AND c.version=?",
+            (row["workspace"], row["id"], row["version"]))]
+        node_id = "solution:" + row["workspace"] + ":" + row["id"]
+        nodes[node_id] = {
+            "id": node_id, "workspace": row["workspace"], "kind": "solution",
+            "title": spec["problem"]["goal"], "summary": spec["problem"]["intent"],
+            "conditions": spec["preconditions"], "verified_cases": cases, "status": row["lifecycle"],
+            "detail": {"spec": spec, "version": row["version"], "lifecycle": row["lifecycle"],
+                       "fingerprint": row["fingerprint"]}}
+    for row in store.db.execute("SELECT * FROM memos ORDER BY workspace,id"):
+        spec = json.loads(row["body"])
+        node_id = "memo:" + row["workspace"] + ":" + row["id"]
+        nodes[node_id] = {
+            "id": node_id, "workspace": row["workspace"], "kind": "memo",
+            "memo_kind": spec["kind"], "title": spec["title"],
+            "summary": spec["rule"] + " | Trap: " + spec["trap"],
+            "when": spec["when"], "rule": spec["rule"], "trap": spec["trap"],
+            "conditions": {"when": spec["when"], "method": spec["verification"]["method"]},
+            "status": row["lifecycle"],
+            "detail": {"spec": spec, "version": row["version"], "lifecycle": row["lifecycle"],
+                       "fingerprint": row["fingerprint"]}}
+    for row in store.db.execute("SELECT * FROM legacy_intake ORDER BY id"):
+        record = json.loads(row["body"])
+        source = record["source_node"]
+        node_id = "legacy:" + row["id"]
+        nodes[node_id] = {"id": node_id, "workspace": row["workspace"], "kind": "legacy",
+                          "title": source.get("title", source["id"]),
+                          "summary": source.get("summary", ""),
+                          "conditions": {"freshness": "unknown"}, "status": "UNVERIFIED_LEGACY",
+                          "detail": record}
+    for row in store.db.execute("SELECT m.*,t.workspace FROM milestones m JOIN task_runs t "
+                               "ON t.id=m.task_run WHERE m.state!='PUBLISHED'"):
+        event = json.loads(row["body"])
+        if is_empty_tool_milestone(event):
+            continue
+        node_id = "milestone:" + row["id"]
+        preview = canonical(event["observation"])
+        nodes[node_id] = {"id": node_id, "workspace": row["workspace"], "kind": "candidate",
+                          "title": event["title"], "summary": preview[:2000],
+                          "summary_truncated": len(preview) > 2000,
+                          "conditions": event["conditions"], "status": row["state"], "detail": event}
+    themes = {}
+    for row in store.db.execute("SELECT * FROM themes"):
+        themes[row["workspace"] + ":" + row["id"]] = dict(
+            json.loads(row["body"]), workspace=row["workspace"])
+    for workspace in [row["id"] for row in store.db.execute("SELECT id FROM workspaces")]:
+        for kind, title in (("claim", "运行观察"), ("solution", "解决流程"),
+                            ("memo", "规则与避坑"), ("legacy", "历史线索"),
+                            ("candidate", "待验证记录")):
+            members = [node_id for node_id, node in nodes.items()
+                       if node["workspace"] == workspace and node["kind"] == kind]
+            themes.setdefault(workspace + ":" + kind, {
+                "id": kind, "workspace": workspace, "title": title,
+                "summary": "Derived entry point; membership is not proof of applicability.",
+                "aliases": [], "members": members, "related": [], "gaps": []})
+    body = {"revision": revision, "claim_revision": store.revision(),
+            "nodes": nodes, "themes": themes,
+            "preferences": [dict(row, body=json.loads(row["body"]))
+                            for row in store.db.execute("SELECT * FROM preferences")]}
+    serialized = canonical(body)
     with store.transaction():
-        revision = knowledge_revision(store)
-        existing = store.db.execute("SELECT body FROM context_views WHERE revision=?",
-                                    (revision,)).fetchone()
-        if existing:
-            return json.loads(existing["body"])
-        nodes = {}
-        for claim_id, claim in store.snapshot().items():
-            spec = claim["spec"]
-            node_id = "claim:" + claim_id
-            nodes[node_id] = {"id": node_id, "workspace": spec["workspace"], "kind": "claim",
-                              "title": spec.get("provenance", {}).get("title", spec["task_type"]),
-                              "summary": spec["statement"], "conditions": spec["conditions"],
-                              "status": claim["lifecycle"], "detail": claim}
-        for row in store.db.execute("SELECT * FROM solutions ORDER BY id"):
-            spec = json.loads(row["body"])
-            cases = [json.loads(case["body"]).get("parameters", {}) for case in store.db.execute(
-                "SELECT r.body FROM solution_cases c JOIN solution_runs r ON r.id=c.run_id "
-                "WHERE c.workspace=? AND c.solution=? AND c.version=?",
-                (row["workspace"], row["id"], row["version"]))]
-            node_id = "solution:" + row["workspace"] + ":" + row["id"]
-            nodes[node_id] = {
-                "id": node_id, "workspace": row["workspace"], "kind": "solution",
-                "title": spec["problem"]["goal"], "summary": spec["problem"]["intent"],
-                "conditions": spec["preconditions"], "verified_cases": cases, "status": row["lifecycle"],
-                "detail": {"spec": spec, "version": row["version"], "lifecycle": row["lifecycle"],
-                           "fingerprint": row["fingerprint"]}}
-        for row in store.db.execute("SELECT * FROM memos ORDER BY workspace,id"):
-            spec = json.loads(row["body"])
-            node_id = "memo:" + row["workspace"] + ":" + row["id"]
-            nodes[node_id] = {
-                "id": node_id, "workspace": row["workspace"], "kind": "memo",
-                "memo_kind": spec["kind"], "title": spec["title"],
-                "summary": spec["rule"] + " | Trap: " + spec["trap"],
-                "when": spec["when"], "rule": spec["rule"], "trap": spec["trap"],
-                "conditions": {"when": spec["when"], "method": spec["verification"]["method"]},
-                "status": row["lifecycle"],
-                "detail": {"spec": spec, "version": row["version"], "lifecycle": row["lifecycle"],
-                           "fingerprint": row["fingerprint"]}}
-        for row in store.db.execute("SELECT * FROM legacy_intake ORDER BY id"):
-            record = json.loads(row["body"])
-            source = record["source_node"]
-            node_id = "legacy:" + row["id"]
-            nodes[node_id] = {"id": node_id, "workspace": row["workspace"], "kind": "legacy",
-                              "title": source.get("title", source["id"]),
-                              "summary": source.get("summary", ""),
-                              "conditions": {"freshness": "unknown"}, "status": "UNVERIFIED_LEGACY",
-                              "detail": record}
-        for row in store.db.execute("SELECT m.*,t.workspace FROM milestones m JOIN task_runs t "
-                                   "ON t.id=m.task_run WHERE m.state!='PUBLISHED'"):
-            event = json.loads(row["body"])
-            if is_empty_tool_milestone(event):
-                continue
-            node_id = "milestone:" + row["id"]
-            preview = canonical(event["observation"])
-            nodes[node_id] = {"id": node_id, "workspace": row["workspace"], "kind": "candidate",
-                              "title": event["title"], "summary": preview[:2000],
-                              "summary_truncated": len(preview) > 2000,
-                              "conditions": event["conditions"], "status": row["state"], "detail": event}
-        themes = {}
-        for row in store.db.execute("SELECT * FROM themes"):
-            themes[row["workspace"] + ":" + row["id"]] = dict(
-                json.loads(row["body"]), workspace=row["workspace"])
-        for workspace in [row["id"] for row in store.db.execute("SELECT id FROM workspaces")]:
-            for kind, title in (("claim", "运行观察"), ("solution", "解决流程"),
-                                ("memo", "规则与避坑"), ("legacy", "历史线索"),
-                                ("candidate", "待验证记录")):
-                members = [node_id for node_id, node in nodes.items()
-                           if node["workspace"] == workspace and node["kind"] == kind]
-                themes.setdefault(workspace + ":" + kind, {
-                    "id": kind, "workspace": workspace, "title": title,
-                    "summary": "Derived entry point; membership is not proof of applicability.",
-                    "aliases": [], "members": members, "related": [], "gaps": []})
-        body = {"revision": revision, "claim_revision": store.revision(),
-                "nodes": nodes, "themes": themes,
-                "preferences": [dict(row, body=json.loads(row["body"]))
-                                for row in store.db.execute("SELECT * FROM preferences")]}
-        store.db.execute("INSERT INTO context_views VALUES (?,?,?)",
-                         (revision, canonical(body), now()))
+        store.db.execute("INSERT OR IGNORE INTO context_views VALUES (?,?,?)",
+                         (revision, serialized, now()))
         store.db.execute(
             "DELETE FROM context_views WHERE revision!=? "
             "AND revision NOT IN (SELECT DISTINCT revision FROM context_reads) "
