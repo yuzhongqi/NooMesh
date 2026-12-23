@@ -2,6 +2,7 @@
 
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -294,29 +295,42 @@ def _is_absolute_track_path(norm: str) -> bool:
     return norm.startswith("/") or bool(_WINDOWS_DRIVE_RE.match(norm))
 
 
+def _resolve_native_path_variants(raw_norm: str) -> List[str]:
+    variants = [raw_norm]
+    is_win_drive = bool(_WINDOWS_DRIVE_RE.match(raw_norm))
+    is_native = is_win_drive if sys.platform == "win32" else (raw_norm.startswith("/") and not is_win_drive)
+    if not is_native:
+        return variants
+    try:
+        p = Path(raw_norm)
+        resolved = normalize_track_path(str(p.resolve()))
+        if resolved not in variants:
+            variants.append(resolved)
+        # Also resolve the deepest existing ancestor so Windows 8.3 short paths (e.g. RUNNER~1)
+        # and macOS /var symlinks normalize reliably even when the leaf file does not exist yet.
+        tail: List[str] = []
+        cur = p
+        while not cur.exists() and cur.parent != cur:
+            tail.append(cur.name)
+            cur = cur.parent
+        if cur.exists():
+            anc = cur.resolve()
+            rebuilt = anc.joinpath(*reversed(tail)) if tail else anc
+            rebuilt_norm = normalize_track_path(str(rebuilt))
+            if rebuilt_norm not in variants:
+                variants.append(rebuilt_norm)
+    except OSError:
+        pass
+    return variants
+
+
 def _path_within_repo_roots(raw_norm: str, repo_roots: Sequence[Path]) -> bool:
-    """Return True if an absolute path falls within any root (handling POSIX symlinks and Windows drives)."""
+    """Return True if an absolute path falls within any root (handling POSIX symlinks and Windows 8.3/drives)."""
     if not _is_absolute_track_path(raw_norm):
         return True
-    candidates = [raw_norm]
-    if not _WINDOWS_DRIVE_RE.match(raw_norm):
-        try:
-            resolved = normalize_track_path(str(Path(raw_norm).resolve()))
-            if resolved != raw_norm:
-                candidates.append(resolved)
-        except OSError:
-            pass
-    cand_lower = [c.lower() for c in candidates]
+    cand_lower = [c.lower() for c in _resolve_native_path_variants(raw_norm)]
     for root in repo_roots:
-        raw_root = normalize_track_path(str(root))
-        root_variants = [raw_root]
-        if not _WINDOWS_DRIVE_RE.match(raw_root):
-            try:
-                res_root = normalize_track_path(str(root.resolve()))
-                if res_root != raw_root:
-                    root_variants.append(res_root)
-            except OSError:
-                pass
+        root_variants = _resolve_native_path_variants(normalize_track_path(str(root)))
         for rv in root_variants:
             rv_low = rv.lower()
             for cl in cand_lower:
