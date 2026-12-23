@@ -127,7 +127,7 @@ def export_bundle(store: Store, workspace: Optional[str] = None,
         out_path = out_path.with_name(out_path.name + ".noomesh")
 
     key = privacy_key(store)
-    tok_profiles = build_token_profiles(store)
+    tok_profiles = build_token_profiles(store, workspace=ws)
 
     # 1) Active Memos + lineage chain
     memos_out: List[Dict[str, Any]] = []
@@ -539,6 +539,177 @@ def list_conflicts(store: Store, workspace: Optional[str] = None) -> Dict[str, A
             "updated_at": r["updated_at"],
         })
     return {"status": "OK", "pending_conflicts": len(items), "conflicts": items}
+
+
+def resolve_conflict(store: Store, conflict_id: str, resolution: str,
+                     approve: bool = False) -> Dict[str, Any]:
+    require(approve, "Explicit approval required to resolve a doctrine conflict")
+    require(resolution in ("keep-local", "accept-remote"),
+            "Resolution must be 'keep-local' or 'accept-remote'")
+    require(isinstance(conflict_id, str) and len(conflict_id.strip()) >= 8,
+            "Provide a valid conflict ID")
+    row = store.db.execute(
+        "SELECT * FROM doctrine_conflicts WHERE id=? AND state='PENDING'",
+        (conflict_id.strip(),),
+    ).fetchone()
+    require(row is not None, f"Pending doctrine conflict not found: {conflict_id}")
+
+    ws = row["workspace"]
+    kind = row["kind"]
+    subject = row["subject"]
+    origin_machine = row["origin_machine"]
+    ts = now()
+
+    if resolution == "keep-local":
+        with store.transaction():
+            store.db.execute(
+                "UPDATE doctrine_conflicts SET state='RESOLVED_KEEP_LOCAL', updated_at=? WHERE id=?",
+                (ts, row["id"]),
+            )
+        return {
+            "status": "CONFLICT_RESOLVED",
+            "conflict_id": row["id"],
+            "workspace": ws,
+            "kind": kind,
+            "subject": subject,
+            "resolution": "keep-local",
+        }
+
+    remote_item = json.loads(row["remote_body"])
+    remote_spec = _rewrite_workspace_spec(kind, remote_item["spec"], ws)
+    safe_spec, redactions = sanitize(remote_spec, privacy_key(store))
+    require(not redactions, f"Remote {kind} {subject} failed local privacy check")
+    _assert_no_local_paths(safe_spec, f"Remote {kind} {subject}")
+
+    body_str = canonical(safe_spec)
+    fp = digest(body_str.encode("utf-8"))
+    new_ver = 1
+
+    if kind == "memo":
+        validate_memo(store, safe_spec)
+        with store.transaction():
+            local = store.db.execute(
+                "SELECT version FROM memos WHERE workspace=? AND id=?", (ws, subject)
+            ).fetchone()
+            new_ver = (int(local["version"]) + 1) if local else 1
+            store.db.execute(
+                "INSERT INTO memos VALUES (?,?,?,?,?,?,?) ON CONFLICT(workspace,id) DO UPDATE SET "
+                "version=excluded.version,lifecycle='active',body=excluded.body,"
+                "fingerprint=excluded.fingerprint,updated_at=excluded.updated_at",
+                (subject, ws, new_ver, "active", body_str, fp, ts),
+            )
+            store.db.execute(
+                "INSERT INTO memo_versions VALUES (?,?,?,?,?)",
+                (ws, subject, new_ver, body_str, fp),
+            )
+            record_usage(
+                store, ws, "memo", subject, new_ver, "verified_success",
+                "bundle-import", f"conflict-accept:{origin_machine}:{fp[:16]}",
+                occurred_at=ts,
+            )
+            store.db.execute(
+                "UPDATE doctrine_conflicts SET state='RESOLVED_ACCEPT_REMOTE', updated_at=? WHERE id=?",
+                (ts, row["id"]),
+            )
+            store.db.execute("DELETE FROM context_views")
+    elif kind == "rulepack":
+        validate_rulepack(store, safe_spec)
+        with store.transaction():
+            local = store.db.execute(
+                "SELECT version FROM rulepacks WHERE workspace=? AND id=?", (ws, subject)
+            ).fetchone()
+            new_ver = (int(local["version"]) + 1) if local else 1
+            store.db.execute(
+                "INSERT INTO rulepacks VALUES (?,?,?,?,?,?,?) ON CONFLICT(workspace,id) DO UPDATE SET "
+                "version=excluded.version,lifecycle='active',body=excluded.body,"
+                "fingerprint=excluded.fingerprint,updated_at=excluded.updated_at",
+                (subject, ws, new_ver, "active", body_str, fp, ts),
+            )
+            store.db.execute(
+                "INSERT INTO rulepack_versions VALUES (?,?,?,?,?)",
+                (ws, subject, new_ver, body_str, fp),
+            )
+            store.db.execute(
+                "UPDATE doctrine_conflicts SET state='RESOLVED_ACCEPT_REMOTE', updated_at=? WHERE id=?",
+                (ts, row["id"]),
+            )
+            store.db.execute("DELETE FROM context_views")
+    elif kind == "solution":
+        uses_runner = any(st["op"] == "run_validator" for st in all_steps(safe_spec))
+        if not uses_runner:
+            validate_solution_spec(store, safe_spec)
+        target_lifecycle = "candidate" if uses_runner else str(remote_item.get("lifecycle", "candidate"))
+        with store.transaction():
+            local = store.db.execute(
+                "SELECT version FROM solutions WHERE workspace=? AND id=?", (ws, subject)
+            ).fetchone()
+            new_ver = (int(local["version"]) + 1) if local else 1
+            store.db.execute(
+                "INSERT INTO solutions VALUES (?,?,?,?,?,?,?) ON CONFLICT(workspace,id) DO UPDATE SET "
+                "version=excluded.version,lifecycle=excluded.lifecycle,body=excluded.body,"
+                "fingerprint=excluded.fingerprint,updated_at=excluded.updated_at",
+                (subject, ws, new_ver, target_lifecycle, body_str, fp, ts),
+            )
+            store.db.execute(
+                "INSERT INTO solution_versions VALUES (?,?,?,?,?)",
+                (ws, subject, new_ver, body_str, fp),
+            )
+            store.db.execute(
+                "UPDATE doctrine_conflicts SET state='RESOLVED_ACCEPT_REMOTE', updated_at=? WHERE id=?",
+                (ts, row["id"]),
+            )
+            store.db.execute("DELETE FROM context_views")
+    elif kind == "claim":
+        store.validate_spec(safe_spec)
+        with store.transaction():
+            snapshot = store.snapshot()
+            existing_claim = snapshot.get(subject)
+            new_ver = (int(existing_claim["version"]) + 1) if existing_claim else 1
+            claim_record = {
+                "spec": safe_spec,
+                "version": new_ver,
+                "lifecycle": "active",
+                "dependency_versions": remote_item.get("dependency_versions", {}),
+                "verification": {
+                    "verdict": "PASS",
+                    "checks": [
+                        {"kind": c["kind"], "evidence_id": c["evidence_id"], "passed": True}
+                        for c in safe_spec["checks"]
+                    ],
+                    "anchor_drift": [],
+                    "meaning": "Accepted remote conflict candidate with explicit operator approval",
+                },
+            }
+            snapshot[subject] = claim_record
+            snap_body = canonical(snapshot)
+            new_rev = digest(snap_body.encode("utf-8"))
+            store.db.execute(
+                "INSERT INTO claims VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                "version=excluded.version,body=excluded.body,updated_at=excluded.updated_at",
+                (subject, new_ver, canonical(claim_record), ts),
+            )
+            store.db.execute("INSERT OR IGNORE INTO snapshots VALUES (?,?,?)", (new_rev, snap_body, ts))
+            store.db.execute(
+                "INSERT INTO state VALUES ('revision',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (new_rev,),
+            )
+            store.db.execute(
+                "UPDATE doctrine_conflicts SET state='RESOLVED_ACCEPT_REMOTE', updated_at=? WHERE id=?",
+                (ts, row["id"]),
+            )
+            store.db.execute("DELETE FROM context_views")
+    else:
+        raise RuntimeErrorBase(f"Unsupported conflict kind: {kind}")
+
+    return {
+        "status": "CONFLICT_RESOLVED",
+        "conflict_id": row["id"],
+        "workspace": ws,
+        "kind": kind,
+        "subject": subject,
+        "resolution": "accept-remote",
+        "version": new_ver,
+    }
 
 
 def import_bundle(store: Store, bundle_path: Path,

@@ -125,8 +125,10 @@ def knowledge_revision(store: Store) -> str:
         "ORDER BY workspace,solution,version,parameters_sha")]
     policies = [list(row) for row in store.db.execute(
         "SELECT * FROM memory_policies ORDER BY workspace,kind,subject")]
+    rulepacks = [list(row) for row in store.db.execute(
+        "SELECT workspace,id,version,lifecycle,fingerprint FROM rulepacks ORDER BY workspace,id")]
     return digest(canonical([store.revision(), solutions, memos, themes, legacy,
-                             milestones, preferences, cases, policies]).encode())
+                             milestones, preferences, cases, policies, rulepacks]).encode())
 
 
 def build_view(store: Store) -> Dict[str, Any]:

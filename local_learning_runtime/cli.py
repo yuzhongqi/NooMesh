@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from .bundle import export_bundle, import_bundle, inspect_bundle, list_conflicts
+from .bundle import export_bundle, import_bundle, inspect_bundle, list_conflicts, resolve_conflict
 from .core import (MAX_EVIDENCE_BYTES, RuntimeErrorBase, Store, file_digest,
                    require, verify_anchor, workspace_file)
 from .devices import android_capture, ios_capture, run_android_recipe
@@ -468,6 +468,10 @@ def parser() -> argparse.ArgumentParser:
     b_imp.add_argument("--approve", action="store_true")
     b_conf = commands.add_parser("bundle-conflicts")
     b_conf.add_argument("--workspace")
+    b_res = commands.add_parser("bundle-resolve")
+    b_res.add_argument("conflict_id")
+    b_res.add_argument("--choose", choices=["keep-local", "accept-remote"], required=True)
+    b_res.add_argument("--approve", action="store_true")
     acceptance = commands.add_parser("acceptance-android")
     acceptance.add_argument("--workspace", required=True)
     acceptance.add_argument("--device", required=True)
@@ -823,6 +827,8 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
         return import_bundle(store, args.bundle, target_workspace=args.workspace, approve=args.approve)
     if args.command == "bundle-conflicts":
         return list_conflicts(store, workspace=args.workspace)
+    if args.command == "bundle-resolve":
+        return resolve_conflict(store, args.conflict_id, args.choose, approve=args.approve)
     if args.command == "acceptance-android":
         return android_acceptance(store, args.workspace, args.device, args.app, args.resource_id,
                                   read_json(args.context), args.output, args.approve)
@@ -986,7 +992,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                               "menubar-time", "time-start", "time-pause", "time-record",
                               "menubar-start", "menubar-stop", "menubar-update", "menubar-open-portal",
                               "menubar-workspace-add", "session-title",
-                              "bundle-export", "bundle-import", "bundle-conflicts",
+                              "bundle-export", "bundle-import", "bundle-conflicts", "bundle-resolve",
                               "rulepack-set", "rulepack-show", "rulepack-disable"):
             store = Store(args.home)
             need_wake_host = False

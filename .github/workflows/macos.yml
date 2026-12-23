@@ -1,0 +1,34 @@
+name: macOS HUD & Tests
+on:
+  push:
+    branches: [main]
+    paths:
+      - "adapters/macos_menubar/**"
+      - "local_learning_runtime/menubar.py"
+      - "local_learning_runtime/platform_compat.py"
+      - "local_learning_runtime/host.py"
+      - ".github/workflows/macos.yml"
+  pull_request:
+    paths:
+      - "adapters/macos_menubar/**"
+      - "local_learning_runtime/menubar.py"
+      - "local_learning_runtime/platform_compat.py"
+      - "local_learning_runtime/host.py"
+      - ".github/workflows/macos.yml"
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -W error::ResourceWarning -m unittest discover -s tests -v
+      - name: Compile native macOS Menu Bar HUD with xcrun swiftc
+        run: python -c "from pathlib import Path; from local_learning_runtime.menubar import build_macos_menubar_app; app = build_macos_menubar_app(Path('${{ runner.temp }}') / 'llr-mac-menubar-check'); assert app.is_file(), app; print('Compiled:', app)"

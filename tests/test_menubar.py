@@ -1470,6 +1470,39 @@ class MenuBarDashboardTests(unittest.TestCase):
         self.assertEqual(big_actual, forward_ref(big))
         self.assertLess(elapsed, 0.25)
 
+    def test_live_session_knowledge_uses_real_acquisition_tokens(self):
+        from local_learning_runtime.learning import search
+
+        propose_memo(self.store, {
+            "schema": "llr.memo.v1",
+            "id": "custom-acq-memo",
+            "workspace": "demo/android",
+            "kind": "rule",
+            "title": "Measured token memo: verify exact live session acquisition tokens",
+            "when": "Testing live session acquisition_tokens lookup",
+            "rule": "Use the 2-tuple (kind, subject) lookup into tok_profiles.",
+            "trap": "3-tuple lookup silently drops to fallback_profile.",
+            "tags": ["tokens", "measured"],
+            "acquisition_tokens": 18_500,
+            "verification": {
+                "method": "source_symbol_contract",
+                "summary": "Verified Initializer.kt",
+                "anchors": [{
+                    "path": "Initializer.kt",
+                    "sha256": file_digest(self.anchor_file),
+                }],
+            },
+        }, expected_version=0, approve=True)
+
+        sid = "sess-real-acq-1234"
+        register_live_session(self.store, sid, "copilot", str(self.android_repo), "Check measured tokens", state="active")
+        search(self.store, self.android_repo, "Measured token memo live session acquisition", sid)
+
+        snap = menubar_snapshot(self.store)
+        live = next(s for s in snap["live_sessions"] if s["session"] == sid)
+        used = next(k for k in live["knowledge_used"] if k["subject"] == "custom-acq-memo")
+        self.assertEqual(used["acquisition_tokens"], 18_500)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -596,6 +596,20 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(cached["revision"], revisions[0])
         self.assertEqual(writes, [])
 
+    def test_catalog_is_readonly_without_write_lock(self):
+        from local_learning_runtime.knowledge import catalog
+
+        self.publish()
+        writes = []
+        self.store.db.set_trace_callback(lambda sql: writes.append(sql) if "BEGIN IMMEDIATE" in sql.upper() else None)
+        try:
+            cat = catalog(self.store, "example/android")
+        finally:
+            self.store.db.set_trace_callback(None)
+        self.assertEqual(cat["schema"], "llr.catalog.v1")
+        self.assertEqual(len(cat["claims"]), 1)
+        self.assertEqual(writes, [])
+
 
 if __name__ == "__main__":
     unittest.main()
