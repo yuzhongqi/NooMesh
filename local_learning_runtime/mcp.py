@@ -292,21 +292,25 @@ def serve_bridge(home: Path) -> None:
                         "force": True,
                     },
                 })
-                deadline = time.monotonic() + min(max(int(args.get("timeout_seconds", 900)), 5), 3600)
-                polled = {"status": "TIMEOUT", "run_id": sent["run_id"]}
-                while time.monotonic() < deadline:
-                    time.sleep(min(2.0, max(0.2, deadline - time.monotonic())))
-                    polled = call(home, "command", {
-                        "argv": ["--home", str(home), "relay-poll", "--run-id", sent["run_id"]]
-                    })
-                    if polled.get("status") != "RUNNING":
-                        break
-                if polled.get("status") == "TIMEOUT":
-                    call(home, "command", {
-                        "argv": ["--home", str(home), "relay-cancel", "--run-id", sent["run_id"]]
-                    })
-                result = {"content": [{"type": "text", "text": canonical(polled)}],
-                          "isError": polled.get("status") != "REPLIED"}
+                if not isinstance(sent, dict) or sent.get("status") != "WAITING" or not sent.get("run_id"):
+                    result = {"content": [{"type": "text", "text": canonical(sent)}],
+                              "isError": bool(isinstance(sent, dict) and sent.get("error"))}
+                else:
+                    deadline = time.monotonic() + min(max(int(args.get("timeout_seconds", 900)), 5), 3600)
+                    polled = {"status": "TIMEOUT", "run_id": sent["run_id"]}
+                    while time.monotonic() < deadline:
+                        time.sleep(min(2.0, max(0.2, deadline - time.monotonic())))
+                        polled = call(home, "command", {
+                            "argv": ["--home", str(home), "relay-poll", "--run-id", sent["run_id"]]
+                        })
+                        if polled.get("status") != "RUNNING":
+                            break
+                    if polled.get("status") == "TIMEOUT":
+                        call(home, "command", {
+                            "argv": ["--home", str(home), "relay-cancel", "--run-id", sent["run_id"]]
+                        })
+                    result = {"content": [{"type": "text", "text": canonical(polled)}],
+                              "isError": polled.get("status") != "REPLIED"}
             else:
                 result = call(home, "mcp", message)
             output = {"jsonrpc": "2.0", "id": message["id"], "result": result}

@@ -1,6 +1,7 @@
 """Checkout-boundary discovery, independent of chat history or caller cwd."""
 
 import json
+import os
 import re
 import tempfile
 from pathlib import Path
@@ -214,8 +215,10 @@ def _load_automation_data(store: Store) -> Dict[str, Any]:
 
 def _save_automation_data(store: Store, data: Dict[str, Any]) -> None:
     policy_path = store.home / "automation.json"
-    policy_path.write_text(canonical(data), encoding="utf-8")
-    safe_chmod(policy_path, 0o600)
+    tmp_path = store.home / f"automation.json.tmp.{os.getpid()}"
+    tmp_path.write_text(canonical(data), encoding="utf-8")
+    safe_chmod(tmp_path, 0o600)
+    os.replace(str(tmp_path), str(policy_path))
 
 
 def _is_root_covered_by_registered(store: Store, repo_root: Path) -> bool:

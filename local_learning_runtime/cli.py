@@ -994,11 +994,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 if action_hint:
                     sys.stderr.write(f"\n[NooMesh] Next step: {action_hint}\n")
                     sys.stderr.flush()
+        elif args.command in ("menubar-workspace-add", "menubar-workspace-remove"):
+            from .menubar import probe_host_running
+            if probe_host_running(args.home).get("online"):
+                output = call(args.home, "command", {"argv": ["--home", str(args.home)] + arguments})
+            else:
+                store = Store(args.home)
+                try:
+                    output = dispatch(store, args)
+                finally:
+                    store.close()
         elif args.command in ("workspace-candidates", "teams-network",
                               "menubar-snapshot", "menubar-hits", "menubar-list", "menubar-item", "menubar-status",
                               "menubar-time", "time-start", "time-pause", "time-record",
                               "menubar-start", "menubar-stop", "menubar-update", "menubar-open-portal",
-                              "menubar-workspace-add", "menubar-workspace-remove", "session-title",
+                              "session-title",
                               "bundle-export", "bundle-import", "bundle-conflicts", "bundle-resolve",
                               "rulepack-set", "rulepack-show", "rulepack-disable"):
             store = Store(args.home)

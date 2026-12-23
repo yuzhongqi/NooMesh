@@ -638,7 +638,6 @@ def resolve_conflict(store: Store, conflict_id: str, resolution: str,
         uses_runner = any(st["op"] == "run_validator" for st in all_steps(safe_spec))
         if not uses_runner:
             validate_solution_spec(store, safe_spec)
-        target_lifecycle = "candidate" if uses_runner else str(remote_item.get("lifecycle", "candidate"))
         with store.transaction():
             local = store.db.execute(
                 "SELECT version FROM solutions WHERE workspace=? AND id=?", (ws, subject)
@@ -646,9 +645,9 @@ def resolve_conflict(store: Store, conflict_id: str, resolution: str,
             new_ver = (int(local["version"]) + 1) if local else 1
             store.db.execute(
                 "INSERT INTO solutions VALUES (?,?,?,?,?,?,?) ON CONFLICT(workspace,id) DO UPDATE SET "
-                "version=excluded.version,lifecycle=excluded.lifecycle,body=excluded.body,"
+                "version=excluded.version,lifecycle='candidate',body=excluded.body,"
                 "fingerprint=excluded.fingerprint,updated_at=excluded.updated_at",
-                (subject, ws, new_ver, target_lifecycle, body_str, fp, ts),
+                (subject, ws, new_ver, "candidate", body_str, fp, ts),
             )
             store.db.execute(
                 "INSERT INTO solution_versions VALUES (?,?,?,?,?)",
@@ -659,8 +658,65 @@ def resolve_conflict(store: Store, conflict_id: str, resolution: str,
                 (ts, row["id"]),
             )
             store.db.execute("DELETE FROM context_views")
+        final_lifecycle = "candidate"
+        if not uses_runner and str(remote_item.get("lifecycle", "candidate")) == "verified":
+            from .solutions import execute_solution
+            verified_any = False
+            for idx, vc in enumerate(remote_item.get("verified_cases", [])):
+                params = vc.get("parameters", {})
+                with store.transaction():
+                    store.db.execute(
+                        "UPDATE solutions SET lifecycle='candidate' WHERE workspace=? AND id=?",
+                        (ws, subject),
+                    )
+                trial_res = execute_solution(
+                    store, ws, subject, "bundle-import", f"conflict-reattest-{idx}",
+                    params, {}, verify_candidate=True, approve=True,
+                )
+                if trial_res.get("status") == "LOCAL_SOLVED":
+                    verified_any = True
+            final_lifecycle = "verified" if verified_any else "candidate"
+            with store.transaction():
+                store.db.execute(
+                    "UPDATE solutions SET lifecycle=? WHERE workspace=? AND id=?",
+                    (final_lifecycle, ws, subject),
+                )
     elif kind == "claim":
+        ws_row = store.workspace(ws)
+        ws_root = Path(ws_row["root"]).resolve()
+        ws_platform = str(ws_row["platform"])
+        # Back-compat remap if an older conflict record stored pre-remapped evidence_ids.
+        ev_by_old_id = {
+            str(ev_info["evidence_id"]): ev_info
+            for ev_info in (remote_item.get("evidence") or [])
+            if isinstance(ev_info, dict) and ev_info.get("evidence_id")
+        }
+        for chk in safe_spec.get("checks", []):
+            eid = chk["evidence_id"]
+            exists_row = store.db.execute("SELECT media_type FROM evidence WHERE id=?", (eid,)).fetchone()
+            if exists_row is None and eid in ev_by_old_id:
+                ev_info = ev_by_old_id[eid]
+                remapped = digest(canonical({
+                    "workspace": ws,
+                    "platform": ws_platform,
+                    "conditions": ev_info["conditions"],
+                    "media_type": str(ev_info["media_type"]),
+                    "sha256": str(ev_info["sha256"]),
+                }).encode())
+                chk["evidence_id"] = remapped
+                eid = remapped
+                exists_row = store.db.execute("SELECT media_type FROM evidence WHERE id=?", (eid,)).fetchone()
+            require(exists_row is not None,
+                    f"Referenced evidence missing locally for remote claim {subject}: {eid[:12]}")
+            _, raw_ev = store.evidence(eid)
+            require(check_evidence(chk, raw_ev, exists_row["media_type"]),
+                    f"Remote claim {subject} failed local predicate verification against its evidence")
+        prov = dict(safe_spec.get("provenance") or {})
+        prov.setdefault("kind", "source_audit")
+        prov.setdefault("validated_at", ts)
+        safe_spec["provenance"] = prov
         store.validate_spec(safe_spec)
+        _, drift = _attest_anchors_on_checkout(ws_root, safe_spec.get("anchors", []))
         with store.transaction():
             snapshot = store.snapshot()
             existing_claim = snapshot.get(subject)
@@ -676,8 +732,8 @@ def resolve_conflict(store: Store, conflict_id: str, resolution: str,
                         {"kind": c["kind"], "evidence_id": c["evidence_id"], "passed": True}
                         for c in safe_spec["checks"]
                     ],
-                    "anchor_drift": [],
-                    "meaning": "Accepted remote conflict candidate with explicit operator approval",
+                    "anchor_drift": drift,
+                    "meaning": "Accepted remote conflict candidate after local predicate and anchor re-attestation",
                 },
             }
             snapshot[subject] = claim_record
@@ -701,7 +757,7 @@ def resolve_conflict(store: Store, conflict_id: str, resolution: str,
     else:
         raise RuntimeErrorBase(f"Unsupported conflict kind: {kind}")
 
-    return {
+    out: Dict[str, Any] = {
         "status": "CONFLICT_RESOLVED",
         "conflict_id": row["id"],
         "workspace": ws,
@@ -710,6 +766,9 @@ def resolve_conflict(store: Store, conflict_id: str, resolution: str,
         "resolution": "accept-remote",
         "version": new_ver,
     }
+    if kind == "solution":
+        out["lifecycle"] = final_lifecycle
+    return out
 
 
 def import_bundle(store: Store, bundle_path: Path,
@@ -958,7 +1017,8 @@ def import_bundle(store: Store, bundle_path: Path,
                     counts["noop"] += 1
                     action = "NOOP"
                 else:
-                    _record_conflict(store, ws, "claim", cid, local_sha, cmp_remote_sha, origin_machine, item)
+                    conflict_item = dict(item, spec=safe_spec)
+                    _record_conflict(store, ws, "claim", cid, local_sha, cmp_remote_sha, origin_machine, conflict_item)
                     counts["conflicts"] += 1
                     action = "CONFLICT_PENDING"
             if action == "IMPORTED":

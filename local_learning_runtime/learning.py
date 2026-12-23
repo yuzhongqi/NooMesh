@@ -862,7 +862,9 @@ def import_debugger_log(store: Store, workspace: str, source: Path, session: str
     return ingest(store, event)
 
 
-def forget_workspace(store: Store, workspace: str, approve: bool) -> Dict[str, Any]:
+def forget_workspace(store: Store, workspace: str, approve: bool, *,
+                     vacuum: bool = True,
+                     delete_workspace_row: bool = False) -> Dict[str, Any]:
     require(approve, "Explicit approval required to forget private workspace knowledge")
     store.workspace(workspace)
     require(store.db.execute("SELECT 1 FROM missions WHERE workspace=? AND state='RUNNING'",
@@ -933,6 +935,12 @@ def forget_workspace(store: Store, workspace: str, approve: bool) -> Dict[str, A
         store.db.execute("INSERT OR IGNORE INTO snapshots VALUES (?,?,?)", (revision, body, now()))
         store.db.execute("INSERT INTO state VALUES ('revision',?) "
                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (revision,))
+        if delete_workspace_row:
+            store.db.execute("DELETE FROM workspace_aliases WHERE workspace=?", (workspace,))
+            store.db.execute("DELETE FROM porting_plans WHERE workspace=?", (workspace,))
+            store.db.execute("DELETE FROM session_injected_memos WHERE workspace=?", (workspace,))
+            store.db.execute("UPDATE live_sessions SET workspace=NULL WHERE workspace=?", (workspace,))
+            store.db.execute("DELETE FROM workspaces WHERE id=?", (workspace,))
     for fingerprint in set(blobs):
         if not store.db.execute("SELECT 1 FROM evidence WHERE sha256=?", (fingerprint,)).fetchone():
             path = store.blobs / fingerprint
@@ -940,8 +948,9 @@ def forget_workspace(store: Store, workspace: str, approve: bool) -> Dict[str, A
                 path.unlink()
     from .dream import purge_workspace_dream_collectors
     purge_workspace_dream_collectors(store, workspace)
-    store.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    store.db.execute("VACUUM")
+    if vacuum:
+        store.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        store.db.execute("VACUUM")
     return {"status": "FORGOTTEN", "workspace": workspace, "revision": revision,
             "notice": "External imports, exported HTML/JSON and OS backups remain owner-managed. "
                       "Historical revisions containing this workspace are revoked."}
