@@ -1,5 +1,5 @@
 ---
-description: "Use when a new local VS Code session needs project knowledge, verified app observations, or legacy background for a registered workspace."
+description: "Use when a new local VS Code session needs project knowledge, verified workspace observations, or legacy background for a registered workspace."
 ---
 
 # Shared local runtime knowledge

@@ -518,7 +518,7 @@ def parser() -> argparse.ArgumentParser:
     adiff.add_argument("--cwd", type=Path, default=Path.cwd())
     adiff.add_argument("--session", default="audit")
     adiff.add_argument("--base-ref")
-    adiff.add_argument("--platform", choices=["android", "ios"])
+    adiff.add_argument("--platform", choices=["android", "ios", "generic"])
     rp_set = commands.add_parser("rulepack-set")
     rp_set.add_argument("spec")
     rp_set.add_argument("--expected-version", type=int)

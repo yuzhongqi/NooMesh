@@ -27,7 +27,7 @@ Most coding-agent "memory" features are invisible, single-vendor prose scratchpa
   - One-click **AirDrop** share on macOS (`NSSharingService(.sendViaAirDrop)`) or **Export to Explorer** on Windows, plus drag-and-drop `.noomesh` import directly in the desktop HUD: the receiving machine verifies `manifest.json` `SHA-256` digests, merges content-hash lineages (`NOOP` / `FAST_FORWARDED` / non-destructive `CONFLICT_PENDING`, resolvable via `llr bundle-resolve`), re-attests anchors against its own local branch (`APPLICABLE` / `SOFT_DRIFT` / `BRANCH_MISMATCH`), and downgrades external-runner contracts until locally re-approved.
 - **Workspace-Scoped Private Rulepacks & Deterministic Structural Diff Gates (`llr.rulepack.v1`)**
   - Keep project-specific architecture rules, cross-platform porting invariants, and git-diff structural checks cleanly decoupled from the open-source engine in private workspace rulepacks (`llr rulepack-set / show / disable`), stored outside Git in SQLite and synced via `.noomesh` bundles.
-  - Runs 7 closed, deterministic zero-model check primitives (`single_gate_owner`, `composite_eligibility_bypass`, `state_reset_completeness`, `layer_purity_and_choke_point`, `pr_scope_and_stack_split`, `forbidden_pattern_in_added_lines`, `required_companion_pattern`) over git diffs (`local_learning_audit_diff`) plus a pre-edit porting gate (`local_learning_porting_plan`) that enforces black-box separation and target-precedent reading before editing production code.
+  - Runs 7 closed, deterministic zero-model check primitives (`single_symbol_owner`, `wrapper_bypass`, `reset_method_completeness`, `stateless_path_rule`, `forbidden_pattern_in_layer`, `max_call_spread`, `max_layers_touched`) plus baseline PR-scope limits over git diffs (`local_learning_audit_diff`) and a pre-edit porting gate (`local_learning_porting_plan`) that enforces black-box separation and target-precedent reading before editing production code.
 - **Language-Agnostic Active Workspace Auto-Discovery & Management**
   - Automatically identifies project stacks (`Python`, `TypeScript`, `Node.js`, `Go`, `Rust`, `Swift`, `JVM`, `.NET`, `C/C++`, `Android`, `iOS`, or generic) and dynamically lights up real Git repositories you actively work on—triggering on file edits (`postToolUse`) or multi-turn sessions (`>= 2` turns) while filtering out temporary, cache, download, and already-covered monorepo paths.
   - Manage workspaces directly inside the macOS Menu Bar or Windows System Tray HUD: drag-and-drop any repository folder to add immediately, or remove unwanted workspaces with two-step inline confirmation (`llr menubar-workspace-remove`, which cleans its runtime records without touching source files on disk and prevents automatic re-addition unless manually re-added later).
@@ -171,20 +171,20 @@ flowchart TD
     end
 
     subgraph HostPlane["On-Demand Local Authority (~/.local-learning-runtime)"]
-        SOCK["Unix-Socket AgentServer<br/>(ipc/agent.sock · 0700 · CAS Serialized)"]
-        DISC["Checkout & Alias Discovery<br/>(Repo Boundary + Platform Disambiguation)"]
-        GATE["4-Layer Context & Salience Gate<br/>(L0 <=1KB -> L1 Themes -> L2 Ranked -> L3 Full)"]
+        SOCK["Local AgentServer<br/>(macOS/Linux: ipc/agent.sock 0700 · Windows: 127.0.0.1 + 256-bit token)"]
+        DISC["Active Repo Auto-Discovery & Alias Resolution<br/>(Repo Boundary + Stack Detection + Ignore List)"]
+        GATE["4-Layer Context, Salience & Rulepack Gates<br/>(L0 <=1KB -> L1 Themes -> L2 Ranked -> L3 Full + Diff Audit)"]
         PRQ["Deterministic P/R/Q Engine<br/>(Zero-Model Preconditions / Steps / Postconditions)"]
         DRM["Offline Dream-Pass Worker<br/>(Symbol Drift Audit + Theme Repair on Idle)"]
     end
 
     subgraph Storage["Private Verifiable Store (Outside Git)"]
-        DB[("runtime.sqlite<br/>memos · claims · solutions · themes<br/>live_sessions · token_baselines · tool_traces")]
+        DB[("runtime.sqlite<br/>memos · claims · solutions · themes · rulepacks<br/>live_sessions · token_baselines · doctrine_conflicts · tool_traces")]
         BLOB[("evidence/<br/>Immutable SHA-256 Content-Addressed Blobs")]
     end
 
     subgraph HumanHUD["Human Visibility Plane (Zero Idle Interference)"]
-        MB["macOS Liquid Glass Menu Bar HUD<br/>(Direct Read-Only SQLite + Non-Blocking flock)"]
+        MB["Native Desktop HUD (macOS Menu Bar / Windows System Tray)<br/>(Direct Read-Only SQLite + Non-Blocking Lock Probe)"]
         PORTAL["Offline HTML Knowledge Portal<br/>(Pinned Revision Cards + Provenance)"]
     end
 
@@ -227,25 +227,25 @@ flowchart LR
     PASS & SOFT --> LEDGER["Token Savings Gas Gauge<br/>(Net Saved = Avoided Exploration - Injected Overhead)"]
 ```
 
-### 3. Presence-Aware Mobile Continuation & Multi-Mac Routing
+### 3. Presence-Aware Mobile Continuation & Multi-Machine Routing
 
-When you step away from your desk, NooMesh lets a single mobile Teams `Workflows` chat act as a remote command console across all your Macs—while automatically staying silent whenever you are actively using the keyboard/trackpad at that Mac:
+When you step away from your desk, NooMesh lets a single mobile Teams `Workflows` chat act as a remote command console across all your Macs and Windows PCs—while automatically staying silent whenever you are actively using the keyboard/mouse at that machine:
 
 ```mermaid
 sequenceDiagram
-    actor User as Developer (Mac or Phone)
+    actor User as Developer (Desktop or Phone)
     participant IDE as VS Code / Codex Session
     participant Host as NooMesh Local Host
-    participant IOKit as macOS IOKit Presence
+    participant OS as OS Presence (macOS IOKit / Win32)
     participant Teams as Microsoft Teams Workflows
 
     IDE->>Host: Turn completed / ask_teams_choice
-    Host->>IOKit: Check IOConsoleUsers lock & HIDIdleTime
-    alt Active at Mac (< away_idle threshold)
-        IOKit-->>Host: User present at keyboard
+    Host->>OS: Check lock & HID idle (IOConsoleUsers / GetLastInputInfo)
+    alt Active at desktop (< away_idle threshold)
+        OS-->>Host: User present at keyboard
         Host-->>IDE: Suppress mobile push (zero duplicate noise)
     else Screen locked or away (or mid-turn choice forced)
-        IOKit-->>Host: User away
+        OS-->>Host: User away
         Host->>Teams: Post Adaptive Card ([MachineName · Client #session])
         User->>Teams: Submit choice or follow-up instruction on phone
         Teams-->>Host: Poll run output (REPLIED + prompt)
@@ -312,20 +312,20 @@ llr menubar-time
   containing an estimate and freezes the comparison at confirmation. AirDrop carries only acquisition duration, basis, endpoint and case digest;
   activity spans, episode IDs and reuse receipts stay on the originating Mac.
 
-#### D. Portable `.noomesh` Doctrine Bundles & Cross-Mac Lineage Merge
+#### D. Portable `.noomesh` Doctrine Bundles & Cross-Machine Lineage Merge
 Sharing raw `runtime.sqlite` files across machines leaks absolute paths, overwrites peer discoveries, and bypasses branch verification. Instead, `llr bundle-export` compiles a deterministic, single-file `.noomesh` archive (`manifest.json` + `doctrine/*.json` + `evidence/*.blob`) stripped of machine-local paths, session heartbeats, and runner trust grants:
 
 ```mermaid
 flowchart TD
-    EXP["Mac A: llr bundle-export / Menu Bar AirDrop<br/>Packs Memos + Source Claims + P/R/Q + Token Baselines"] --> VER["Mac B: Verify manifest SHA-256,<br/>reject '../' paths & re-sanitize"]
+    EXP["Machine A: llr bundle-export / HUD AirDrop or Export<br/>Packs Memos + Source Claims + P/R/Q + Rulepacks + Token Baselines"] --> VER["Machine B: Verify manifest SHA-256,<br/>reject '../' paths & re-sanitize"]
     VER --> LIN{"Content-Hash Lineage Merge<br/>(content_sha256 + ancestors)"}
     LIN -->|"Identical digest"| NOOP["NOOP (Idempotent Skip)"]
     LIN -->|"New item or Local SHA in Remote Ancestors"| FF["IMPORTED / FAST_FORWARDED<br/>Inherit acquisition_tokens baseline"]
-    LIN -->|"Divergent edits on both Macs"| CONF["CONFLICT_PENDING<br/>Preserve Mac B local version + queue conflict"]
-    FF --> ATT{"Re-Attest Against Mac B's<br/>Current Git Checkout"}
+    LIN -->|"Divergent edits on both machines"| CONF["CONFLICT_PENDING<br/>Preserve local version + resolve via llr bundle-resolve"]
+    FF --> ATT{"Re-Attest Against Machine B's<br/>Current Git Checkout"}
     ATT -->|"Exact SHA-256"| OK["APPLICABLE (+ zero-model P/R/Q active)"]
     ATT -->|"Edited file, symbols intact"| DRIFT["SOFT_DRIFT (Reusable across branches)"]
-    ATT -->|"Missing file/symbol on Mac B branch"| DORM["BRANCH_MISMATCH (Dormant until branch pulled)"]
+    ATT -->|"Missing file/symbol on local branch"| DORM["BRANCH_MISMATCH (Dormant until branch pulled)"]
 ```
 
 ---
@@ -349,9 +349,9 @@ llr doctor
 llr host-stop
 
 # Workspace-scoped private rulepacks & structural diff gates (llr.rulepack.v1)
-llr rulepack-set /private/path/rulepack.json --workspace <workspace> --expected-version 0 --approve
-llr rulepack-show --workspace <workspace>
-llr rulepack-disable --workspace <workspace> --id <rulepack_id> --approve
+llr rulepack-set /private/path/rulepack.json --expected-version 0 --approve
+llr rulepack-show --workspace <workspace> [--effective]
+llr rulepack-disable <rulepack_id> --workspace <workspace> --approve
 llr audit-diff --cwd <path> --base-ref HEAD
 
 # Authoring & consolidating dual-layer doctrine
@@ -366,14 +366,14 @@ llr search --cwd <path> --query "<task>" --session <session_id>
 llr context --cwd <path> --query "<task>" --session <session_id> --level <0|1|2|3>
 llr route --cwd <path> --query "<exact_task>" --session <session_id>
 
-# Cross-Mac portable .noomesh AirDrop export, inspection, import & conflict check
+# Cross-machine portable .noomesh export, inspection, import & conflict resolution
 llr bundle-export --workspace <workspace> --output ~/Desktop/team-doctrine.noomesh --approve
 llr bundle-inspect ~/Downloads/team-doctrine.noomesh
 llr bundle-import ~/Downloads/team-doctrine.noomesh --workspace <workspace> --approve
 llr bundle-conflicts --workspace <workspace>
-llr bundle-resolve --workspace <workspace> --conflict-id <id> --resolution <keep-local|adopt-remote> --approve
+llr bundle-resolve <conflict_id> --choose <keep-local|accept-remote> --approve
 
-# macOS Liquid Glass Menu Bar HUD & offline HTML portal
+# Native Desktop HUD (macOS Menu Bar / Windows 10-11 System Tray) & offline HTML portal
 llr menubar-start --install-login-agent --approve
 llr menubar-update --approve
 llr menubar-status
