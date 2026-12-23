@@ -6,6 +6,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, Optional, Sequence
@@ -134,19 +135,33 @@ def terminate_process(pid: int) -> None:
     os.kill(pid, signal.SIGTERM)
 
 
+def reap_detached_process(proc: subprocess.Popen) -> None:
+    """Reap a fire-and-forget child asynchronously to avoid POSIX zombies and Python ResourceWarnings."""
+    def _wait() -> None:
+        try:
+            proc.wait()
+        except OSError:
+            pass
+    threading.Thread(target=_wait, daemon=True).start()
+
+
 def open_path_in_os(path: Path) -> bool:
     """Open a local file or directory with the OS default handler."""
     if IS_MACOS:
-        subprocess.Popen(["/usr/bin/open", str(path)],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        reap_detached_process(subprocess.Popen(
+            ["/usr/bin/open", str(path)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ))
         return True
     if IS_WINDOWS:
         os.startfile(str(path))  # type: ignore[attr-defined]
         return True
     xdg = shutil.which("xdg-open")
     if xdg:
-        subprocess.Popen([xdg, str(path)],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        reap_detached_process(subprocess.Popen(
+            [xdg, str(path)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ))
         return True
     return False
 

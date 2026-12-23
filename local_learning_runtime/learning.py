@@ -15,6 +15,7 @@ from typing import AbstractSet, Any, Dict, List, Optional
 from .core import (Store, RuntimeErrorBase, canonical, digest, file_digest, identifier,
                    json_pointer, now, object_fields, require)
 from .discovery import discover, federated_workspaces, infer_platform
+from .platform_compat import safe_chmod
 from .privacy import sanitize
 
 MAX_EVENT_BYTES = 128_000
@@ -80,6 +81,7 @@ def privacy_key(store: Store) -> bytes:
             stream.write(secrets.token_bytes(32))
             stream.flush()
             os.fsync(stream.fileno())
+        safe_chmod(temporary, 0o600)
         try:
             try:
                 os.link(str(temporary), str(path))
@@ -87,6 +89,7 @@ def privacy_key(store: Store) -> bytes:
                 pass
         finally:
             temporary.unlink()
+        safe_chmod(path, 0o600)
     key = path.read_bytes()
     require(len(key) == 32, "Privacy key is invalid; refuse unsafe or inconsistent redaction")
     return key
@@ -120,7 +123,7 @@ def authorize(store: Store, workspaces: List[str], approve: bool,
                   workspaces=sorted(set(old.get("workspaces", []) + workspaces)),
                   max_event_bytes=MAX_EVENT_BYTES)
     path.write_text(canonical(policy), encoding="utf-8")
-    path.chmod(0o600)
+    safe_chmod(path, 0o600)
     return {"status": "AUTHORIZED_LOCAL_ONLY", "workspaces": policy["workspaces"],
             "auto_dream_source": auto_dream, "dream_interval_seconds": interval,
             "model_calls": 0, "app_actions_authorized": False}
@@ -723,7 +726,7 @@ def register_runner(store: Store, workspace: str, name: str, spec: Dict[str, Any
     runners = json.loads(path.read_text()) if path.exists() else {}
     runners[workspace + ":" + name] = dict(spec, pinned=pinned, workspace=workspace)
     path.write_text(canonical(runners), encoding="utf-8")
-    path.chmod(0o600)
+    safe_chmod(path, 0o600)
     return {"status": "RUNNER_REGISTERED", "runner": name, "pinned_files": len(pinned)}
 
 

@@ -20,6 +20,7 @@ from .learning import privacy_key, tokenize
 from .lifecycle import parsed
 from .notifier import (_deliver_sync, build_teams_payload, default_machine_name,
                        evaluate_teams_network_gate, load_notifier_config, validate_webhook_url)
+from .platform_compat import IS_MACOS, detached_popen_kwargs, reap_detached_process, safe_chmod
 from .privacy import sanitize
 from .relay import _cached_bearer_token, load_relay_config, send_interactive_relay
 
@@ -84,7 +85,7 @@ def configure_inbox(store: Store, approve: bool,
     }
     target = inbox_config_path(store)
     target.write_text(canonical(record), encoding="utf-8")
-    target.chmod(0o600)
+    safe_chmod(target, 0o600)
     return inbox_status(store)
 
 
@@ -369,7 +370,6 @@ def _spawn_headless_worker(home: Path, message_id: str, cwd: Path,
                            client: str, prompt: str) -> None:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1]) + os.pathsep + env.get("PYTHONPATH", "")
-    from .platform_compat import detached_popen_kwargs
     proc = subprocess.Popen(
         [sys.executable, "-m", "local_learning_runtime.inbox", str(home)],
         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -384,9 +384,10 @@ def _spawn_headless_worker(home: Path, message_id: str, cwd: Path,
             proc.stdin.close()
         except OSError:
             pass
+    reap_detached_process(proc)
 
 
-def fetch_chat_messages(store: Store, reader_url: str, top: int = 5) -> List[Dict[str, Any]]:
+def fetch_chat_messages(store: Store, reader_url: str, top: int = 15) -> List[Dict[str, Any]]:
     checked = validate_webhook_url(reader_url)
     headers = {"Content-Type": "application/json; charset=utf-8"}
     parsed_url = urllib.parse.urlparse(checked["url"])
@@ -415,7 +416,7 @@ def poll_proactive_inbox(store: Store, messages_override: Optional[List[Dict[str
                 "processed": [],
             }
     messages = (messages_override if messages_override is not None
-                else fetch_chat_messages(store, cfg["reader_url"], top=5))
+                else fetch_chat_messages(store, cfg["reader_url"], top=15))
     # Sort chronologically by numeric Teams message ID (or string fallback)
     def _msg_sort_key(item: Dict[str, Any]):
         mid = str(item.get("id", ""))
@@ -441,96 +442,106 @@ def poll_proactive_inbox(store: Store, messages_override: Optional[List[Dict[str
         if mid == last_id or store.db.execute(
                 "SELECT 1 FROM proactive_inbox WHERE message_id=?", (mid,)).fetchone():
             continue
-        # Advance cursor immediately so neither bot messages nor errors loop.
+        # Advance cursor immediately so neither bot messages nor poison-pill errors loop.
         with store.transaction():
             store.db.execute("INSERT OR REPLACE INTO state VALUES ('inbox_last_msg_id', ?)", (mid,))
         last_id = mid
 
-        if msg.get("messageType", "message") != "message":
-            continue
-        sender = msg.get("from") or {}
-        if sender.get("application") or not isinstance(sender.get("user"), dict):
-            # Ignore messages sent by the Workflows bot itself!
-            continue
-        raw_text = strip_teams_html(str((msg.get("body") or {}).get("content", "")))
-        if not raw_text:
-            continue
-        parsed_cmd = parse_proactive_directive(raw_text)
-        if not _machine_matches(machine_label, parsed_cmd["machine_tag"],
-                                bool(cfg.get("require_machine_tag", False))):
-            processed.append({"message_id": mid, "action": "IGNORED_OTHER_MACHINE"})
-            continue
+        try:
+            if msg.get("messageType", "message") != "message":
+                continue
+            sender = msg.get("from") or {}
+            if not isinstance(sender, dict) or sender.get("application") or not isinstance(sender.get("user"), dict):
+                # Ignore messages sent by the Workflows bot itself!
+                continue
+            body_obj = msg.get("body")
+            if not isinstance(body_obj, dict):
+                raise ValueError("Malformed Teams message body")
+            raw_text = strip_teams_html(str(body_obj.get("content", "")))
+            if not raw_text:
+                continue
+            parsed_cmd = parse_proactive_directive(raw_text)
+            if not _machine_matches(machine_label, parsed_cmd["machine_tag"],
+                                    bool(cfg.get("require_machine_tag", False))):
+                processed.append({"message_id": mid, "action": "IGNORED_OTHER_MACHINE"})
+                continue
 
-        if parsed_cmd["list_only"]:
-            live = active_live_sessions(store)
-            if not live:
-                summary = "当前这台电脑没有活跃打开的 VS Code Session；直接发消息或 `/new <指令>` 可自动启动新无头会话。"
-            else:
-                lines = [
-                    f"• `#{item['session'][:8]}` ({item['client']}) — {item['workspace'] or item['cwd']} | {item['title'] or 'idle'}"
-                    for item in live[:6]
-                ]
-                summary = "当前活跃 Session（可用 `#前8位ID 指令` 指定）：\n" + "\n".join(lines)
-            _send_reply_to_teams(store, "session-router", "📋 [Session 路由列表]", summary)
-            processed.append({"message_id": mid, "action": "LISTED_SESSIONS"})
-            continue
+            if parsed_cmd["list_only"]:
+                live = active_live_sessions(store)
+                if not live:
+                    summary = "当前这台电脑没有活跃打开的 VS Code Session；直接发消息或 `/new <指令>` 可自动启动新无头会话。"
+                else:
+                    lines = [
+                        f"• `#{item['session'][:8]}` ({item['client']}) — {item['workspace'] or item['cwd']} | {item['title'] or 'idle'}"
+                        for item in live[:6]
+                    ]
+                    summary = "当前活跃 Session（可用 `#前8位ID 指令` 指定）：\n" + "\n".join(lines)
+                _send_reply_to_teams(store, "session-router", "📋 [Session 路由列表]", summary)
+                processed.append({"message_id": mid, "action": "LISTED_SESSIONS"})
+                continue
 
-        prompt_text = parsed_cmd["prompt"]
-        if not prompt_text:
-            continue
+            prompt_text = parsed_cmd["prompt"]
+            if not prompt_text:
+                continue
 
-        chosen = (None if parsed_cmd["force_new"]
-                  else select_best_live_session(store, prompt_text, parsed_cmd["session_prefix"]))
-        if chosen is not None:
-            safe_prompt = prompt_text[:4000]
-            with store.transaction():
-                store.db.execute(
-                    "INSERT OR IGNORE INTO proactive_inbox VALUES (?,?,?,?,?,?)",
-                    (mid, chosen["session"], safe_prompt, "QUEUED", now(), now()),
-                )
-            busy_note = "（该 Session 当前正忙，将在本轮结束后紧接着执行）" if chosen.get("state") == "active" else "（该 Session 当前空闲，正在立即执行）"
-            notif_cfg = load_notifier_config(store)
-            if notif_cfg and notif_cfg.get("enabled", True):
-                try:
-                    ack = build_teams_payload(
-                        store, chosen.get("client", "copilot"),
-                        chosen.get("workspace"), 0.0, "ROUTED",
-                        safe_prompt[:90], "proactive_ack",
+            chosen = (None if parsed_cmd["force_new"]
+                      else select_best_live_session(store, prompt_text, parsed_cmd["session_prefix"]))
+            if chosen is not None:
+                safe_prompt = prompt_text[:4000]
+                with store.transaction():
+                    store.db.execute(
+                        "INSERT OR IGNORE INTO proactive_inbox VALUES (?,?,?,?,?,?)",
+                        (mid, chosen["session"], safe_prompt, "QUEUED", now(), now()),
                     )
-                    ack["text"] = f"📨 [{machine_label}] 已路由至 Session `#{chosen['session'][:8]}` {busy_note}：{safe_prompt[:80]}"
-                    _deliver_sync(store, ack, timeout=6.0)
-                except (RuntimeErrorBase, OSError, ValueError):
-                    pass
-            processed.append({
-                "message_id": mid,
-                "action": "QUEUED_TO_LIVE_SESSION",
-                "session": chosen["session"],
-            })
-        elif cfg.get("allow_new_sessions", True):
-            spawn_cwd = _resolve_spawn_cwd(store, cfg, parsed_cmd["new_target"], prompt_text)
-            headless_id = "headless-" + mid[-10:]
-            with store.transaction():
-                store.db.execute(
-                    "INSERT OR IGNORE INTO proactive_inbox VALUES (?,?,?,?,?,?)",
-                    (mid, headless_id, sanitize(prompt_text[:200], privacy_key(store))[0],
-                     "SPAWNED_NEW", now(), now()),
+                busy_note = "（该 Session 当前正忙，将在本轮结束后紧接着执行）" if chosen.get("state") == "active" else "（该 Session 当前空闲，正在立即执行）"
+                notif_cfg = load_notifier_config(store)
+                if notif_cfg and notif_cfg.get("enabled", True):
+                    try:
+                        ack = build_teams_payload(
+                            store, chosen.get("client", "copilot"),
+                            chosen.get("workspace"), 0.0, "ROUTED",
+                            safe_prompt[:90], "proactive_ack",
+                        )
+                        ack["text"] = f"📨 [{machine_label}] 已路由至 Session `#{chosen['session'][:8]}` {busy_note}：{safe_prompt[:80]}"
+                        _deliver_sync(store, ack, timeout=6.0)
+                    except (RuntimeErrorBase, OSError, ValueError):
+                        pass
+                processed.append({
+                    "message_id": mid,
+                    "action": "QUEUED_TO_LIVE_SESSION",
+                    "session": chosen["session"],
+                })
+            elif cfg.get("allow_new_sessions", True):
+                spawn_cwd = _resolve_spawn_cwd(store, cfg, parsed_cmd["new_target"], prompt_text)
+                headless_id = "headless-" + mid[-10:]
+                with store.transaction():
+                    store.db.execute(
+                        "INSERT OR IGNORE INTO proactive_inbox VALUES (?,?,?,?,?,?)",
+                        (mid, headless_id, sanitize(prompt_text[:200], privacy_key(store))[0],
+                         "SPAWNED_NEW", now(), now()),
+                    )
+                _spawn_headless_worker(
+                    store.home, mid, spawn_cwd,
+                    cfg.get("new_session_client", "copilot"), prompt_text[:4000],
                 )
-            _spawn_headless_worker(
-                store.home, mid, spawn_cwd,
-                cfg.get("new_session_client", "copilot"), prompt_text[:4000],
-            )
+                processed.append({
+                    "message_id": mid,
+                    "action": "SPAWNED_NEW_SESSION",
+                    "cwd": str(spawn_cwd),
+                    "client": cfg.get("new_session_client", "copilot"),
+                })
+            else:
+                _send_reply_to_teams(
+                    store, "no-session", "⚠️ [无活跃 Session]",
+                    "当前没有打开的 VS Code Session，且新会话自动拉起已关闭。",
+                )
+                processed.append({"message_id": mid, "action": "NO_SESSION"})
+        except (RuntimeErrorBase, OSError, ValueError, KeyError, TypeError) as exc:
             processed.append({
                 "message_id": mid,
-                "action": "SPAWNED_NEW_SESSION",
-                "cwd": str(spawn_cwd),
-                "client": cfg.get("new_session_client", "copilot"),
+                "action": "ERROR_SKIPPED",
+                "error": type(exc).__name__,
             })
-        else:
-            _send_reply_to_teams(
-                store, "no-session", "⚠️ [无活跃 Session]",
-                "当前没有打开的 VS Code Session，且新会话自动拉起已关闭。",
-            )
-            processed.append({"message_id": mid, "action": "NO_SESSION"})
 
     return {"status": "OK", "last_message_id": last_id, "processed": processed}
 
@@ -542,18 +553,18 @@ def _run_headless_new_session(home: Path, spec: Dict[str, Any]) -> None:
     session_id = "new-" + str(spec["message_id"])[-10:]
     output_text = ""
     if client == "codex":
-        codex_bin = shutil.which("codex") or "/opt/homebrew/bin/codex"
-        if os.path.isfile(codex_bin):
+        codex_bin = shutil.which("codex") or ("/opt/homebrew/bin/codex" if IS_MACOS else "")
+        if codex_bin and os.path.isfile(codex_bin):
             res = subprocess.run(
                 [codex_bin, "exec", "-s", "read-only", prompt],
                 cwd=str(cwd), capture_output=True, text=True, timeout=300,
             )
             output_text = (res.stdout.strip() or res.stderr.strip())[:1200]
         else:
-            output_text = "Codex CLI not found on this Mac."
+            output_text = "Codex CLI not found on this machine."
     else:
-        copilot_bin = shutil.which("copilot") or "/opt/homebrew/bin/copilot"
-        if os.path.isfile(copilot_bin):
+        copilot_bin = shutil.which("copilot") or ("/opt/homebrew/bin/copilot" if IS_MACOS else "")
+        if copilot_bin and os.path.isfile(copilot_bin):
             res = subprocess.run(
                 [copilot_bin, "-s", "-p", prompt,
                  "--allow-tool", "view", "--allow-tool", "grep", "--allow-tool", "glob",
@@ -562,7 +573,7 @@ def _run_headless_new_session(home: Path, spec: Dict[str, Any]) -> None:
             )
             output_text = (res.stdout.strip() or res.stderr.strip())[:1200]
         else:
-            output_text = "Copilot CLI not found on this Mac."
+            output_text = "Copilot CLI not found on this machine."
     store = Store(home)
     try:
         with store.transaction():

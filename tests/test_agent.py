@@ -702,6 +702,48 @@ class AgentTests(unittest.TestCase):
                 thread.join(timeout=3)
                 server.server_close()
 
+    def test_install_codex_preserves_multiline_single_quoted_and_commented_toml_notify(self):
+        from local_learning_runtime.clients import install_codex
+
+        runtime_root = Path(__file__).resolve().parents[1]
+        toml_cases = [
+            # Multi-line double-quoted with comments & trailing comma + sibling section
+            (
+                'model = "o3"\n'
+                "notify = [\n"
+                '  "/usr/bin/env", # leading tool\n'
+                '  "echo",\n'
+                "]\n\n"
+                "[mcp_servers.other]\n"
+                'command = "other-tool"\n',
+                ["/usr/bin/env", "echo"],
+            ),
+            # Single-quoted TOML strings
+            (
+                "notify = ['/bin/echo', 'done']\n\n"
+                "[mcp_servers.other]\n"
+                'command = "keep-me"\n',
+                ["/bin/echo", "done"],
+            ),
+        ]
+        for idx, (raw_toml, expected_chain) in enumerate(toml_cases):
+            profile = self.root / f"codex-toml-{idx}"
+            profile.mkdir()
+            (profile / "config.toml").write_text(raw_toml, encoding="utf-8")
+            res = install_codex(self.store, runtime_root, profile, approve=True, replace_existing=True)
+            self.assertEqual(res["status"], "INSTALLED_NOT_YET_ATTESTED")
+            chain = json.loads((self.store.home / "codex-notify-chain.json").read_text(encoding="utf-8"))
+            self.assertEqual(chain, expected_chain)
+            written = (profile / "config.toml").read_text(encoding="utf-8")
+            self.assertIn("[mcp_servers.other]", written)
+            self.assertIn("[mcp_servers.local_learning]", written)
+            if sys.version_info >= (3, 11):
+                import tomllib
+                parsed = tomllib.loads(written)
+                self.assertIn("notify", parsed)
+                self.assertIn("other", parsed["mcp_servers"])
+                self.assertIn("local_learning", parsed["mcp_servers"])
+
 
 if __name__ == "__main__":
     unittest.main()
