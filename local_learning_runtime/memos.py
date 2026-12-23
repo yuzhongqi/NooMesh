@@ -17,10 +17,10 @@ VERIFICATION_METHODS = ("source_symbol_contract", "test_case", "incident_fix")
 def _validate_lesson(spec: Dict[str, Any]) -> None:
     title = spec["title"].strip()
     # Catch obvious task labels and machine output. The author judges the actual lesson.
-    require(6 <= len(title) <= 120 and title.casefold() != spec["id"].casefold()
+    require(title == spec["title"] and 6 <= len(title) <= 120 and title.casefold() != spec["id"].casefold()
             and not re.search(r"[\r\n{}]|https?://|\b[a-f0-9]{32,}\b", title, re.I)
             and not re.fullmatch(r"(?:fix|update|refactor|add|implement|debug)\s+\S+(?:\s+\S+)?[.!]?"
-                                 r"|(?:修复|处理|更新|解决)(?:了)?(?:问题|任务|故障|缺陷|bug)[。！]?", title, re.I)
+                                 r"|(?:修复|处理|更新|解决)(?:了)?[^，。！？：,!?]{0,20}(?:问题|任务|故障|缺陷|bug)[。！]?", title, re.I)
             and (len(re.findall(r"\w+", title)) >= 3 or len(re.findall(r"[\u3400-\u9fff]", title)) >= 4),
             "Write a one-line lesson title that explains a consequence or useful action")
     lesson = spec["lesson"]
@@ -161,6 +161,9 @@ def propose_memo(store: Store, spec: Dict[str, Any], expected_version: int,
                          (safe["id"], safe["workspace"], version, "active", body, fingerprint, timestamp))
         store.db.execute("INSERT INTO memo_versions VALUES (?,?,?,?,?)",
                          (safe["workspace"], safe["id"], version, body, fingerprint))
+        # A corrected lesson must reach sessions that already saw the older version.
+        store.db.execute("DELETE FROM session_injected_memos WHERE workspace=? AND memo_id=?",
+                         (safe["workspace"], safe["id"]))
         from .lifecycle import record as record_usage
         record_usage(store, safe["workspace"], "memo", safe["id"], version,
                      "memo_published", session, "memo-publish:" + fingerprint[:24],

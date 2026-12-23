@@ -9,7 +9,7 @@ from .lifecycle import parsed
 
 
 def learning_digest(store: Store, workspace: Optional[str], days: int = 1) -> Dict[str, Any]:
-    """One current lesson per local publication, even after a later Dream refresh."""
+    """Local lessons and scoped observations, ordered by publication, independent of Dream."""
     require(type(days) is int and days in (1, 7), "Choose a one-day or seven-day digest")
     if workspace is not None:
         store.workspace(workspace)
@@ -36,12 +36,41 @@ def learning_digest(store: Store, workspace: Optional[str], days: int = 1) -> Di
     for row in rows:
         spec = json.loads(row["body"])
         lesson = spec.get("lesson", {})
-        items.append({"workspace": row["workspace"], "subject": row["id"], "version": row["version"],
+        items.append({"kind": "memo", "workspace": row["workspace"], "subject": row["id"], "version": row["version"],
                       "title": spec["title"], "published_at": row["occurred_at"],
                       "change": "new" if row["written_version"] == 1 else "revised",
-                      "basis": lesson.get("basis", "unspecified"),
+                      "basis": lesson.get("basis", "unspecified"), "why": lesson.get("why"),
+                      "verification": spec["verification"]["summary"],
                       "takeaway": lesson.get("transfer", spec["rule"]), "when": spec["when"]})
+    # Only locally attested, published milestones may contribute an observation.
+    # Keep the task context and check count. Never expose raw tool output or predicate values.
+    observations = store.db.execute(
+        "SELECT e.subject,e.workspace,e.version,e.occurred_at,c.body FROM memory_events e "
+        "JOIN claims c ON e.subject=c.id AND e.version=c.version "
+        "JOIN milestones m ON m.claim_id=c.id AND m.state='PUBLISHED' AND e.source='milestone:' || m.id "
+        "JOIN milestone_attestations a ON a.id=m.id "
+        "WHERE e.kind='claim' AND e.event='verified_success' AND e.occurred_at>=? AND e.occurred_at<=?"
+        + scope, args)
+    for row in observations:
+        claim = json.loads(row["body"])
+        spec = claim["spec"]
+        provenance = spec.get("provenance", {})
+        if (claim.get("lifecycle") != "active" or spec["workspace"] != row["workspace"]
+                or provenance.get("kind") != "runtime_observation" or not spec["checks"]):
+            continue
+        title = " ".join(provenance.get("title", "").split())[:120]
+        if not title or title.lower().startswith(("http", "recorded runtime predicates", "{", "[")):
+            title = "本地运行检查"
+        items.append({"kind": "claim", "workspace": row["workspace"], "subject": row["subject"],
+                      "version": row["version"], "published_at": row["occurred_at"],
+                      "change": "observation", "basis": "observed", "why": None,
+                      "title": f"{title} · 当时有 {len(spec['checks'])} 项检查通过",
+                      "when": "仅适用于当时记录的环境和检查条件。",
+                      "verification": "请打开验证记录，查看当时的条件和证据。",
+                      "takeaway": "原因待提炼。复用前请比较当前环境和当时的条件。"})
+    items.sort(key=lambda item: (item["published_at"], item["workspace"], item["subject"]), reverse=True)
     return {"schema": "llr.learning_digest.v1", "workspace": workspace, "days": days,
+            "observation_count": sum(item["kind"] == "claim" for item in items),
             "since": start.isoformat(), "until": end.isoformat(), "items": items,
             "counts": {k: sum(i["change"] == k for i in items) for k in ("new", "revised")},
             "notice": "Reading history only. Check the source and scope before applying a lesson."}
@@ -86,7 +115,7 @@ def reflection_groups(specs, limit: int = 8) -> list:
         # Repeat the authors' words only when every record agrees. A shared tag alone
         # cannot tell us the cause or even whether the situations are comparable.
         takeaways = {m.get("lesson", {}).get("transfer", "").strip() for m in members.values()}
-        sources = {tuple(sorted(a["path"] for a in m["verification"]["anchors"])) for m in members.values()}
+        sources = {frozenset(a["path"] for a in m["verification"]["anchors"]) for m in members.values()}
         if len(sources) > 1 and len(takeaways) == 1 and "" not in takeaways:
             group["candidate"] = takeaways.pop()
         result.append(group)

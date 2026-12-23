@@ -309,12 +309,15 @@ def _select_hook_guardrails(
         "memos": chosen,
         "notice": "Check scope before applying local rules. Source matches do not prove inferred explanations.",
     }
-    for _, memo_id, ws_id, ver_num, card in scored[:5]:
+    for _, memo_id, ws_id, ver_num, card in scored:
         chosen.append(card)
         if len(canonical(envelope).encode()) > budget:
+            # Never truncate a rule or its scope. A smaller complete card may still fit.
             chosen.pop()
-            break
+            continue
         chosen_meta.append((ws_id, memo_id, ver_num))
+        if len(chosen) == 5:
+            break
     if not chosen:
         return None
     from .core import now as core_now

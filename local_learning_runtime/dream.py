@@ -235,9 +235,16 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
                              "memory_status": health["status"]})
         if apply:
             updated_spec = copy.deepcopy(spec)
-            for anchor in updated_spec["verification"]["anchors"]:
-                anchor["sha256"] = file_digest(workspace_file(root, anchor["path"]))
-            verify_memo_spec(store, updated_spec, require_exact=True)
+            # Use only digests from the checked snapshot. A racing edit must pass
+            # the next Dream scan before we can adopt its content.
+            anchors = updated_spec["verification"]["anchors"] + updated_spec.get("precedents", [])
+            for anchor, checked in zip(anchors, ver["anchors"] + ver["precedents"]):
+                anchor["sha256"] = checked["current_sha256"]
+            try:
+                verify_memo_spec(store, updated_spec, require_exact=True)
+            except (RuntimeErrorBase, OSError, ValueError) as exc:
+                broken_anchors.append({"kind": "memo", "id": row["id"], "reason": str(exc)})
+                continue
             body = canonical(updated_spec)
             fingerprint = digest(body.encode())
             ts = now()

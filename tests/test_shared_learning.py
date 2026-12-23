@@ -12,11 +12,12 @@ from local_learning_runtime.context import packet, session_index
 from local_learning_runtime.core import RuntimeErrorBase, Store, file_digest
 from local_learning_runtime.dream import dream_pass
 from local_learning_runtime.knowledge import export_portal
-from local_learning_runtime.learning import authorize, search
+from local_learning_runtime.learning import authorize, ingest, search
 from local_learning_runtime.lifecycle import usage
 from local_learning_runtime.mcp import respond
 from local_learning_runtime.memos import get_memo, invalidate_memo, propose_memo, revise_memo
-from local_learning_runtime.menubar import menubar_item_detail, menubar_list, open_live_portal
+from local_learning_runtime.menubar import (_readable_home_title, menubar_item_detail,
+                                           menubar_list, open_live_portal)
 from local_learning_runtime.reflection import learning_digest
 from local_learning_runtime.structural_gates import audit_diff
 
@@ -53,6 +54,68 @@ class SharedLearningTests(unittest.TestCase):
 
     def cli(self, *args):
         return dispatch(self.store, parser().parse_args(list(args)))
+
+    def test_approved_observations_reach_the_reader_without_becoming_memos(self):
+        event = {
+            "schema": "llr.milestone.v1", "workspace": self.ws, "session": "review",
+            "task": "switch", "milestone": "view", "title": "Settings view after switching accounts",
+            "kind": "runtime_observation", "outcome": "PASS",
+            "conditions": {"artifact_sha256": "a" * 64}, "operations": [{"action": "assert_view"}],
+            "observation": {"visible": True, "raw": "never-include"}, "anchors": [],
+            "checks": [{"pointer": "/visible", "expected": True}], "uncertainties": ["Only this view"],
+        }
+        ingest(self.store, dict(event, milestone="assistant"))
+        ingest(self.store, dict(event, milestone="failed", outcome="FAIL"), trusted=True)
+        self.assertFalse(learning_digest(self.store, self.ws)["items"])
+        ingest(self.store, event, trusted=True)
+        ingest(self.store, event, trusted=True)
+        before = self.store.db.total_changes
+        digest = learning_digest(self.store, self.ws)
+        self.assertEqual(self.store.db.total_changes, before)
+        self.assertEqual(digest["counts"], {"new": 0, "revised": 0})
+        self.assertEqual(digest["observation_count"], 1)
+        item, = digest["items"]
+        self.assertEqual(item["kind"], "claim")
+        self.assertIsNone(item["why"])
+        self.assertIn(event["title"], item["title"])
+        self.assertNotIn("never-include", str(item))
+        self.assertNotIn("predicate_", str(item))
+        row, = menubar_list(self.store, "memo", days=1)["items"]
+        self.assertEqual(row["kind"], "claim")
+        detail = menubar_item_detail(self.store, row["kind"], row["subject"], self.ws)
+        self.assertIn("草稿", detail["reading"]["ask"])
+        self.assertFalse(menubar_list(self.store, "memo")["items"])
+        export_portal(self.store, self.ws, self.root / "observations")
+        html = (self.root / "observations/index.html").read_text(encoding="utf-8")
+        self.assertIn('href="#claim-' + row["subject"] + '"', html)
+        self.assertIn('id="claim-' + row["subject"] + '"', html)
+        self.assertNotIn('id="memos"', html)
+
+    def test_developer_correction_reaches_same_session_exactly_once(self):
+        self.publish()
+
+        def read():
+            return _select_hook_guardrails(self.store, "active-session", 1, self.ws, "settings",
+                                           [self.file.name], "postToolUse", current_tool_seq=2)
+
+        self.assertTrue(read())
+        self.assertIsNone(read())
+        revise_memo(self.store, self.ws, self.key, 1, {"rule": "Refresh when the user changes."}, True)
+        self.assertEqual(read()["memos"][0]["rule"], "Refresh when the user changes.")
+        self.assertIsNone(read())
+        item, = learning_digest(self.store, self.ws)["items"]
+        self.assertEqual(item["why"], self.spec["lesson"]["why"])
+        self.assertEqual(item["verification"], self.spec["verification"]["summary"])
+
+    def test_readable_titles_and_distinct_sources(self):
+        self.assertTrue(_readable_home_title("Cache invalidation prevents stale state", "cache"))
+        self.assertTrue(_readable_home_title("应用切换时应先读取当前用户偏好", "switch"))
+        self.assertFalse(_readable_home_title("修复主题颜色问题", "theme"))
+        self.publish(tags=["cache"])
+        self.publish(id="copy", tags=["cache"], verification=dict(self.spec["verification"],
+                     anchors=self.spec["verification"]["anchors"] * 2))
+        group, = dream_pass(self.store, self.ws)["compare_lessons"]
+        self.assertNotIn("candidate", group)
 
     def test_one_explanation_in_reader_portal_search_and_pinned_detail(self):
         self.publish()

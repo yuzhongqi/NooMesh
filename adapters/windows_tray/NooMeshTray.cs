@@ -2318,6 +2318,7 @@ namespace NooMeshTray
             // Reading guide / sections & steps
             List<Dictionary<string, object>> sections = JsonHelpers.DictList(reading, "guide");
             if (sections.Count == 0) sections = JsonHelpers.DictList(_detailData, "sections");
+            else if (kind == "memo" || kind == "claim") sections.AddRange(JsonHelpers.DictList(reading, "supporting"));
             foreach (Dictionary<string, object> sec in sections)
             {
                 StackPanel sb = new StackPanel();
@@ -2355,7 +2356,7 @@ namespace NooMeshTray
             }
 
             string review = JsonHelpers.Str(reading, "ask", "");
-            if (kind == "memo" && !string.IsNullOrEmpty(review))
+            if ((kind == "memo" || kind == "claim") && !string.IsNullOrEmpty(review))
             {
                 sp.Children.Add(MakePillButton("复制复核请求给 Agent", null, null, null, "只复制，不发送或执行", delegate
                 {
@@ -2624,7 +2625,8 @@ namespace NooMeshTray
                 matched++;
                 StackPanel card = new StackPanel();
                 StackPanel row1 = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 3) };
-                row1.Children.Add(MakeKindTag(_catalogKind));
+                string itemKind = JsonHelpers.Str(item, "kind", _catalogKind);
+                row1.Children.Add(MakeKindTag(itemKind));
                 row1.Children.Add(new TextBlock { Text = ws, FontSize = 10, Foreground = _theme.TertiaryText, VerticalAlignment = VerticalAlignment.Center });
                 card.Children.Add(row1);
                 card.Children.Add(new TextBlock { Text = title, FontSize = 11.5, FontWeight = FontWeights.Medium, Foreground = _theme.PrimaryText, TextWrapping = TextWrapping.Wrap });
@@ -2632,7 +2634,7 @@ namespace NooMeshTray
                 {
                     card.Children.Add(new TextBlock { Text = preview, FontSize = 10.5, Foreground = _theme.SecondaryText, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 0) });
                 }
-                list.Children.Add(MakeCard(card, new Thickness(9), delegate { OpenDetailView(_catalogKind, subj, ws); }));
+                list.Children.Add(MakeCard(card, new Thickness(9), delegate { OpenDetailView(itemKind, subj, ws); }));
             }
             if (matched == 0)
             {

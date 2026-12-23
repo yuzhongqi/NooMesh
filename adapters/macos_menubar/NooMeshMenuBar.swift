@@ -374,7 +374,8 @@ struct KnowledgeCatalog: Decodable {
         let subject: String
         let title: String
         let display_title, preview: String
-        var id: [String] { [workspace, subject] }
+        let kind: KnowledgeCategory?
+        var id: [String] { [kind?.rawValue ?? "", workspace, subject] }
     }
 
     let kind: KnowledgeCategory
@@ -3737,7 +3738,7 @@ struct KnowledgeCatalogView: View {
 
     private func itemButton(_ item: KnowledgeCatalog.Item) -> some View {
         Button {
-            vm.openKnowledgeDetail(kind: kind.rawValue, subject: item.subject,
+            vm.openKnowledgeDetail(kind: (item.kind ?? kind).rawValue, subject: item.subject,
                                    workspace: item.workspace, fallbackTitle: item.display_title)
         } label: {
             HStack {

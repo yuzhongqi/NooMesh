@@ -181,7 +181,8 @@ def published_card(claim: Dict[str, Any], evidence_labels: Dict[str, str]) -> st
               if integrity_status == "SOFT_DRIFT"
               else "新任务仍需核对当前构建、账户和配置，不能把历史结果当作现在的保证。"
               if passed else claim["local_integrity"]["reason"])
-    return ('<article class="card"><span class="badge ' + ("pass" if passed else "warn") + '">'
+    return ('<article class="card" id="claim-' + escaped(spec["id"]) + '"><span class="badge '
+            + ("pass" if passed else "warn") + '">'
             + status + "</span><h3>" + escaped(title) + "</h3><p>" + escaped(explanation)
             + '</p><div class="callout"><strong>怎么使用？</strong><p>' + escaped(reason)
             + '</p></div><p class="muted">未证明：账户身份、全部业务流程、具体源码调用链。'
@@ -345,26 +346,26 @@ def export_portal(store: Store, workspace: str, output: Path) -> Dict[str, Any]:
     sections.insert(0, '<section id="solutions"><h2>可复用解决流程</h2>'
                     + ("".join(solution_cards) or "<p>尚无完整解决 memo；验证观察不会自动升级为解决流程。</p>")
                     + "</section>")
-    if data.get("memos"):
+    if data.get("memos") or data.get("claims"):
         from .memos import lesson_sections
         from .reflection import learning_digest, reflection_groups
 
-        def memo_link(subject, title):
-            return '<a href="#memo-' + escaped(subject) + '">' + escaped(title) + '</a>'
+        def lesson_link(subject, title, kind="memo"):
+            return '<a href="#' + kind + '-' + escaped(subject) + '">' + escaped(title) + '</a>'
 
         digest = learning_digest(store, workspace, days=7)
         reading = []
         for item in digest["items"]:
-            label = "新增" if item["change"] == "new" else "修订"
+            label = {"new": "新增", "revised": "修订", "observation": "实测记录，待提炼"}[item["change"]]
             if item["basis"] == "inferred":
                 label += " · 推断待验证"
             reading.append('<li><span class="muted">' + label + '</span> '
-                           + memo_link(item["subject"], item["title"]) + '</li>')
+                           + lesson_link(item["subject"], item["title"], item["kind"]) + '</li>')
         groups = reflection_groups(item["body"] for item in data["memos"] if item["lifecycle"] == "active")
         if reading or groups:
             recent = ("<h3>近 7 天新增和修订</h3><ul>" + "".join(reading) + "</ul>") if reading else ""
             related = "".join('<p><strong>' + escaped(group["tag"]) + '</strong> · '
-                              + " / ".join(memo_link(m["id"], m["title"]) for m in group["examples"]) + '</p>'
+                              + " / ".join(lesson_link(m["id"], m["title"]) for m in group["examples"]) + '</p>'
                               + ('<p>共同做法，待复核 · ' + escaped(group["candidate"]) + '</p>'
                                  if "candidate" in group else "")
                               for group in groups)
@@ -392,8 +393,9 @@ def export_portal(store: Store, workspace: str, output: Path) -> Dict[str, Any]:
                 + "<p><strong>验证依据：</strong>" + escaped(spec["verification"]["summary"]) + "</p>"
                 + memory_summary(memo_item.get("memory", {}))
                 + technical_details(memo_item) + "</article>")
-        sections.insert(1, '<section id="memos"><h2>工程规则与避坑闭环</h2>'
-                        + "".join(memo_cards) + "</section>")
+        if memo_cards:
+            sections.insert(1, '<section id="memos"><h2>工程规则与避坑闭环</h2>'
+                            + "".join(memo_cards) + "</section>")
     sections.append('<section id="maintenance"><h2>知识维护建议</h2><p>'
         + "这里只列建议，不会自动运行 App、调用模型、删除知识或恢复学习。</p>"
         + ("".join('<article class="card"><h3>' + escaped(item["title"]) + "</h3><ul>"

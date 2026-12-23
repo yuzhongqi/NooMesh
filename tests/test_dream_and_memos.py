@@ -60,6 +60,35 @@ class DreamAndMemoTests(unittest.TestCase):
             },
         }
 
+    def test_oversized_lessons_do_not_hide_smaller_complete_guardrails(self):
+        from local_learning_runtime.clients import _select_hook_guardrails
+
+        lesson = {"basis": "inferred", "why": "The host may retain an older flag.",
+                  "transfer": "Compare the flag before and after account switching."}
+        for i in range(5):
+            large = dict(self.memo_spec(f"a-{i}"), schema="llr.memo.v2", lesson=lesson,
+                         title="切换账号后应重新读取当前配置", when="景" * 500,
+                         rule="查" * 1300, trap="误" * 250)
+            propose_memo(self.store, large, 0, True)
+        for i in range(6):
+            small = self.memo_spec(f"b-{i}")
+            if i == 0:
+                small.update(schema="llr.memo.v2", lesson=lesson, title="切换账号后应重新读取当前配置")
+            propose_memo(self.store, small, 0, True)
+
+        result = _select_hook_guardrails(self.store, "mixed", 1, "sample/android", "",
+                                         [self.source.name], "postToolUse")
+        self.assertLessEqual(len(canonical(result).encode()), 6000)
+        cards = result["memos"]
+        self.assertEqual([c["id"] for c in cards], [f"b-{i}" for i in range(5)])
+        self.assertEqual(cards[0]["when"], self.memo_spec()["when"])
+        self.assertEqual(cards[0]["basis"], "inferred")
+        self.assertNotIn("basis", cards[1])
+        self.assertTrue(all(c["rule"] == small["rule"] and c["trap"] == small["trap"] for c in cards))
+        recorded = self.store.db.execute(
+            "SELECT subject FROM memory_events WHERE session='mixed' AND event='retrieved' ORDER BY subject")
+        self.assertEqual([row[0] for row in recorded], [c["id"] for c in cards])
+
     def test_symbol_anchor_survives_unrelated_edit_as_soft_drift_and_blocks_on_symbol_removal(self):
         # Bogus symbol rejected upfront even if file SHA matches.
         bad = self.memo_spec(symbols=["fun nonExistentSymbol"])

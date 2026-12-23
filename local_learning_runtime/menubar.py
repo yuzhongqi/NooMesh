@@ -280,11 +280,12 @@ def _task_title(spec: Dict[str, Any], subject: str) -> str:
 
 
 def _readable_home_title(title: str, subject: str) -> bool:
-    if not 6 <= len(title) <= 80 or title.casefold() == subject.casefold():
+    if not 6 <= len(title) <= 120 or title.casefold() == subject.casefold():
         return False
     if re.search(r"[/\\{}<>\[\]`=]|::|--\w|\w_\w|\b[0-9a-f]{12,}\b", title, re.I):
         return False
-    if re.fullmatch(r"(?:检查|确认|验证|排查|修复|处理|解决)(?:当前|这个|已知)?(?:问题|状态|任务|结果)"
+    if re.fullmatch(r"(?:修复|处理|更新|解决)(?:了)?[^，。！？：,!?]{0,20}(?:问题|故障|缺陷|bug)"
+                    r"|(?:检查|确认|验证|排查|修复|处理|解决)(?:当前|这个|已知)?(?:问题|状态|任务|结果)"
                     r"|(?:check|verify|fix|resolve)\s+(?:the |this |current )?(?:problem|issue|status|task|result)",
                     title.rstrip("。.!！"), re.I):
         return False
@@ -296,6 +297,9 @@ def _readable_home_title(title: str, subject: str) -> bool:
     parts = re.split(r"[:：]|\s[—–-]\s", title, maxsplit=1)
     if len(parts) == 2:
         return all(phrase(part) for part in parts)
+    if re.search(r"(?:应当|需要|可能|导致|避免|才能|必须|应先)|\b(?:can|must|should|prevents?|causes?|requires?)\b",
+                 title, re.I):
+        return phrase(title)
     return phrase(title) and bool(re.match(
         r"^(?:检查|确认|验证|排查|修复|清理|恢复|避免|更新|重置|切换|重新|比较|对比|使用|关闭|打开|"
         r"(?:check|verify|compare|fix|restore|reset|refresh|clear|avoid|use|switch|update|recover|when|if)\s)",
@@ -359,10 +363,10 @@ def menubar_list(store: Store, kind: str, days: Optional[int] = None) -> Dict[st
         require(kind == "memo", "Reading lists contain memos only")
         items = []
         for item in learning_digest(store, None, days)["items"]:
-            prefix = "新经验" if item["change"] == "new" else "已修订"
+            prefix = {"new": "新经验", "revised": "已修订", "observation": "实测记录"}[item["change"]]
             if item["basis"] == "inferred":
                 prefix += " · 推断待验证"
-            items.append({"workspace": item["workspace"], "subject": item["subject"],
+            items.append({"workspace": item["workspace"], "subject": item["subject"], "kind": item["kind"],
                           "title": item["title"], "display_title": item["title"],
                           "preview": prefix + " · " + " ".join(item["takeaway"].split())[:240]})
         return {"schema": "llr.menubar_list.v1", "kind": kind, "items": items}
@@ -1228,6 +1232,11 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
         anchors_out = _resolve_anchor_details(store, resolved_ws, spec.get("anchors", []))
         guide, supporting = sections[:1], sections[1:]
         note = "这是在记录条件下得到的结论；在其他版本或环境使用前，需要重新核对。"
+        if prov.get("kind") == "runtime_observation" and integrity_status == "PASS":
+            ask = (f"请复核 NooMesh 工作区 {resolved_ws} 的验证记录 {subject}（版本 {version}）。"
+                   "用一句话说明当时验证了什么。若能从工作经历中提炼出可复用做法，"
+                   "请给出标题、适用范围、依据和下次可尝试的步骤，标明原因是否为推断。"
+                   "缺少证据时保留为观察，先给我看草稿，确认后才发布 Memo。")
         display_title = title
 
     elif kind in ("candidate", "legacy"):

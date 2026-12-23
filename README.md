@@ -407,7 +407,7 @@ llr teams-network --auto-pause-private-ip --approve  # Restore default private-I
 | `local_experience_context` | Progressive `L0 / L1 / L2 / L3` memory packets with pinned knowledge revisions and byte-bounded pagination. |
 | `local_experience_route` | Deterministic check whether an approved `P/R/Q` contract covers the exact request and parameter enum. |
 | `local_experience_execute` | Execute a verified `P/R/Q` contract locally (`model_calls = 0`) with full pre/postcondition proof recording. |
-| `local_learning_digest` | Read a bounded page of local lessons from the past day or week in one workspace. |
+| `local_learning_digest` | Read local lessons and recorded checks from the past day or week, with separate counts and bounded pages. |
 | `local_learning_dream` | Read-only offline consolidation report (symbol-anchor drift, theme link/bloat checks, `fail -> pass` episodes). |
 | `local_learning_maintenance` | Inspect aging items, freshness windows, and observed reuse priorities. |
 | `local_learning_validators` / `local_learning_validate` | Discover and execute pre-authorized app/workspace validators with automatic evidence & claim publication. |

@@ -71,6 +71,8 @@ Use the [v2 schema](../schemas/memo.v2.schema.json) and publish the reviewed JSO
 | `lesson.transfer` | A concrete step the reader could try in another task, up to 600 characters |
 | `verification` | The actual check, what it established and its workspace-relative source anchors |
 
+The reading lists include two distinct kinds of knowledge. A Memo shows the author's explanation and verification summary. A local observation shows the original task title and how many checks passed in the recorded environment. Open the observation to inspect its evidence or copy a request for the agent to draft a lesson. Only locally attested, published runtime observations qualify. Unverified tool output is excluded. Observations never become rules on their own and have a separate count.
+
 Existing v1 Memos keep their original fields. Their digest uses the rule and marks the basis as unspecified. Bundle transfers preserve the lesson, including its wording. Check it for private details before exporting. Imports, repeated reads and Dream refreshes do not count as new local lessons. Publication, source maintenance and import have separate event types and are excluded from task success rates. Historical Memo receipts are classified at read time.
 
 ### Compare experiences and explain a check
