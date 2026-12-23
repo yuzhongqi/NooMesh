@@ -12,7 +12,20 @@ DEFAULTS = {
     "runtime": {"max_age_seconds": 7 * 86400, "review_after_seconds": 3 * 86400},
     "remote": {"max_age_seconds": 86400, "review_after_seconds": 12 * 3600},
 }
+MEMO_EVENTS = ("memo_published", "anchor_refreshed", "memo_imported")
 OBSERVABLE = ("retrieved", "expanded", "selected", "executed", "verified_success", "failure", "rejected")
+
+
+def event_kind(kind: str, event: str, source: str) -> str:
+    # Read historical receipts without mutating the ledger or migrating private stores.
+    if kind == "memo" and event == "verified_success":
+        if source.startswith("memo-publish:"):
+            return "memo_published"
+        if source.startswith("dream-memo:"):
+            return "anchor_refreshed"
+        if source.startswith(("bundle:", "conflict-accept:")):
+            return "memo_imported"
+    return event
 
 
 def parsed(value: Optional[str]) -> Optional[datetime]:
@@ -107,7 +120,7 @@ def configure(store: Store, workspace: str, kind: str, subject: str,
 def record(store: Store, workspace: str, kind: str, subject: str, version: int,
            event: str, session: str, source: str, case_key: str = "", reason: str = "",
            occurred_at: Optional[str] = None) -> None:
-    require(event in OBSERVABLE, "Unknown memory usage event")
+    require(event in OBSERVABLE or (kind == "memo" and event in MEMO_EVENTS), "Unknown memory usage event")
     identifier(session, "Session")
     require(type(version) is int and version > 0, "Invalid memory version")
     require(len(source) <= 300 and len(reason) <= 2000, "Memory receipt too large")
@@ -131,13 +144,15 @@ def usage(store: Store, workspace: str, kind: str, subject: str,
     if case_key is not None:
         condition += " AND case_key=?"
         args.append(case_key)
-    rows = store.db.execute("SELECT event,count(*) AS total,max(occurred_at) AS last FROM memory_events "
-                            "WHERE " + condition + " GROUP BY event", args).fetchall()
+    rows = store.db.execute("SELECT event, CASE WHEN kind='memo' AND event='verified_success' "
+                            "THEN source ELSE '' END AS origin, count(*) AS total,max(occurred_at) AS last "
+                            "FROM memory_events WHERE " + condition + " GROUP BY event,origin", args).fetchall()
     counts = {event: 0 for event in OBSERVABLE}
     latest = {}
     for row in rows:
-        counts[row["event"]] = row["total"]
-        latest[row["event"]] = row["last"]
+        event = event_kind(kind, row["event"], row["origin"])
+        counts[event] = counts.get(event, 0) + row["total"]
+        latest[event] = max(latest.get(event, ""), row["last"])
     attempts = counts["verified_success"] + counts["failure"]
     return {"counts": counts, "last_retrieved_at": latest.get("retrieved"),
             "last_expanded_at": latest.get("expanded"), "last_executed_at": latest.get("executed"),

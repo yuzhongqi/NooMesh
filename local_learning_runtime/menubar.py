@@ -15,12 +15,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .core import (RuntimeErrorBase, Store, canonical, file_digest, identifier, now,
+from .core import (RuntimeErrorBase, Store, canonical, digest, file_digest, identifier, now,
                    require, require_private_location, verify_anchor, workspace_file)
 from .inbox import load_inbox_config
 from .investigation import time_gauge_summary, time_report, time_summary
 from .knowledge import export_portal
-from .lifecycle import parsed
+from .lifecycle import event_kind, parsed
 from .notifier import default_machine_name, evaluate_teams_network_gate, load_notifier_config
 from .platform_compat import (detached_popen_kwargs, is_lock_held, open_path_in_os,
                               reap_detached_process, safe_chmod, terminate_process)
@@ -280,11 +280,12 @@ def _task_title(spec: Dict[str, Any], subject: str) -> str:
 
 
 def _readable_home_title(title: str, subject: str) -> bool:
-    if not 6 <= len(title) <= 80 or title.casefold() == subject.casefold():
+    if not 6 <= len(title) <= 120 or title.casefold() == subject.casefold():
         return False
     if re.search(r"[/\\{}<>\[\]`=]|::|--\w|\w_\w|\b[0-9a-f]{12,}\b", title, re.I):
         return False
-    if re.fullmatch(r"(?:检查|确认|验证|排查|修复|处理|解决)(?:当前|这个|已知)?(?:问题|状态|任务|结果)"
+    if re.fullmatch(r"(?:修复|处理|更新|解决)(?:了)?[^，。！？：,!?]{0,20}(?:问题|故障|缺陷|bug)"
+                    r"|(?:检查|确认|验证|排查|修复|处理|解决)(?:当前|这个|已知)?(?:问题|状态|任务|结果)"
                     r"|(?:check|verify|fix|resolve)\s+(?:the |this |current )?(?:problem|issue|status|task|result)",
                     title.rstrip("。.!！"), re.I):
         return False
@@ -296,6 +297,9 @@ def _readable_home_title(title: str, subject: str) -> bool:
     parts = re.split(r"[:：]|\s[—–-]\s", title, maxsplit=1)
     if len(parts) == 2:
         return all(phrase(part) for part in parts)
+    if re.search(r"(?:应当|需要|可能|导致|避免|才能|必须|应先)|\b(?:can|must|should|prevents?|causes?|requires?)\b",
+                 title, re.I):
+        return phrase(title)
     return phrase(title) and bool(re.match(
         r"^(?:检查|确认|验证|排查|修复|清理|恢复|避免|更新|重置|切换|重新|比较|对比|使用|关闭|打开|"
         r"(?:check|verify|compare|fix|restore|reset|refresh|clear|avoid|use|switch|update|recover|when|if)\s)",
@@ -334,7 +338,9 @@ def _knowledge_title_catalog(store: Store, only_kind: Optional[str] = None) -> _
                     if kind == "solution":
                         preview = "可以这样说：" + body["problem"]["patterns"][0]
                     elif kind == "memo":
-                        preview = body["when"]
+                        preview = body.get("lesson", {}).get("transfer", body["when"])
+                        if body.get("lesson", {}).get("basis") == "inferred":
+                            preview = "推断待验证 · " + preview
                     else:
                         preview = prov.get("task") or spec["statement"]
                     meta["preview"] = " ".join(str(preview).split())[:240]
@@ -350,8 +356,20 @@ def _card_entries(lookup: _TitleCatalog, kind: str) -> Iterable[Tuple[str, str, 
             yield workspace, subject, meta
 
 
-def menubar_list(store: Store, kind: str) -> Dict[str, Any]:
+def menubar_list(store: Store, kind: str, days: Optional[int] = None) -> Dict[str, Any]:
     require(kind in _CARD_LIFECYCLE, "Unknown knowledge item kind")
+    if days is not None:
+        from .reflection import learning_digest
+        require(kind == "memo", "Reading lists contain memos only")
+        items = []
+        for item in learning_digest(store, None, days)["items"]:
+            prefix = {"new": "新经验", "revised": "已修订", "observation": "实测记录"}[item["change"]]
+            if item["basis"] == "inferred":
+                prefix += " · 推断待验证"
+            items.append({"workspace": item["workspace"], "subject": item["subject"], "kind": item["kind"],
+                          "title": item["title"], "display_title": item["title"],
+                          "preview": prefix + " · " + " ".join(item["takeaway"].split())[:240]})
+        return {"schema": "llr.menubar_list.v1", "kind": kind, "items": items}
     entries = _card_entries(_knowledge_title_catalog(store, only_kind=kind), kind)
     items = [{"workspace": ws, "subject": subject, "title": meta["title"],
               "display_title": meta.get("display_title", meta["title"]), "preview": meta["preview"]}
@@ -678,8 +696,10 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
         "selected": ("路由匹配", "hit"),
         "executed": ("零模型执行", "hit"),
         "verified_success": ("验证沉淀", "learned"),
+        "memo_published": ("记录经验", "learned"),
     }
     reuse_priority = {
+        "memo_published": 1,
         "executed": 5,
         "selected": 4,
         "expanded": 3,
@@ -687,6 +707,7 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
         "verified_success": 1,
     }
     author_priority = {
+        "memo_published": 5,
         "verified_success": 5,
         "executed": 4,
         "selected": 3,
@@ -703,10 +724,15 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
     folded_groups: List[Dict[str, Any]] = []
     latest_group_by_key: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
     for row in store.db.execute(
-        "SELECT id,workspace,kind,subject,version,event,session,occurred_at FROM memory_events "
-        "WHERE event IN ('retrieved','expanded','selected','executed','verified_success') "
+        "SELECT id,workspace,kind,subject,version,event,source,session,occurred_at FROM memory_events "
+        "WHERE event IN ('retrieved','expanded','selected','executed','verified_success','memo_published') "
         "ORDER BY occurred_at DESC LIMIT 120"
     ):
+        normalized = event_kind(row["kind"], row["event"], row["source"])
+        if normalized not in event_labels:
+            continue
+        if normalized != row["event"]:
+            row = dict(row, event=normalized)
         group_key = (row["session"], row["workspace"], row["subject"])
         row_ts = parsed(row["occurred_at"])
         minute_bucket = str(row["occurred_at"])[:16]
@@ -1059,7 +1085,7 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
     related_claims: List[Dict[str, str]] = []
 
     if kind == "memo":
-        from .memos import verify_memo_live
+        from .memos import lesson_sections, verify_memo_live
         if workspace:
             row = store.db.execute(
                 "SELECT * FROM memos WHERE workspace=? AND id=?", (workspace, subject)
@@ -1109,6 +1135,14 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
         if steps:
             guide[1] = dict(guide[1], label="先做哪一步", body=steps[0])
         note = "仅提供指引，不会自动执行或修复。"
+        if lifecycle == "active":
+            ask = (f"请复核 NooMesh 工作区 {resolved_ws} 的经验 {subject}（版本 {version}）。"
+                   "请用一句话概括值得记住的结论，解释原因和适用范围，标出仍待验证的推断。"
+                   "先展示建议修订的内容，等我确认后再用 memo-revise 保存。")
+        if "lesson" in spec:
+            guide[1:1] = lesson_sections(spec)
+            sections = guide + supporting
+            note = "源码锚点只核对出处。请结合当前情境判断这条经验是否适用。"
         display_title = title
 
     elif kind == "claim":
@@ -1198,6 +1232,11 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
         anchors_out = _resolve_anchor_details(store, resolved_ws, spec.get("anchors", []))
         guide, supporting = sections[:1], sections[1:]
         note = "这是在记录条件下得到的结论；在其他版本或环境使用前，需要重新核对。"
+        if prov.get("kind") == "runtime_observation" and integrity_status == "PASS":
+            ask = (f"请复核 NooMesh 工作区 {resolved_ws} 的验证记录 {subject}（版本 {version}）。"
+                   "用一句话说明当时验证了什么。若能从工作经历中提炼出可复用做法，"
+                   "请给出标题、适用范围、依据和下次可尝试的步骤，标明原因是否为推断。"
+                   "缺少证据时保留为观察，先给我看草稿，确认后才发布 Memo。")
         display_title = title
 
     elif kind in ("candidate", "legacy"):
@@ -1752,7 +1791,10 @@ def open_live_portal(store: Store, workspace: Optional[str] = None,
     target_ws = workspace or _select_primary_workspace(store)
     require(bool(target_ws), "No registered workspace available to export portal")
     from .context import knowledge_revision
-    rev = (knowledge_revision(store) or "empty")[:12]
+    from .reflection import learning_digest
+    # Expiration from the seven-day reading list also invalidates the cached page.
+    recent = learning_digest(store, target_ws, 7)["items"]
+    rev = digest(canonical([knowledge_revision(store), recent]).encode())[:12]
     base_dir = store.home / "portal-live"
     base_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     out_dir = base_dir / f"{target_ws.replace('/', '_')}-{rev}"

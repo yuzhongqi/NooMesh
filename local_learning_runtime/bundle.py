@@ -603,7 +603,7 @@ def resolve_conflict(store: Store, conflict_id: str, resolution: str,
                 (ws, subject, new_ver, body_str, fp),
             )
             record_usage(
-                store, ws, "memo", subject, new_ver, "verified_success",
+                store, ws, "memo", subject, new_ver, "memo_imported",
                 "bundle-import", f"conflict-accept:{origin_machine}:{fp[:16]}",
                 occurred_at=ts,
             )
@@ -867,7 +867,7 @@ def import_bundle(store: Store, bundle_path: Path,
                             (ws, mid, new_ver, body_str, fp),
                         )
                         record_usage(
-                            store, ws, "memo", mid, new_ver, "verified_success",
+                            store, ws, "memo", mid, new_ver, "memo_imported",
                             "bundle-import", f"bundle:{origin_machine}:{remote_sha[:16]}",
                             occurred_at=ts,
                         )
@@ -887,7 +887,7 @@ def import_bundle(store: Store, bundle_path: Path,
                     (ws, mid, 1, body_str, fp),
                 )
                 record_usage(
-                    store, ws, "memo", mid, 1, "verified_success",
+                    store, ws, "memo", mid, 1, "memo_imported",
                     "bundle-import", f"bundle:{origin_machine}:{remote_sha[:16]}",
                     occurred_at=ts,
                 )

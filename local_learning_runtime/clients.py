@@ -281,6 +281,9 @@ def _select_hook_guardrails(
                 "trap": spec["trap"],
                 "reuse": reuse,
             }
+            if "lesson" in spec:
+                card_obj["basis"] = spec["lesson"]["basis"]
+                card_obj["when"] = spec["when"]
             if spec.get("precedents"):
                 card_obj["precedents"] = [
                     {"role": p["role"], "path": p["path"]}
@@ -304,14 +307,17 @@ def _select_hook_guardrails(
         "workspace": primary_workspace,
         "epoch": epoch,
         "memos": chosen,
-        "notice": "Verified local workspace guardrails. Follow rule/trap strictly; do not violate trap conditions.",
+        "notice": "Check scope before applying local rules. Source matches do not prove inferred explanations.",
     }
-    for _, memo_id, ws_id, ver_num, card in scored[:5]:
+    for _, memo_id, ws_id, ver_num, card in scored:
         chosen.append(card)
         if len(canonical(envelope).encode()) > budget:
+            # Never truncate a rule or its scope. A smaller complete card may still fit.
             chosen.pop()
-            break
+            continue
         chosen_meta.append((ws_id, memo_id, ver_num))
+        if len(chosen) == 5:
+            break
     if not chosen:
         return None
     from .core import now as core_now

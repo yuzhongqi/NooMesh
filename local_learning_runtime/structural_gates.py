@@ -5,7 +5,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from .core import Store, require
+from .core import RuntimeErrorBase, Store, require
 from .discovery import _git_toplevel, discover, federated_workspaces
 from .rulepacks import (
     DEFAULT_PRIVATE_VAR_REGEX,
@@ -620,6 +620,7 @@ def audit_diff(
 
     violations: List[Dict[str, Any]] = []
     for rule in effective["rules"]:
+        before = len(violations)
         kind = rule["kind"]
         if kind == "single_symbol_owner":
             violations.extend(_eval_single_symbol_owner(rule, added_by_file, layers))
@@ -635,6 +636,23 @@ def audit_diff(
             violations.extend(_eval_max_call_spread(rule, added_by_file))
         elif kind == "max_layers_touched":
             violations.extend(_eval_max_layers_touched(rule, changed_files, layers, is_stacked_base))
+        if "memo_id" in rule and len(violations) > before:
+            # A check can explain its finding. The memo cannot change the verdict.
+            from .memos import get_memo, verify_memo_live
+            owner, memo_id = rule["memo_workspace"], rule["memo_id"]
+            link = {"workspace": owner, "id": memo_id, "source_status": "UNAVAILABLE"}
+            if owner in effective["workspaces"]:
+                try:
+                    record = get_memo(store, owner, memo_id)
+                    verification = verify_memo_live(store, owner, memo_id)
+                    spec = record["spec"]
+                    link.update(title=spec["title"], version=record["version"],
+                                basis=spec.get("lesson", {}).get("basis", "unspecified"),
+                                source_status="SOFT_DRIFT" if verification["anchor_drift"] else "EXACT")
+                except (RuntimeErrorBase, ValueError, OSError):
+                    pass  # A missing or stale reference must never suppress the finding.
+            for violation in violations[before:]:
+                violation["memo"] = link
 
     # Built-in diff scope baseline (always active, thresholds configurable via diff_limits).
     max_prod = int(diff_limits["max_prod_files"])

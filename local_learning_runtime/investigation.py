@@ -438,7 +438,7 @@ def _ensure_auto_baseline(store: Store, workspace: str, kind: str, subject: str,
         # Check if an interactive Hook session originally discovered and published this item.
         auth = store.db.execute(
             "SELECT session,occurred_at FROM memory_events "
-            "WHERE workspace=? AND kind=? AND subject=? AND event='verified_success' "
+            "WHERE workspace=? AND kind=? AND subject=? AND event IN ('verified_success','memo_published') "
             "ORDER BY version ASC, occurred_at ASC",
             (workspace, kind, subject),
         ).fetchall()
@@ -463,7 +463,7 @@ def _ensure_auto_baseline(store: Store, workspace: str, kind: str, subject: str,
             if span_ms >= 30_000:
                 sibling_count = max(1, int(store.db.execute(
                     "SELECT COUNT(DISTINCT kind || ':' || subject) FROM memory_events "
-                    "WHERE session=? AND event='verified_success'",
+                    "WHERE session=? AND event IN ('verified_success','memo_published')",
                     (asess,),
                 ).fetchone()[0]))
                 timed_ms = min(3_600_000, max(45_000, span_ms // sibling_count))
@@ -620,7 +620,7 @@ def sync_hook_investigation_time(store: Store, session: Optional[str] = None,
             (str(r["workspace"]), str(r["kind"]), str(r["subject"]))
             for r in store.db.execute(
                 "SELECT workspace,kind,subject FROM memory_events "
-                "WHERE session=? AND event='verified_success'",
+                "WHERE session=? AND event IN ('verified_success','memo_published')",
                 (sid,),
             )
         }

@@ -11,6 +11,7 @@ from .learning import search, status, run_registered
 from .discovery import discover
 from .context import packet
 from .dream import dream_pass
+from .reflection import digest_page
 from .relay import send_interactive_relay, wait_for_interactive_run
 from .solutions import route, execute_solution
 from .lifecycle import maintenance
@@ -19,6 +20,14 @@ from .structural_gates import audit_diff
 from . import __version__
 
 TOOLS = [
+    {"name": "local_learning_digest",
+     "description": "Review what we learned in one workspace over 24 hours or seven days. "
+                    "Explain each takeaway in the reader's language, preserve uncertainty, and refer "
+                    "to the Memo for evidence. Reading is separate from applying a rule.",
+     "inputSchema": {"type": "object", "properties": {
+         "workspace": {"type": "string"}, "days": {"type": "integer", "enum": [1, 7]},
+         "cursor": {"type": "integer", "minimum": 0}},
+         "required": ["workspace"], "additionalProperties": False}},
     {"name": "local_learning_maintenance",
      "description": "Explain aging evidence, observed usage and maintenance priorities. "
                     "Read-only recommendations; never runs App tests, deletes data or starts learning.",
@@ -163,6 +172,8 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
         if params["name"] == "local_learning_search":
             result = search(store, Path(args["cwd"]), args["query"], args["session"],
                             args.get("conditions"))
+        elif params["name"] == "local_learning_digest":
+            result = digest_page(store, args["workspace"], args.get("days", 1), args.get("cursor", 0))
         elif params["name"] == "local_learning_maintenance":
             result = maintenance(store, args["workspace"], args.get("limit", 50), args.get("cursor", 0))
         elif params["name"] == "local_learning_dream":

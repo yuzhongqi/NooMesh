@@ -872,6 +872,7 @@ namespace NooMeshTray
         private string _screen = "overview"; // overview | hits | time | teams | dream | workspaces | catalog | detail
         private string _previousScreen = "overview";
         private string _catalogKind = "memo";
+        private int _catalogDays;
         private string _catalogQuery = "";
         private int _overviewTab = 0; // 0 = live sessions, 1 = activity
         private int _hitsTab = 0;     // 0 = events, 1 = top items
@@ -1169,18 +1170,21 @@ namespace NooMeshTray
             });
         }
 
-        private void OpenCatalogView(string kind)
+        private void OpenCatalogView(string kind, int days = 0)
         {
             _screen = "catalog";
             _catalogKind = kind;
+            _catalogDays = days;
             _catalogData = null;
             RenderAll();
             RunBackground(delegate
             {
-                Dictionary<string, object> data = _cli.ExecuteJson("menubar-list", "--kind", kind);
+                Dictionary<string, object> data = days == 0
+                    ? _cli.ExecuteJson("menubar-list", "--kind", kind)
+                    : _cli.ExecuteJson("menubar-list", "--kind", kind, "--days", days.ToString());
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
-                    if (_screen == "catalog" && _catalogKind == kind)
+                    if (_screen == "catalog" && _catalogKind == kind && _catalogDays == days)
                     {
                         _catalogData = data;
                         RenderAll();
@@ -2314,6 +2318,7 @@ namespace NooMeshTray
             // Reading guide / sections & steps
             List<Dictionary<string, object>> sections = JsonHelpers.DictList(reading, "guide");
             if (sections.Count == 0) sections = JsonHelpers.DictList(_detailData, "sections");
+            else if (kind == "memo" || kind == "claim") sections.AddRange(JsonHelpers.DictList(reading, "supporting"));
             foreach (Dictionary<string, object> sec in sections)
             {
                 StackPanel sb = new StackPanel();
@@ -2348,6 +2353,16 @@ namespace NooMeshTray
                     stepBox.Children.Add(new TextBlock { Text = (idx + 1) + ". " + steps[idx], FontSize = 11, Foreground = _theme.PrimaryText, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 0) });
                 }
                 sp.Children.Add(MakeCard(stepBox, new Thickness(10), null));
+            }
+
+            string review = JsonHelpers.Str(reading, "ask", "");
+            if ((kind == "memo" || kind == "claim") && !string.IsNullOrEmpty(review))
+            {
+                sp.Children.Add(MakePillButton("复制复核请求给 Agent", null, null, null, "只复制，不发送或执行", delegate
+                {
+                    try { Clipboard.SetText(review); ShowToast("已复制到剪贴板"); }
+                    catch { ShowToast("复制失败，请重试"); }
+                }));
             }
 
             // Source anchors
@@ -2538,6 +2553,18 @@ namespace NooMeshTray
             tabs.Children.Add(MakePillButton("证据", _catalogKind == "claim" ? _theme.AccentBrush : null, null, null, "不可变实证断言", delegate { OpenCatalogView("claim"); }));
             top.Children.Add(tabs);
 
+            if (_catalogKind == "memo")
+            {
+                WrapPanel periods = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
+                foreach (int period in new int[] { 0, 1, 7 })
+                {
+                    int days = period;
+                    string label = days == 0 ? "全部经验" : days == 1 ? "近 24 小时" : "近 7 天";
+                    periods.Children.Add(MakePillButton(label, _catalogDays == days ? _theme.AccentBrush : null,
+                        null, null, "学习回顾", delegate { OpenCatalogView("memo", days); }));
+                }
+                top.Children.Add(periods);
+            }
             TextBox search = new TextBox
             {
                 Text = _catalogQuery,
@@ -2598,7 +2625,8 @@ namespace NooMeshTray
                 matched++;
                 StackPanel card = new StackPanel();
                 StackPanel row1 = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 3) };
-                row1.Children.Add(MakeKindTag(_catalogKind));
+                string itemKind = JsonHelpers.Str(item, "kind", _catalogKind);
+                row1.Children.Add(MakeKindTag(itemKind));
                 row1.Children.Add(new TextBlock { Text = ws, FontSize = 10, Foreground = _theme.TertiaryText, VerticalAlignment = VerticalAlignment.Center });
                 card.Children.Add(row1);
                 card.Children.Add(new TextBlock { Text = title, FontSize = 11.5, FontWeight = FontWeights.Medium, Foreground = _theme.PrimaryText, TextWrapping = TextWrapping.Wrap });
@@ -2606,7 +2634,7 @@ namespace NooMeshTray
                 {
                     card.Children.Add(new TextBlock { Text = preview, FontSize = 10.5, Foreground = _theme.SecondaryText, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 0) });
                 }
-                list.Children.Add(MakeCard(card, new Thickness(9), delegate { OpenDetailView(_catalogKind, subj, ws); }));
+                list.Children.Add(MakeCard(card, new Thickness(9), delegate { OpenDetailView(itemKind, subj, ws); }));
             }
             if (matched == 0)
             {

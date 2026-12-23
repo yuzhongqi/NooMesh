@@ -591,6 +591,8 @@ def search(store: Store, cwd: Path, query: str, session: str,
                 "memory": _compact_memory(assess_memory(store, ws_item, "memo", row["id"])),
                 "reuse": reuse, "reason": reason,
             }
+            if "lesson" in spec:
+                memo_card["lesson"] = spec["lesson"]
             if spec.get("precedents"):
                 memo_card["precedents"] = [
                     {"role": p["role"], "path": p["path"], "symbols": p.get("symbols", [])}
@@ -645,6 +647,8 @@ def search(store: Store, cwd: Path, query: str, session: str,
     budget_for_cards = 7300 if len(candidates) > 6 else 8000
     for _, card in candidates[:8]:
         selected.append(card)
+        if "lesson" in card and len(canonical(result).encode()) > budget_for_cards:
+            selected[-1] = dict(card, lesson={"basis": card["lesson"]["basis"], "detail_level": 3})
         if len(canonical(result).encode()) > budget_for_cards:
             selected.pop()
             break

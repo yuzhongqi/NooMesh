@@ -13,6 +13,7 @@ from .core import (MAX_PACKET_BYTES, RuntimeErrorBase, Store, canonical, digest,
 from .learning import load_policy, privacy_key
 from .lifecycle import SOURCE_PROVENANCE_KINDS, assess, parsed, record as record_usage
 from .memos import verify_memo_spec
+from .reflection import reflection_groups
 from .platform_compat import safe_chmod
 from .privacy import sanitize
 
@@ -234,9 +235,16 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
                              "memory_status": health["status"]})
         if apply:
             updated_spec = copy.deepcopy(spec)
-            for anchor in updated_spec["verification"]["anchors"]:
-                anchor["sha256"] = file_digest(workspace_file(root, anchor["path"]))
-            verify_memo_spec(store, updated_spec, require_exact=True)
+            # Use only digests from the checked snapshot. A racing edit must pass
+            # the next Dream scan before we can adopt its content.
+            anchors = updated_spec["verification"]["anchors"] + updated_spec.get("precedents", [])
+            for anchor, checked in zip(anchors, ver["anchors"] + ver["precedents"]):
+                anchor["sha256"] = checked["current_sha256"]
+            try:
+                verify_memo_spec(store, updated_spec, require_exact=True)
+            except (RuntimeErrorBase, OSError, ValueError) as exc:
+                broken_anchors.append({"kind": "memo", "id": row["id"], "reason": str(exc)})
+                continue
             body = canonical(updated_spec)
             fingerprint = digest(body.encode())
             ts = now()
@@ -254,7 +262,7 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
                 store.db.execute("INSERT INTO memo_versions VALUES (?,?,?,?,?)",
                                  (workspace, row["id"], version, body, fingerprint))
                 record_usage(store, workspace, "memo", row["id"], version,
-                             "verified_success", "dream-pass",
+                             "anchor_refreshed", "dream-pass",
                              "dream-memo:" + fingerprint[:24], occurred_at=ts)
             reanchored.append({"kind": "memo", "id": row["id"], "version": version})
 
@@ -363,6 +371,9 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
         and v["status"] in ("active", "verified") and k not in covered_nodes
     )
     turnarounds = _collect_turnarounds(store, workspace)
+    comparisons = reflection_groups(node["detail"]["spec"] for node in view["nodes"].values()
+                                    if node["workspace"] == workspace and node["kind"] == "memo"
+                                    and node["status"] == "active")
     if apply:
         from .investigation import sync_hook_investigation_time
         sync_hook_investigation_time(store, workspace=workspace)
@@ -379,11 +390,14 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
         "unmapped_verified_count": len(unmapped),
         "unmapped_verified_sample": unmapped[:12],
         "turnaround_episodes": turnarounds,
+        "compare_lessons": comparisons,
         "collector_runs": collector_runs,
         "model_calls": 0,
         "notice": "Deterministic offline consolidation only; runtime claims without symbol anchors "
                   "still require approved App revalidation.",
     }
+    while len(canonical(result).encode()) > MAX_PACKET_BYTES and comparisons:
+        comparisons.pop()
     while len(canonical(result).encode()) > MAX_PACKET_BYTES and result["turnaround_episodes"]:
         result["turnaround_episodes"].pop()
     while len(canonical(result).encode()) > MAX_PACKET_BYTES and result["broken_anchors"]:
