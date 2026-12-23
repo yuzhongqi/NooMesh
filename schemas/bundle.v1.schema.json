@@ -30,6 +30,7 @@
         "claims": {"type": "integer", "minimum": 0},
         "solutions": {"type": "integer", "minimum": 0},
         "themes": {"type": "integer", "minimum": 0},
+        "rulepacks": {"type": "integer", "minimum": 0},
         "evidence_blobs": {"type": "integer", "minimum": 0},
         "acquisition_tokens": {"type": "integer", "minimum": 0}
       }

@@ -556,13 +556,17 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
 
         porting_alert: Optional[Dict[str, Any]] = None
         if pstate == "NEEDS_PLAN" and "local_learning_porting_plan" not in str(tool_name):
+            from .rulepacks import load_effective_rulepack
+            porting_cfg = load_effective_rulepack(store, workspace)["porting"]
+            gate_term = porting_cfg.get("prerequisite_gate_term", "ChangeGate")
+            target_label = "Android" if target_plat == "android" else ("iOS" if target_plat == "ios" else "target-platform")
             foreign_reads = [
                 p for p in touched_paths
-                if tool_name in READ_TOOLS and is_foreign_reference_source(p, target_plat, prefs)
+                if tool_name in READ_TOOLS and is_foreign_reference_source(p, target_plat, prefs, porting_cfg)
             ]
             prod_edits = [
                 p for p in touched_paths
-                if tool_name in EDIT_TOOLS and is_target_production_source(p, scope_roots)
+                if tool_name in EDIT_TOOLS and is_target_production_source(p, scope_roots, porting_cfg)
             ]
             if prod_edits:
                 porting_alert = {
@@ -574,7 +578,7 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
                         "STOP editing production code before completing the 3-step cross-platform gate: "
                         "(1) extract a code-free Black-Box Behavior Table via a read-only `explore` subagent, "
                         "(2) `view` the matching local target-repo precedent files below, and "
-                        "(3) call `local_learning_porting_plan` separating `prerequisite` ChangeGate PRs from `feature` UX."
+                        f"(3) call `local_learning_porting_plan` separating `prerequisite` {gate_term} PRs from `feature` UX."
                     ),
                     "precedent_catalog": collect_workspace_precedents(store, workspace)[:10],
                 }
@@ -585,9 +589,9 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
                     "workspace": workspace,
                     "foreign_paths": foreign_reads[:6],
                     "required_action": (
-                        "Do NOT read foreign platform source files (*.swift / ios/ / 1JS) directly in the main coding agent. "
+                        "Do NOT read foreign-platform source files directly in the main coding agent. "
                         "Delegate foreign code inspection to a read-only `explore` subagent returning ONLY a code-free "
-                        "Black-Box Behavior & Protocol Table, then `view` local Android precedents and call `local_learning_porting_plan`."
+                        f"Black-Box Behavior & Protocol Table, then `view` local {target_label} precedents and call `local_learning_porting_plan`."
                     ),
                     "precedent_catalog": collect_workspace_precedents(store, workspace)[:10],
                 }

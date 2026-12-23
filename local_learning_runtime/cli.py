@@ -46,6 +46,8 @@ from .context import packet, define_theme, refresh_context
 from .missions import create_mission, mission_status, control, tick
 from .porting import submit_porting_plan
 from .preferences import save_preference
+from .rulepacks import (disable_rulepack, list_rulepacks, load_effective_rulepack,
+                        set_rulepack)
 from .structural_gates import audit_diff
 from .lifecycle import configure as configure_memory, assess as memory_health, maintenance
 
@@ -509,6 +511,19 @@ def parser() -> argparse.ArgumentParser:
     adiff.add_argument("--session", default="audit")
     adiff.add_argument("--base-ref")
     adiff.add_argument("--platform", choices=["android", "ios"])
+    rp_set = commands.add_parser("rulepack-set")
+    rp_set.add_argument("spec")
+    rp_set.add_argument("--expected-version", type=int)
+    rp_set.add_argument("--approve", action="store_true")
+    rp_show = commands.add_parser("rulepack-show")
+    rp_show.add_argument("--workspace")
+    rp_show.add_argument("--effective", action="store_true")
+    rp_show.add_argument("--include-disabled", action="store_true")
+    rp_dis = commands.add_parser("rulepack-disable")
+    rp_dis.add_argument("id")
+    rp_dis.add_argument("--workspace", required=True)
+    rp_dis.add_argument("--expected-version", type=int)
+    rp_dis.add_argument("--approve", action="store_true")
     return result
 
 
@@ -743,6 +758,18 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
     if args.command == "audit-diff":
         return audit_diff(store, args.cwd, session=args.session,
                           base_ref=args.base_ref, platform=args.platform)
+    if args.command == "rulepack-set":
+        return set_rulepack(store, read_json(args.spec), args.approve,
+                            expected_version=args.expected_version)
+    if args.command == "rulepack-show":
+        if args.effective:
+            eff = load_effective_rulepack(store, args.workspace)
+            return dict(eff, extra_stopwords=sorted(eff["extra_stopwords"]))
+        return list_rulepacks(store, workspace=args.workspace,
+                              include_disabled=args.include_disabled)
+    if args.command == "rulepack-disable":
+        return disable_rulepack(store, args.workspace, args.id, args.approve,
+                                expected_version=args.expected_version)
     if args.command == "accept":
         revision = None if args.expected_revision == "none" else args.expected_revision
         return store.accept(args.candidate, args.expected_version, revision, args.approve)
@@ -959,7 +986,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                               "menubar-time", "time-start", "time-pause", "time-record",
                               "menubar-start", "menubar-stop", "menubar-update", "menubar-open-portal",
                               "menubar-workspace-add", "session-title",
-                              "bundle-export", "bundle-import", "bundle-conflicts"):
+                              "bundle-export", "bundle-import", "bundle-conflicts",
+                              "rulepack-set", "rulepack-show", "rulepack-disable"):
             store = Store(args.home)
             need_wake_host = False
             try:
