@@ -570,7 +570,7 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
         items = session_knowledge.setdefault(sid, [])
         meta = lookup.get((row["kind"], row["workspace"], row["subject"]), {})
         item_title = meta.get("title", row["subject"])[:160]
-        prof = tok_profiles.get(exact_pair) or fallback_profile(
+        prof = tok_profiles.get((row["kind"], row["subject"])) or fallback_profile(
             row["kind"], row["subject"], row["workspace"]
         )
         ev_tok = ev_savings.get(row["id"], {})

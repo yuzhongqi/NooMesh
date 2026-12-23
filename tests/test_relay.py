@@ -220,6 +220,44 @@ class RelayTests(unittest.TestCase):
         finally:
             subprocess.run(cmd + ["host-stop"], capture_output=True, timeout=10)
 
+    def test_flow_api_rejects_file_scheme_untrusted_hosts_and_redirects(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from local_learning_runtime.core import RuntimeErrorBase
+        from local_learning_runtime.relay import _flow_api_get
+
+        # 1) file://localhost must be rejected (cannot read local files)
+        with self.assertRaisesRegex(RuntimeErrorBase, "HTTPS"):
+            _flow_api_get(self.store, "file://localhost/etc/passwd")
+        with self.assertRaisesRegex(RuntimeErrorBase, "HTTPS"):
+            _flow_api_get(self.store, "file://localhost/etc/passwd", allow_outputs_blob=True)
+
+        # 2) Untrusted HTTPS hosts must be rejected even for outputsLink
+        with self.assertRaisesRegex(RuntimeErrorBase, "api.flow.microsoft.com"):
+            _flow_api_get(self.store, "https://evil.example.com/v1/runs/1")
+        with self.assertRaisesRegex(RuntimeErrorBase, "official Microsoft"):
+            _flow_api_get(self.store, "https://evil.example.com/blob", allow_outputs_blob=True)
+
+        # 3) HTTP 302 redirects must be refused via NoRedirect
+        class _RedirectHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:1/steal")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        redir_srv = HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+        t = threading.Thread(target=redir_srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with self.assertRaisesRegex(RuntimeErrorBase, "redirect refused"):
+                _flow_api_get(self.store, f"http://127.0.0.1:{redir_srv.server_port}/run")
+        finally:
+            redir_srv.shutdown()
+            redir_srv.server_close()
+            t.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -58,72 +58,71 @@ def import_graph(store: Store, workspace: str, source: Path, node_ids: List[str]
 def catalog(store: Store, workspace: str) -> Dict[str, Any]:
     from .lifecycle import assess, maintenance
     store.workspace(workspace)
-    with store.transaction():
-        revision = store.revision()
-        snapshot = store.snapshot(revision)
-        claims = []
-        for claim in snapshot.values():
-            if claim["spec"]["workspace"] != workspace:
+    revision = store.revision()
+    snapshot = store.snapshot(revision)
+    claims = []
+    for claim in snapshot.values():
+        if claim["spec"]["workspace"] != workspace:
+            continue
+        card = json.loads(canonical(claim))
+        try:
+            store.current_valid(claim, snapshot, claim["spec"]["conditions"])
+            drift = store.verify(claim["spec"]).get("anchor_drift", [])
+        except (RuntimeErrorBase, OSError, ValueError, ET.ParseError) as exc:
+            card["local_integrity"] = {"status": "BLOCKED", "reason": str(exc)}
+        else:
+            card["local_integrity"] = {
+                "status": "SOFT_DRIFT" if drift else "PASS",
+                "anchor_drift": drift,
+                "notice": "Checks pass under recorded conditions; current environment not attested."}
+        claims.append(card)
+        card["memory"] = assess(store, workspace, "claim", claim["spec"]["id"])
+    legacy = []
+    for row in store.db.execute("SELECT id,body FROM legacy_intake WHERE workspace=? ORDER BY id",
+                               (workspace,)):
+        record = json.loads(row["body"])
+        legacy.append(dict(record, intake_id=row["id"]))
+    candidates = []
+    for row in store.db.execute("SELECT id,body FROM candidates ORDER BY id"):
+        spec = json.loads(row["body"])
+        if spec["workspace"] == workspace:
+            if spec["id"] in snapshot and snapshot[spec["id"]]["spec"] == spec:
                 continue
-            card = json.loads(canonical(claim))
-            try:
-                store.current_valid(claim, snapshot, claim["spec"]["conditions"])
-                drift = store.verify(claim["spec"]).get("anchor_drift", [])
-            except (RuntimeErrorBase, OSError, ValueError, ET.ParseError) as exc:
-                card["local_integrity"] = {"status": "BLOCKED", "reason": str(exc)}
-            else:
-                card["local_integrity"] = {
-                    "status": "SOFT_DRIFT" if drift else "PASS",
-                    "anchor_drift": drift,
-                    "notice": "Checks pass under recorded conditions; current environment not attested."}
-            claims.append(card)
-            card["memory"] = assess(store, workspace, "claim", claim["spec"]["id"])
-        legacy = []
-        for row in store.db.execute("SELECT id,body FROM legacy_intake WHERE workspace=? ORDER BY id",
-                                   (workspace,)):
-            record = json.loads(row["body"])
-            legacy.append(dict(record, intake_id=row["id"]))
-        candidates = []
-        for row in store.db.execute("SELECT id,body FROM candidates ORDER BY id"):
-            spec = json.loads(row["body"])
-            if spec["workspace"] == workspace:
-                if spec["id"] in snapshot and snapshot[spec["id"]]["spec"] == spec:
-                    continue
-                candidates.append({"candidate_id": row["id"], "spec": spec,
-                                   "status": "CANDIDATE_NOT_PUBLISHED"})
-        questions = [item for item in store.questions() if item["task"]["workspace"] == workspace]
-        solutions = [dict(row, body=json.loads(row["body"])) for row in store.db.execute(
-            "SELECT * FROM solutions WHERE workspace=?", (workspace,))]
-        for solution in solutions:
-            solution["memory"] = assess(store, workspace, "solution", solution["id"])
-        from .memos import verify_memo_live
-        memos = []
-        for row in store.db.execute("SELECT * FROM memos WHERE workspace=? ORDER BY id", (workspace,)):
-            memo_item = dict(row, body=json.loads(row["body"]))
-            memo_item["memory"] = assess(store, workspace, "memo", row["id"])
-            try:
-                ver = verify_memo_live(store, workspace, row["id"])
-                memo_item["local_integrity"] = {
-                    "status": "SOFT_DRIFT" if ver["anchor_drift"] else "PASS",
-                    "anchor_drift": ver["anchor_drift"],
-                }
-            except (RuntimeErrorBase, OSError, ValueError) as exc:
-                memo_item["local_integrity"] = {"status": "BLOCKED", "reason": str(exc)}
-            memos.append(memo_item)
-        learning_missions = [dict(row, body=json.loads(row["body"])) for row in store.db.execute(
-            "SELECT * FROM missions WHERE workspace=?", (workspace,))]
-        from .learning import status, graph, is_empty_tool_milestone
-        tasks = [item for item in status(store)["tasks"] if item["workspace"] == workspace]
-        projection = graph(store, workspace)
-        for row in store.db.execute("SELECT m.* FROM milestones m JOIN task_runs t ON t.id=m.task_run "
-                                   "WHERE t.workspace=? AND m.state!='PUBLISHED'", (workspace,)):
-            event = json.loads(row["body"])
-            if is_empty_tool_milestone(event):
-                continue
-            candidates.append({"candidate_id": row["id"], "spec": {
-                "id": row["id"], "task_type": event["title"],
-                "statement": canonical(event["observation"]), "conditions": event["conditions"]},
-                "status": row["state"], "reason": row["reason"], "epistemic_kind": event["kind"]})
+            candidates.append({"candidate_id": row["id"], "spec": spec,
+                               "status": "CANDIDATE_NOT_PUBLISHED"})
+    questions = [item for item in store.questions() if item["task"]["workspace"] == workspace]
+    solutions = [dict(row, body=json.loads(row["body"])) for row in store.db.execute(
+        "SELECT * FROM solutions WHERE workspace=?", (workspace,))]
+    for solution in solutions:
+        solution["memory"] = assess(store, workspace, "solution", solution["id"])
+    from .memos import verify_memo_live
+    memos = []
+    for row in store.db.execute("SELECT * FROM memos WHERE workspace=? ORDER BY id", (workspace,)):
+        memo_item = dict(row, body=json.loads(row["body"]))
+        memo_item["memory"] = assess(store, workspace, "memo", row["id"])
+        try:
+            ver = verify_memo_live(store, workspace, row["id"])
+            memo_item["local_integrity"] = {
+                "status": "SOFT_DRIFT" if ver["anchor_drift"] else "PASS",
+                "anchor_drift": ver["anchor_drift"],
+            }
+        except (RuntimeErrorBase, OSError, ValueError) as exc:
+            memo_item["local_integrity"] = {"status": "BLOCKED", "reason": str(exc)}
+        memos.append(memo_item)
+    learning_missions = [dict(row, body=json.loads(row["body"])) for row in store.db.execute(
+        "SELECT * FROM missions WHERE workspace=?", (workspace,))]
+    from .learning import status, graph, is_empty_tool_milestone
+    tasks = [item for item in status(store)["tasks"] if item["workspace"] == workspace]
+    projection = graph(store, workspace)
+    for row in store.db.execute("SELECT m.* FROM milestones m JOIN task_runs t ON t.id=m.task_run "
+                               "WHERE t.workspace=? AND m.state!='PUBLISHED'", (workspace,)):
+        event = json.loads(row["body"])
+        if is_empty_tool_milestone(event):
+            continue
+        candidates.append({"candidate_id": row["id"], "spec": {
+            "id": row["id"], "task_type": event["title"],
+            "statement": canonical(event["observation"]), "conditions": event["conditions"]},
+            "status": row["state"], "reason": row["reason"], "epistemic_kind": event["kind"]})
     return {"schema": "llr.catalog.v1", "workspace": workspace, "revision": revision,
             "claims": sorted(claims, key=lambda item: item["spec"]["id"]),
             "memos": memos, "legacy": legacy, "candidates": candidates, "questions": questions,

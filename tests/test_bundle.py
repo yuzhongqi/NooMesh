@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 
 from local_learning_runtime.bundle import (export_bundle, import_bundle,
-                                           inspect_bundle, list_conflicts)
+                                           inspect_bundle, list_conflicts,
+                                           resolve_conflict)
 from local_learning_runtime.context import define_theme
 from local_learning_runtime.core import RuntimeErrorBase, Store, canonical, digest, file_digest
 from local_learning_runtime.learning import authorize, register_runner, search
@@ -516,7 +517,42 @@ class PortableBundleTests(unittest.TestCase):
         export_bundle(self.store_a, workspace="demo/android", output=bundle_div, approve=True)
         div = import_bundle(self.store_b, bundle_div, target_workspace="remapped/android", approve=True)
         self.assertEqual(div["counts"]["conflicts"], 1)
-        self.assertEqual(list_conflicts(self.store_b, workspace="remapped/android")["pending_conflicts"], 1)
+        pending = list_conflicts(self.store_b, workspace="remapped/android")
+        self.assertEqual(pending["pending_conflicts"], 1)
+        cid = pending["conflicts"][0]["conflict_id"]
+
+        # Resolve conflict via accept-remote -> clears PENDING conflict and promotes remote title!
+        resolved = resolve_conflict(self.store_b, cid, "accept-remote", approve=True)
+        self.assertEqual(resolved["status"], "CONFLICT_RESOLVED")
+        self.assertEqual(resolved["resolution"], "accept-remote")
+        self.assertEqual(list_conflicts(self.store_b, workspace="remapped/android")["pending_conflicts"], 0)
+        rp_row = json.loads(
+            self.store_b.db.execute(
+                "SELECT body FROM rulepacks WHERE workspace='remapped/android' AND id='demo-arch-pack'"
+            ).fetchone()[0]
+        )
+        self.assertEqual(rp_row["title"], "Mac A Fork")
+
+        # Also test keep-local resolution via CLI dispatch
+        set_rulepack(self.store_b, dict(pack_v2, workspace="remapped/android", title="Mac B Keep"), approve=True)
+        set_rulepack(self.store_a, dict(pack_v2, title="Mac A Diverge Again"), approve=True)
+        bundle_div2 = self.root / "rp-div2.noomesh"
+        export_bundle(self.store_a, workspace="demo/android", output=bundle_div2, approve=True)
+        import_bundle(self.store_b, bundle_div2, target_workspace="remapped/android", approve=True)
+        cid2 = list_conflicts(self.store_b, workspace="remapped/android")["conflicts"][0]["conflict_id"]
+        from local_learning_runtime.cli import dispatch, parser
+        cli_args = parser().parse_args([
+            "--home", str(self.store_b.home), "bundle-resolve", cid2, "--choose", "keep-local", "--approve",
+        ])
+        res_keep = dispatch(self.store_b, cli_args)
+        self.assertEqual(res_keep["resolution"], "keep-local")
+        self.assertEqual(list_conflicts(self.store_b, workspace="remapped/android")["pending_conflicts"], 0)
+        rp_row2 = json.loads(
+            self.store_b.db.execute(
+                "SELECT body FROM rulepacks WHERE workspace='remapped/android' AND id='demo-arch-pack'"
+            ).fetchone()[0]
+        )
+        self.assertEqual(rp_row2["title"], "Mac B Keep")
 
         # Legacy v1 bundle (NO doctrine/rulepacks.json and NO counts.rulepacks) imports cleanly!
         legacy_bundle = self.root / "legacy-v1.noomesh"

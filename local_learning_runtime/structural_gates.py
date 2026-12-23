@@ -18,6 +18,15 @@ from .rulepacks import (
 
 _DIFF_FILE_RE = re.compile(r"^diff --git a/(\S+)\s+b/(\S+)", re.M)
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_TEMPLATE_KEY_RE = re.compile(r"\{([a-z_]+)\}")
+
+
+def _render_template(template: str, values: Dict[str, Any]) -> str:
+    """Safely substitute simple `{key}` placeholders without Python str.format attribute traversal or KeyError."""
+    return _TEMPLATE_KEY_RE.sub(
+        lambda m: str(values[m.group(1)]) if m.group(1) in values else m.group(0),
+        template,
+    )
 
 
 def _is_test_or_snapshot(rel_path: str) -> bool:
@@ -213,7 +222,7 @@ def _eval_single_symbol_owner(
                         file=rel_file,
                         line=line_no,
                         symbol=full_sym,
-                        message=forbidden_msg.format(file=rel_file, symbol=full_sym, name=gname),
+                        message=_render_template(forbidden_msg, {"file": rel_file, "symbol": full_sym, "name": gname}),
                     ))
     for gname, mods in sorted(gate_modules.items()):
         if len(mods) > max_modules:
@@ -222,9 +231,9 @@ def _eval_single_symbol_owner(
                 rule, "ERROR",
                 file=gate_locations[gname][0].split(":", 1)[0],
                 symbols=sorted(mods),
-                message=spread_msg.format(
-                    symbol=full_sym, name=gname, count=len(mods), modules=", ".join(sorted(mods)),
-                ),
+                message=_render_template(spread_msg, {
+                    "symbol": full_sym, "name": gname, "count": len(mods), "modules": ", ".join(sorted(mods)),
+                }),
             ))
     return violations
 
@@ -278,7 +287,7 @@ def _discover_wrapper_stems(
             continue
         for m in decl_rx.finditer(content):
             stem = _first_group(m)
-            stems[stem.lower()] = replacement_template.format(stem=stem)
+            stems[stem.lower()] = _render_template(replacement_template, {"stem": stem})
     return stems
 
 
@@ -333,9 +342,9 @@ def _eval_wrapper_bypass(
                         line=line_no,
                         symbol=fm.group(0),
                         replacement=stems[stem],
-                        message=msg_tmpl.format(
-                            file=base_name, symbol=fm.group(0), replacement=stems[stem],
-                        ),
+                        message=_render_template(msg_tmpl, {
+                            "file": base_name, "symbol": fm.group(0), "replacement": stems[stem],
+                        }),
                     ))
     return violations
 
@@ -401,12 +410,12 @@ def _eval_reset_method_completeness(
                         file=rel_file,
                         line=idx + 1,
                         symbol=fname,
-                        message=msg_tmpl.format(
-                            symbol=fname,
-                            file=rel_file.rsplit("/", 1)[-1],
-                            reset_name=reset_name,
-                            survivor_tag=survivor_tag,
-                        ),
+                        message=_render_template(msg_tmpl, {
+                            "symbol": fname,
+                            "file": rel_file.rsplit("/", 1)[-1],
+                            "reset_name": reset_name,
+                            "survivor_tag": survivor_tag,
+                        }),
                     ))
     return violations
 
@@ -437,7 +446,7 @@ def _eval_stateless_path_rule(
                     rule, "ERROR",
                     file=rel_file,
                     line=line_no,
-                    message=msg_tmpl.format(file=base_name, path=rel_file),
+                    message=_render_template(msg_tmpl, {"file": base_name, "path": rel_file}),
                 ))
     return violations
 
@@ -472,7 +481,7 @@ def _eval_forbidden_pattern_in_layer(
                     file=rel_file,
                     line=line_no,
                     symbol=sym,
-                    message=msg_tmpl.format(symbol=sym, layer=target_layer, file=base_name),
+                    message=_render_template(msg_tmpl, {"symbol": sym, "layer": target_layer, "file": base_name}),
                 ))
     return violations
 
@@ -516,11 +525,11 @@ def _eval_max_call_spread(
             violations.append(_make_violation(
                 rule, "ERROR",
                 symbols=sorted_files,
-                message=msg_tmpl.format(
-                    symbol=fn_name,
-                    count=len(sorted_files),
-                    files=", ".join(f.rsplit("/", 1)[-1] for f in sorted_files),
-                ),
+                message=_render_template(msg_tmpl, {
+                    "symbol": fn_name,
+                    "count": len(sorted_files),
+                    "files": ", ".join(f.rsplit("/", 1)[-1] for f in sorted_files),
+                }),
             ))
     return violations
 
@@ -549,7 +558,7 @@ def _eval_max_layers_touched(
         return [_make_violation(
             rule, "WARN",
             layers=sorted(touched),
-            message=msg.format(count=len(touched), layers=", ".join(sorted(touched))),
+            message=_render_template(msg, {"count": len(touched), "layers": ", ".join(sorted(touched))}),
         )]
     return []
 

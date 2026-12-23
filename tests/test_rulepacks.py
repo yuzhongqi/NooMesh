@@ -255,6 +255,41 @@ class RulepacksTests(unittest.TestCase):
         forget_workspace(self.store, "demo-sdk/android", approve=True)
         self.assertEqual(list_rulepacks(self.store, "demo-sdk/android", include_disabled=True)["count"], 0)
 
+    def test_rulepack_templates_preserve_literal_braces_and_block_format_traversal(self):
+        from local_learning_runtime.context import knowledge_revision
+
+        rev_before = knowledge_revision(self.store)
+        pack = {
+            "schema": "llr.rulepack.v1",
+            "id": "safe-template-pack",
+            "workspace": "demo-sdk/android",
+            "layers": [{"name": "core", "path_any_contains": ["core/src/main/"]}],
+            "rules": [{
+                "id": "safe_tmpl_rule",
+                "kind": "forbidden_pattern_in_layer",
+                "severity": "ERROR",
+                "layer": "core",
+                "forbidden_regex": r'"(Bad_[A-Z]+)"',
+                "message": "Avoid {symbol} in {file}; literal { map } and {file.__class__} and {unknown} must stay inert",
+            }],
+        }
+        set_rulepack(self.store, pack, approve=True)
+        rev_after = knowledge_revision(self.store)
+        self.assertNotEqual(rev_before, rev_after)
+
+        diff_txt = (
+            "diff --git a/sdk/core/src/main/java/Demo.kt b/sdk/core/src/main/java/Demo.kt\n"
+            "+++ b/sdk/core/src/main/java/Demo.kt\n@@ -1,0 +1,1 @@\n+val x = \"Bad_TOKEN\"\n"
+        )
+        res = audit_diff(self.store, self.sdk_root, diff_text=diff_txt)
+        self.assertEqual(res["verdict"], "FAIL")
+        msg = res["violations"][0]["message"]
+        self.assertIn("Avoid Bad_TOKEN in Demo.kt", msg)
+        self.assertIn("{ map }", msg)
+        self.assertIn("{file.__class__}", msg)
+        self.assertIn("{unknown}", msg)
+        self.assertNotIn("<class 'str'>", msg)
+
     def test_repo_contains_no_private_paths_or_proprietary_identifiers(self):
         repo_root = Path(__file__).resolve().parents[1]
         forbidden = [

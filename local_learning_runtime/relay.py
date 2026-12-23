@@ -22,6 +22,13 @@ from .platform_compat import safe_chmod
 from .privacy import sanitize
 
 FLOW_API_HOST = "api.flow.microsoft.com"
+ALLOWED_FLOW_OUTPUT_SUFFIXES = (
+    ".blob.core.windows.net",
+    ".flow.microsoft.com",
+    ".logic.azure.com",
+    ".api.powerplatform.com",
+    ".powerautomate.com",
+)
 
 
 def relay_config_path(store: Store) -> Path:
@@ -281,15 +288,28 @@ def send_interactive_relay(store: Store, session: str, heading: str,
     }
 
 
-def _flow_api_get(store: Store, url: str) -> Dict[str, Any]:
+def _flow_api_get(store: Store, url: str, allow_outputs_blob: bool = False) -> Dict[str, Any]:
     parsed_url = urllib.parse.urlparse(url)
-    require(parsed_url.scheme == "https" or parsed_url.hostname in ("127.0.0.1", "localhost"),
-            "Flow API URL must use HTTPS")
+    host = (parsed_url.hostname or "").lower()
+    require(bool(host) and not parsed_url.username and not parsed_url.password,
+            "Flow API URL cannot embed credentials")
+    if parsed_url.scheme == "http":
+        require(host in ("127.0.0.1", "localhost"),
+                "Plain HTTP Flow API access is restricted to localhost/127.0.0.1 testing")
+    else:
+        require(parsed_url.scheme == "https", "Flow API URL must use HTTPS")
+        if allow_outputs_blob:
+            require(
+                host == FLOW_API_HOST or any(host.endswith(suf) for suf in ALLOWED_FLOW_OUTPUT_SUFFIXES),
+                "Flow outputsLink host must be an official Microsoft Flow/Azure Storage domain",
+            )
+        else:
+            require(host == FLOW_API_HOST, "Flow API host must be api.flow.microsoft.com")
     headers = {"Accept": "application/json"}
-    if parsed_url.hostname == FLOW_API_HOST:
+    if host == FLOW_API_HOST:
         headers["Authorization"] = "Bearer " + _cached_bearer_token(store)
     req = urllib.request.Request(url, headers=headers, method="GET")
-    with urllib.request.urlopen(req, timeout=12) as resp:
+    with urllib.request.build_opener(NoRedirect).open(req, timeout=12) as resp:
         return json.loads(resp.read(256_000).decode("utf-8"))
 
 
@@ -322,7 +342,7 @@ def poll_interactive_run(store: Store, run_id: str,
     props = action_data.get("properties", {})
     outputs = props.get("outputs")
     if outputs is None and isinstance(props.get("outputsLink"), dict) and props["outputsLink"].get("uri"):
-        outputs = _flow_api_get(store, props["outputsLink"]["uri"])
+        outputs = _flow_api_get(store, props["outputsLink"]["uri"], allow_outputs_blob=True)
     outputs = outputs if isinstance(outputs, dict) else {}
     response = outputs.get("response") if isinstance(outputs.get("response"), dict) else outputs
     form_data = response.get("data") if isinstance(response.get("data"), dict) else {}
@@ -395,7 +415,7 @@ def cancel_interactive_run(store: Store, session: Optional[str] = None,
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=10) as resp:
             code = int(getattr(resp, "status", None) or resp.getcode())
     except urllib.error.HTTPError as exc:
         code = int(exc.code)
