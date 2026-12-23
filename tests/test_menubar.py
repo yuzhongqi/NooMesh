@@ -1600,6 +1600,36 @@ class MenuBarDashboardTests(unittest.TestCase):
             nf = menubar_remove_workspace(self.store, "missing/generic", approve=True)
             self.assertEqual(nf["status"], "NOT_FOUND")
 
+    def test_menubar_remove_workspace_is_single_transaction_without_vacuum_and_routes_when_host_running(self):
+        from unittest.mock import patch
+        from local_learning_runtime.cli import main as cli_main
+        from local_learning_runtime.menubar import menubar_remove_workspace
+
+        # Verify menubar_remove_workspace passes vacuum=False and delete_workspace_row=True atomically
+        repo = self.root / "atomic-rm"
+        repo.mkdir()
+        self.store.register("atomic-rm/generic", repo, "generic")
+        authorize(self.store, ["atomic-rm/generic"], True)
+        with patch("local_learning_runtime.learning.forget_workspace", wraps=__import__(
+            "local_learning_runtime.learning", fromlist=["forget_workspace"]
+        ).forget_workspace) as spy_forget:
+            out = menubar_remove_workspace(self.store, "atomic-rm/generic", approve=True)
+        self.assertEqual(out["status"], "REMOVED")
+        self.assertTrue(spy_forget.called)
+        _, kwargs = spy_forget.call_args
+        self.assertFalse(kwargs.get("vacuum", True))
+        self.assertTrue(kwargs.get("delete_workspace_row", False))
+        self.assertIsNone(self.store.db.execute("SELECT 1 FROM workspaces WHERE id='atomic-rm/generic'").fetchone())
+
+        # Verify CLI routes menubar-workspace-remove through Host when Host is online
+        with patch("local_learning_runtime.menubar.probe_host_running", return_value={"online": True}), \
+                patch("local_learning_runtime.host.call", return_value={"status": "REMOVED"}) as mock_call, \
+                patch("sys.stdout", new_callable=__import__("io").StringIO):
+            rc = cli_main(["--home", str(self.store.home), "menubar-workspace-remove",
+                           "--workspace", "atomic-rm/generic", "--approve"])
+        self.assertEqual(rc, 0)
+        mock_call.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

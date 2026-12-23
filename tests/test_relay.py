@@ -258,6 +258,41 @@ class RelayTests(unittest.TestCase):
             redir_srv.server_close()
             t.join(timeout=2)
 
+    def test_mcp_serve_bridge_ask_choice_handles_non_waiting_status_without_keyerror(self):
+        import io
+        import sys
+        from unittest.mock import patch
+        from local_learning_runtime import mcp
+
+        req_line = json.dumps({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "local_learning_ask_choice",
+                "arguments": {
+                    "session": "sess-bridge-paused",
+                    "question": "Continue?",
+                    "options": [{"label": "Yes", "value": "yes"}, {"label": "No", "value": "no"}],
+                },
+            },
+        }).encode("utf-8") + b"\n"
+
+        fake_stdin = type("FakeStdin", (), {"buffer": io.BytesIO(req_line)})()
+        fake_stdout = io.StringIO()
+        paused_resp = {"status": "PAUSED_PRIVATE_NETWORK", "reason": "Behind router NAT"}
+        with patch.object(sys, "stdin", fake_stdin), patch.object(sys, "stdout", fake_stdout), \
+                patch("local_learning_runtime.host.call", return_value=paused_resp) as mock_call:
+            mcp.serve_bridge(self.store.home)
+
+        mock_call.assert_called_once()
+        envelope = json.loads(fake_stdout.getvalue().strip())
+        self.assertNotIn("error", envelope)
+        self.assertEqual(envelope["id"], 7)
+        self.assertFalse(envelope["result"]["isError"])
+        payload = json.loads(envelope["result"]["content"][0]["text"])
+        self.assertEqual(payload["status"], "PAUSED_PRIVATE_NETWORK")
+
 
 if __name__ == "__main__":
     unittest.main()

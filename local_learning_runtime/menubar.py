@@ -1900,14 +1900,8 @@ def menubar_remove_workspace(store: Store, workspace: str, approve: bool,
             "message": f"未找到工作区：{workspace}",
         }
     root_resolved = str(Path(row["root"]).expanduser().resolve())
-    forget_workspace(store, workspace, approve=True)
-    with store.transaction():
-        store.db.execute("DELETE FROM workspace_aliases WHERE workspace=?", (workspace,))
-        store.db.execute("DELETE FROM porting_plans WHERE workspace=?", (workspace,))
-        store.db.execute("DELETE FROM session_injected_memos WHERE workspace=?", (workspace,))
-        store.db.execute("UPDATE live_sessions SET workspace=NULL WHERE workspace=?", (workspace,))
-        store.db.execute("DELETE FROM workspaces WHERE id=?", (workspace,))
-        store.db.execute("DELETE FROM context_views")
+    # Single atomic transaction deletes all knowledge + workspace row without exclusive VACUUM lock.
+    forget_workspace(store, workspace, approve=True, vacuum=False, delete_workspace_row=True)
 
     policy_data = _load_automation_data(store)
     if policy_data:

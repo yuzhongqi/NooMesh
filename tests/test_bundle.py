@@ -587,6 +587,106 @@ class PortableBundleTests(unittest.TestCase):
         legacy_imp = import_bundle(self.store_b, legacy_bundle, approve=True)
         self.assertEqual(legacy_imp["status"], "BUNDLE_IMPORTED")
 
+    def test_resolve_conflict_remaps_claim_evidence_and_reattests_solutions(self):
+        # Register a remapped workspace ID on Mac B to test cross-workspace evidence_id remapping
+        self.store_b.register("remapped/android", self.repo_b, "android")
+        authorize(self.store_b, ["remapped/android"], True)
+
+        # 1) Claim conflict across different workspace IDs
+        conds = {"platform": "android", "artifact_sha256": file_digest(self.repo_a / "NetworkService.kt")}
+        ev_a = self.store_a.observe("ev-claim-a", "demo/android", conds, b'{"ready": true, "v": 2}', "application/json")
+        cand_a = self.store_a.propose({
+            "id": "net-ready-claim",
+            "workspace": "demo/android",
+            "task_type": "startup",
+            "statement": "NetworkService is ready v2.",
+            "conditions": conds,
+            "anchors": [{"path": "NetworkService.kt",
+                         "sha256": file_digest(self.repo_a / "NetworkService.kt"),
+                         "symbols": ["class NetworkService"]}],
+            "checks": [{"kind": "json_equals", "evidence_id": ev_a["evidence_id"], "pointer": "/v", "expected": 2}],
+            "dependencies": [],
+            "provenance": {"title": "NetworkService ready v2", "kind": "source_audit"},
+        })
+        self.store_a.accept(cand_a["candidate_id"], 0, None, True)
+
+        conds_b = {"platform": "android", "artifact_sha256": file_digest(self.repo_b / "NetworkService.kt")}
+        ev_b = self.store_b.observe("ev-claim-b", "remapped/android", conds_b, b'{"ready": true, "v": 1}', "application/json")
+        cand_b = self.store_b.propose({
+            "id": "net-ready-claim",
+            "workspace": "remapped/android",
+            "task_type": "startup",
+            "statement": "NetworkService is ready v1.",
+            "conditions": conds_b,
+            "anchors": [{"path": "NetworkService.kt",
+                         "sha256": file_digest(self.repo_b / "NetworkService.kt"),
+                         "symbols": ["class NetworkService"]}],
+            "checks": [{"kind": "json_equals", "evidence_id": ev_b["evidence_id"], "pointer": "/v", "expected": 1}],
+            "dependencies": [],
+            "provenance": {"title": "NetworkService ready v1", "kind": "source_audit"},
+        })
+        self.store_b.accept(cand_b["candidate_id"], 0, None, True)
+
+        # 2) Verified solution conflict where Mac B has a MISMATCHED file sha256
+        cfg_a_sha = file_digest(self.repo_a / "buildconfig.json")
+        propose_solution(self.store_a, {
+            "schema": "llr.solution.v1",
+            "id": "check-cfg",
+            "workspace": "demo/android",
+            "problem": {"intent": "cfg", "goal": "Check buildconfig v2", "patterns": ["check {f}"]},
+            "parameters": {"f": {"type": "string", "enum": ["buildconfig.json"]}},
+            "preconditions": [{"kind": "file_sha256", "path": {"input": "f"}, "expected": cfg_a_sha}],
+            "steps": [{"id": "s1", "op": "inspect_file", "path": {"input": "f"}}],
+            "postconditions": [{"step": "s1", "pointer": "/sha256", "expected": cfg_a_sha}],
+            "result": {"sha256": {"step": "s1", "pointer": "/sha256"}},
+            "boundaries": ["buildconfig only"],
+        }, expected_version=0, approve=True)
+        execute_solution(self.store_a, "demo/android", "check-cfg", "train", "c1",
+                         {"f": "buildconfig.json"}, {}, verify_candidate=True, approve=True)
+
+        # Mutate Mac B's buildconfig.json so Mac A's precondition MUST FAIL on Mac B
+        (self.repo_b / "buildconfig.json").write_text('{"strictMode": true}\n', encoding="utf-8")
+        cfg_b_sha = file_digest(self.repo_b / "buildconfig.json")
+        propose_solution(self.store_b, {
+            "schema": "llr.solution.v1",
+            "id": "check-cfg",
+            "workspace": "remapped/android",
+            "problem": {"intent": "cfg", "goal": "Check buildconfig local", "patterns": ["check {f}"]},
+            "parameters": {"f": {"type": "string", "enum": ["buildconfig.json"]}},
+            "preconditions": [{"kind": "file_sha256", "path": {"input": "f"}, "expected": cfg_b_sha}],
+            "steps": [{"id": "s1", "op": "inspect_file", "path": {"input": "f"}}],
+            "postconditions": [{"step": "s1", "pointer": "/sha256", "expected": cfg_b_sha}],
+            "result": {"sha256": {"step": "s1", "pointer": "/sha256"}},
+            "boundaries": ["buildconfig only"],
+        }, expected_version=0, approve=True)
+
+        bundle_path = self.root / "p1-conflicts.noomesh"
+        export_bundle(self.store_a, workspace="demo/android", output=bundle_path, approve=True)
+        imp = import_bundle(self.store_b, bundle_path, target_workspace="remapped/android", approve=True)
+        self.assertEqual(imp["counts"]["conflicts"], 2)
+
+        pending = list_conflicts(self.store_b, workspace="remapped/android")["conflicts"]
+        claim_conf = next(c for c in pending if c["kind"] == "claim")
+        sol_conf = next(c for c in pending if c["kind"] == "solution")
+
+        # Accepting remote claim must validate remapped evidence_id and capture real SOFT_DRIFT anchor
+        res_claim = resolve_conflict(self.store_b, claim_conf["conflict_id"], "accept-remote", approve=True)
+        self.assertEqual(res_claim["status"], "CONFLICT_RESOLVED")
+        accepted_claim = self.store_b.snapshot()["net-ready-claim"]
+        remapped_eid = accepted_claim["spec"]["checks"][0]["evidence_id"]
+        self.assertNotEqual(remapped_eid, ev_a["evidence_id"])
+        self.store_b.evidence(remapped_eid)  # must exist in Mac B evidence table
+        self.assertEqual(accepted_claim["verification"]["anchor_drift"], ["NetworkService.kt"])
+
+        # Accepting remote verified solution on mismatched checkout must stay 'candidate' (never falsely 'verified')
+        res_sol = resolve_conflict(self.store_b, sol_conf["conflict_id"], "accept-remote", approve=True)
+        self.assertEqual(res_sol["status"], "CONFLICT_RESOLVED")
+        self.assertEqual(res_sol["lifecycle"], "candidate")
+        sol_row = self.store_b.db.execute(
+            "SELECT lifecycle FROM solutions WHERE workspace='remapped/android' AND id='check-cfg'"
+        ).fetchone()
+        self.assertEqual(sol_row["lifecycle"], "candidate")
+
 
 if __name__ == "__main__":
     unittest.main()
