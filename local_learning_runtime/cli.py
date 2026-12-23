@@ -46,6 +46,7 @@ from .context import packet, define_theme, refresh_context
 from .missions import create_mission, mission_status, control, tick
 from .porting import submit_porting_plan
 from .preferences import save_preference
+from .reflection import learning_digest
 from .rulepacks import (disable_rulepack, list_rulepacks, load_effective_rulepack,
                         set_rulepack)
 from .structural_gates import audit_diff
@@ -436,7 +437,11 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("menubar-time")
     mb_hits = commands.add_parser("menubar-hits")
     mb_hits.add_argument("--hours", type=int, default=24)
+    digest_parser = commands.add_parser("learning-digest", help="Read lessons from the last 24 hours or 7 days")
+    digest_parser.add_argument("--workspace", required=True)
+    digest_parser.add_argument("--days", type=int, choices=(1, 7), default=1)
     mb_list = commands.add_parser("menubar-list")
+    mb_list.add_argument("--days", type=int, choices=(1, 7))
     mb_list.add_argument("--kind", choices=["memo", "claim", "solution"], required=True)
     mb_item = commands.add_parser("menubar-item")
     mb_item.add_argument("--kind", choices=["memo", "claim", "solution", "candidate", "legacy"], required=True)
@@ -811,8 +816,10 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
         return time_report(store)
     if args.command == "menubar-hits":
         return menubar_hits_detail(store, hours=args.hours)
+    if args.command == "learning-digest":
+        return learning_digest(store, args.workspace, args.days)
     if args.command == "menubar-list":
-        return menubar_list(store, args.kind)
+        return menubar_list(store, args.kind, days=args.days)
     if args.command == "menubar-item":
         return menubar_item_detail(store, args.kind, args.subject, workspace=args.workspace)
     if args.command == "menubar-status":
@@ -1018,6 +1025,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     store.close()
         elif args.command in ("workspace-candidates", "teams-network",
                               "menubar-snapshot", "menubar-hits", "menubar-list", "menubar-item", "menubar-status",
+                              "learning-digest",
                               "menubar-time", "time-start", "time-pause", "time-record",
                               "menubar-start", "menubar-stop", "menubar-update", "menubar-open-portal",
                               "session-title",

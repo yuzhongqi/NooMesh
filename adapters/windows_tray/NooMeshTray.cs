@@ -872,6 +872,7 @@ namespace NooMeshTray
         private string _screen = "overview"; // overview | hits | time | teams | dream | workspaces | catalog | detail
         private string _previousScreen = "overview";
         private string _catalogKind = "memo";
+        private int _catalogDays;
         private string _catalogQuery = "";
         private int _overviewTab = 0; // 0 = live sessions, 1 = activity
         private int _hitsTab = 0;     // 0 = events, 1 = top items
@@ -1169,18 +1170,21 @@ namespace NooMeshTray
             });
         }
 
-        private void OpenCatalogView(string kind)
+        private void OpenCatalogView(string kind, int days = 0)
         {
             _screen = "catalog";
             _catalogKind = kind;
+            _catalogDays = days;
             _catalogData = null;
             RenderAll();
             RunBackground(delegate
             {
-                Dictionary<string, object> data = _cli.ExecuteJson("menubar-list", "--kind", kind);
+                Dictionary<string, object> data = days == 0
+                    ? _cli.ExecuteJson("menubar-list", "--kind", kind)
+                    : _cli.ExecuteJson("menubar-list", "--kind", kind, "--days", days.ToString());
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
-                    if (_screen == "catalog" && _catalogKind == kind)
+                    if (_screen == "catalog" && _catalogKind == kind && _catalogDays == days)
                     {
                         _catalogData = data;
                         RenderAll();
@@ -2538,6 +2542,18 @@ namespace NooMeshTray
             tabs.Children.Add(MakePillButton("证据", _catalogKind == "claim" ? _theme.AccentBrush : null, null, null, "不可变实证断言", delegate { OpenCatalogView("claim"); }));
             top.Children.Add(tabs);
 
+            if (_catalogKind == "memo")
+            {
+                WrapPanel periods = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
+                foreach (int period in new int[] { 0, 1, 7 })
+                {
+                    int days = period;
+                    string label = days == 0 ? "全部经验" : days == 1 ? "近 24 小时" : "近 7 天";
+                    periods.Children.Add(MakePillButton(label, _catalogDays == days ? _theme.AccentBrush : null,
+                        null, null, "学习回顾", delegate { OpenCatalogView("memo", days); }));
+                }
+                top.Children.Add(periods);
+            }
             TextBox search = new TextBox
             {
                 Text = _catalogQuery,

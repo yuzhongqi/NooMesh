@@ -1,16 +1,19 @@
-import json
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from local_learning_runtime.bundle import export_bundle, import_bundle
 from local_learning_runtime.cli import dispatch, parser
 from local_learning_runtime.context import packet, session_index
 from local_learning_runtime.core import RuntimeErrorBase, Store, file_digest
+from local_learning_runtime.dream import dream_pass
 from local_learning_runtime.knowledge import export_portal
 from local_learning_runtime.learning import authorize, search
-from local_learning_runtime.memos import get_memo, propose_memo, revise_memo
+from local_learning_runtime.memos import get_memo, invalidate_memo, propose_memo, revise_memo
 from local_learning_runtime.menubar import menubar_item_detail, menubar_list
+from local_learning_runtime.reflection import learning_digest
 
 
 class SharedLearningTests(unittest.TestCase):
@@ -112,3 +115,47 @@ class SharedLearningTests(unittest.TestCase):
         other.register(self.ws, self.repo, "android")
         import_bundle(other, path, approve=True)
         self.assertEqual(get_memo(other, self.ws, self.key)["spec"]["lesson"], self.spec["lesson"])
+        self.assertEqual(learning_digest(other, self.ws)["items"], [])
+
+    def test_digest_uses_local_publication_time_and_scope(self):
+        self.publish()
+        other = "other/android"
+        repo = self.root / "other"
+        repo.mkdir()
+        (repo / self.file.name).write_bytes(self.file.read_bytes())
+        self.store.register(other, repo, "android")
+        self.publish(workspace=other, title="Other workspace settings have a different lifetime")
+        result = self.cli("learning-digest", "--workspace", self.ws)
+        self.assertEqual(result["counts"], {"new": 1, "revised": 0})
+        self.assertEqual(result["items"][0]["title"], self.spec["title"])
+        self.assertEqual(len(self.cli("menubar-list", "--kind", "memo", "--days", "1")["items"]), 2)
+        revise_memo(self.store, self.ws, self.key, 1, {"transfer": "Review at every switch"}, True)
+        revised = learning_digest(self.store, self.ws)
+        self.assertEqual(revised["counts"], {"new": 0, "revised": 1})
+        self.assertEqual(revised["items"][0]["takeaway"], "Review at every switch")
+        self.file.write_text("class Settings // minor edit", encoding="utf-8")
+        dream_pass(self.store, self.ws, True, True)
+        search(self.store, self.repo, "settings", "recall")
+        later = datetime.now(timezone.utc) + timedelta(days=2)
+        with patch("local_learning_runtime.reflection.now", return_value=later.isoformat()):
+            self.assertEqual(learning_digest(self.store, self.ws)["items"], [])
+            weekly = learning_digest(self.store, self.ws, 7)
+            self.assertEqual(weekly["counts"], revised["counts"])
+            self.assertEqual(weekly["items"][0]["published_at"], revised["items"][0]["published_at"])
+        invalidate_memo(self.store, self.ws, self.key, 3, "stale", "Replaced", True)
+        self.assertEqual(learning_digest(self.store, self.ws)["items"], [])
+
+    def test_dream_groups_distinct_lessons_without_promoting_them(self):
+        self.publish(tags=["Cache", "cache"])
+        self.assertEqual(dream_pass(self.store, self.ws)["compare_lessons"], [])
+        self.publish(id="other", title="Check settings when the session changes", tags=["cache"])
+        groups = dream_pass(self.store, self.ws)["compare_lessons"]
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["status"], "FOR_REVIEW")
+        self.assertEqual(groups[0]["count"], 2)
+        self.assertEqual(get_memo(self.store, self.ws, self.key)["version"], 1)
+        export_portal(self.store, self.ws, self.root / "review")
+        html = (self.root / "review/index.html").read_text(encoding="utf-8")
+        self.assertIn('href="#memo-switch-settings"', html)
+        self.assertIn("近 7 天新增和修订", html)
+        self.assertIn("共同标签只供对照", html)

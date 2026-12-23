@@ -3612,6 +3612,7 @@ private struct InvestigationTimeView: View {
 struct KnowledgeCatalogView: View {
     @ObservedObject var vm: DashboardViewModel
     let kind: KnowledgeCategory
+    @State private var days = 0
 
     private enum LoadState {
         case loading, loaded([KnowledgeCatalog.Item]), failed
@@ -3640,6 +3641,15 @@ struct KnowledgeCatalogView: View {
             Text(kind.introduction)
                 .font(.caption)
                 .foregroundColor(GlassPalette.secondaryLabel)
+            if kind == .memo {
+                Picker("学习回顾", selection: $days) {
+                    Text("全部经验").tag(0)
+                    Text("近 24 小时").tag(1)
+                    Text("近 7 天").tag(7)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
             switch state {
             case .loading:
                 ProgressView("正在读取\(kind.title)…")
@@ -3695,11 +3705,13 @@ struct KnowledgeCatalogView: View {
                 }
             }
         }
-        .task(id: vm.catalogRevision) {
+        .task(id: "\(vm.catalogRevision)-\(kind.rawValue)-\(days)") {
             state = .loading
             let cli = vm.cli
-            let catalog = await Task.detached(priority: .userInitiated) { [kind] () -> KnowledgeCatalog? in
-                guard let data = cli.executeJSON(["menubar-list", "--kind", kind.rawValue]) else { return nil }
+            let args = ["menubar-list", "--kind", kind.rawValue]
+                + (kind == .memo && days > 0 ? ["--days", String(days)] : [])
+            let catalog = await Task.detached(priority: .userInitiated) { () -> KnowledgeCatalog? in
+                guard let data = cli.executeJSON(args) else { return nil }
                 return try? JSONDecoder().decode(KnowledgeCatalog.self, from: data)
             }.value
             guard !Task.isCancelled else { return }

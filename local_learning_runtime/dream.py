@@ -13,6 +13,7 @@ from .core import (MAX_PACKET_BYTES, RuntimeErrorBase, Store, canonical, digest,
 from .learning import load_policy, privacy_key
 from .lifecycle import SOURCE_PROVENANCE_KINDS, assess, parsed, record as record_usage
 from .memos import verify_memo_spec
+from .reflection import reflection_groups
 from .platform_compat import safe_chmod
 from .privacy import sanitize
 
@@ -363,6 +364,9 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
         and v["status"] in ("active", "verified") and k not in covered_nodes
     )
     turnarounds = _collect_turnarounds(store, workspace)
+    comparisons = reflection_groups(node["detail"]["spec"] for node in view["nodes"].values()
+                                    if node["workspace"] == workspace and node["kind"] == "memo"
+                                    and node["status"] == "active")
     if apply:
         from .investigation import sync_hook_investigation_time
         sync_hook_investigation_time(store, workspace=workspace)
@@ -379,11 +383,14 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
         "unmapped_verified_count": len(unmapped),
         "unmapped_verified_sample": unmapped[:12],
         "turnaround_episodes": turnarounds,
+        "compare_lessons": comparisons,
         "collector_runs": collector_runs,
         "model_calls": 0,
         "notice": "Deterministic offline consolidation only; runtime claims without symbol anchors "
                   "still require approved App revalidation.",
     }
+    while len(canonical(result).encode()) > MAX_PACKET_BYTES and comparisons:
+        comparisons.pop()
     while len(canonical(result).encode()) > MAX_PACKET_BYTES and result["turnaround_episodes"]:
         result["turnaround_episodes"].pop()
     while len(canonical(result).encode()) > MAX_PACKET_BYTES and result["broken_anchors"]:

@@ -347,6 +347,28 @@ def export_portal(store: Store, workspace: str, output: Path) -> Dict[str, Any]:
                     + "</section>")
     if data.get("memos"):
         from .memos import lesson_sections
+        from .reflection import learning_digest, reflection_groups
+
+        def memo_link(subject, title):
+            return '<a href="#memo-' + escaped(subject) + '">' + escaped(title) + '</a>'
+
+        digest = learning_digest(store, workspace, days=7)
+        reading = []
+        for item in digest["items"]:
+            label = "新增" if item["change"] == "new" else "修订"
+            if item["basis"] == "inferred":
+                label += " · 推断待验证"
+            reading.append('<li><span class="muted">' + label + '</span> '
+                           + memo_link(item["subject"], item["title"]) + '</li>')
+        groups = reflection_groups(item["body"] for item in data["memos"] if item["lifecycle"] == "active")
+        if reading or groups:
+            recent = ("<h3>近 7 天新增和修订</h3><ul>" + "".join(reading) + "</ul>") if reading else ""
+            related = "".join('<p><strong>' + escaped(group["tag"]) + '</strong> · '
+                              + " / ".join(memo_link(m["id"], m["title"]) for m in group["examples"]) + '</p>'
+                              for group in groups)
+            if related:
+                related = "<h3>同一主题下，哪些经验可以互相借鉴？</h3><p>共同标签只供对照，请逐条核对适用条件。</p>" + related
+            sections.insert(0, '<section id="learning"><h2>学习回顾</h2>' + recent + related + '</section>')
         memo_cards = []
         for memo_item in data["memos"]:
             spec = memo_item["body"]
@@ -356,7 +378,8 @@ def export_portal(store: Store, workspace: str, output: Path) -> Dict[str, Any]:
                      else "规则闭环 · 文件局部漂移（符号仍在）" if ok
                      else "暂停复用 · 需复核源码锚点")
             memo_cards.append(
-                '<article class="card"><span class="badge ' + ("pass" if ok else "warn") + '">'
+                '<article class="card" id="memo-' + escaped(spec["id"]) + '"><span class="badge '
+                + ("pass" if ok else "warn") + '">'
                 + badge + "</span><h3>" + escaped(spec["title"]) + "</h3>"
                 + "<p><strong>触发场景：</strong>" + escaped(spec["when"]) + "</p>"
                 + "".join("<p><strong>" + escaped(section["label"]) + "</strong> "

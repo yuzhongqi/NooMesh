@@ -352,8 +352,20 @@ def _card_entries(lookup: _TitleCatalog, kind: str) -> Iterable[Tuple[str, str, 
             yield workspace, subject, meta
 
 
-def menubar_list(store: Store, kind: str) -> Dict[str, Any]:
+def menubar_list(store: Store, kind: str, days: Optional[int] = None) -> Dict[str, Any]:
     require(kind in _CARD_LIFECYCLE, "Unknown knowledge item kind")
+    if days is not None:
+        from .reflection import learning_digest
+        require(kind == "memo", "Reading lists contain memos only")
+        items = []
+        for item in learning_digest(store, None, days)["items"]:
+            prefix = "新经验" if item["change"] == "new" else "已修订"
+            if item["basis"] == "inferred":
+                prefix += " · 推断待验证"
+            items.append({"workspace": item["workspace"], "subject": item["subject"],
+                          "title": item["title"], "display_title": item["title"],
+                          "preview": prefix + " · " + " ".join(item["takeaway"].split())[:240]})
+        return {"schema": "llr.menubar_list.v1", "kind": kind, "items": items}
     entries = _card_entries(_knowledge_title_catalog(store, only_kind=kind), kind)
     items = [{"workspace": ws, "subject": subject, "title": meta["title"],
               "display_title": meta.get("display_title", meta["title"]), "preview": meta["preview"]}
