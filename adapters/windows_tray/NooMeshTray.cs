@@ -482,6 +482,7 @@ namespace NooMeshTray
         public Brush SecondaryText;
         public Brush TertiaryText;
         public Brush AccentBrush;
+        public Brush DangerBrush;
         public Brush OnlineDot;
         public Brush StandbyDot;
         public Brush GoldBrush;
@@ -507,6 +508,7 @@ namespace NooMeshTray
                 p.SecondaryText = new SolidColorBrush(Color.FromRgb(181, 188, 201));
                 p.TertiaryText = new SolidColorBrush(Color.FromRgb(132, 140, 155));
                 p.AccentBrush = new SolidColorBrush(Color.FromRgb(96, 165, 250));
+                p.DangerBrush = new SolidColorBrush(Color.FromRgb(248, 113, 113));
                 p.OnlineDot = new SolidColorBrush(Color.FromRgb(52, 211, 153));
                 p.StandbyDot = new SolidColorBrush(Color.FromRgb(148, 163, 184));
                 p.GoldBrush = new SolidColorBrush(Color.FromRgb(245, 184, 41));
@@ -528,6 +530,7 @@ namespace NooMeshTray
                 p.SecondaryText = new SolidColorBrush(Color.FromRgb(82, 92, 110));
                 p.TertiaryText = new SolidColorBrush(Color.FromRgb(126, 136, 154));
                 p.AccentBrush = new SolidColorBrush(Color.FromRgb(37, 99, 235));
+                p.DangerBrush = new SolidColorBrush(Color.FromRgb(220, 38, 38));
                 p.OnlineDot = new SolidColorBrush(Color.FromRgb(22, 163, 74));
                 p.StandbyDot = new SolidColorBrush(Color.FromRgb(148, 163, 184));
                 p.GoldBrush = new SolidColorBrush(Color.FromRgb(217, 146, 12));
@@ -1415,6 +1418,28 @@ namespace NooMeshTray
                     _isBusy = false;
                     string msg = JsonHelpers.Str(resp, "message", "");
                     ShowToast(!string.IsNullOrEmpty(msg) ? msg : "添加工作区失败，请确认选择的是有效项目目录");
+                    RefreshSnapshotAsync();
+                }));
+            });
+        }
+
+        private string _pendingRemoveWorkspaceId = null;
+
+        private void RunRemoveWorkspace(string workspaceId)
+        {
+            if (_isBusy || string.IsNullOrEmpty(workspaceId)) return;
+            _isBusy = true;
+            _pendingRemoveWorkspaceId = null;
+            ShowToast("正在移除工作区 " + workspaceId + "…");
+            RunBackground(delegate
+            {
+                Dictionary<string, object> resp = _cli.ExecuteJson(
+                    "menubar-workspace-remove", "--workspace", workspaceId, "--approve");
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    _isBusy = false;
+                    string msg = JsonHelpers.Str(resp, "message", "");
+                    ShowToast(!string.IsNullOrEmpty(msg) ? msg : "移除工作区失败，请确认当前没有正在执行的机器任务");
                     RefreshSnapshotAsync();
                 }));
             });
@@ -2700,7 +2725,7 @@ namespace NooMeshTray
                 Cursor = Cursors.Hand,
                 Child = new TextBlock
                 {
-                    Text = "将任意代码仓库文件夹拖入此处（或点击选择文件夹）\nNooMesh 将自动识别平台并点亮本地经验库",
+                    Text = "任意 Git 仓库开发中会自动点亮；也可将项目文件夹拖入此处或点击手动接入\nNooMesh 将自动识别项目类型并点亮本地经验库",
                     FontSize = 11,
                     Foreground = _theme.SecondaryText,
                     TextAlignment = TextAlignment.Center,
@@ -2715,41 +2740,78 @@ namespace NooMeshTray
             {
                 string id = JsonHelpers.Str(ws, "id", "");
                 string wsRoot = JsonHelpers.Str(ws, "root", "");
+                string stackLabel = JsonHelpers.Str(ws, "stack_label", "");
+                bool autoDiscovered = JsonHelpers.Bool(ws, "auto_discovered", false);
                 int memos = JsonHelpers.Int(ws, "memos", 0);
                 int claims = JsonHelpers.Int(ws, "claims", 0);
                 int solutions = JsonHelpers.Int(ws, "solutions", 0);
                 bool authorized = JsonHelpers.Bool(ws, "authorized", false);
                 bool exists = JsonHelpers.Bool(ws, "exists", true);
+                bool confirmingRemove = _pendingRemoveWorkspaceId == id;
 
                 StackPanel card = new StackPanel();
                 DockPanel r1 = new DockPanel { Margin = new Thickness(0, 0, 0, 3) };
-                TextBlock reveal = new TextBlock { Text = "打开目录 ›", FontSize = 10, Foreground = _theme.AccentBrush, Cursor = Cursors.Hand };
+                StackPanel actions = new StackPanel { Orientation = Orientation.Horizontal };
+                TextBlock reveal = new TextBlock { Text = "打开目录 ›", FontSize = 10, Foreground = _theme.AccentBrush, Cursor = Cursors.Hand, Margin = new Thickness(0, 0, 8, 0) };
                 reveal.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; RevealInExplorer(wsRoot); };
-                DockPanel.SetDock(reveal, Dock.Right);
-                r1.Children.Add(reveal);
-                r1.Children.Add(new TextBlock { Text = id, FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = _theme.PrimaryText });
+                actions.Children.Add(reveal);
+                TextBlock removeBtn = new TextBlock { Text = confirmingRemove ? "取消" : "移除", FontSize = 10, Foreground = confirmingRemove ? _theme.SecondaryText : _theme.DangerBrush, Cursor = Cursors.Hand };
+                removeBtn.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                    _pendingRemoveWorkspaceId = confirmingRemove ? null : id;
+                    RenderAll();
+                };
+                actions.Children.Add(removeBtn);
+                DockPanel.SetDock(actions, Dock.Right);
+                r1.Children.Add(actions);
+
+                StackPanel titleRow = new StackPanel { Orientation = Orientation.Horizontal };
+                titleRow.Children.Add(new TextBlock { Text = id, FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = _theme.PrimaryText });
+                if (!string.IsNullOrEmpty(stackLabel))
+                {
+                    titleRow.Children.Add(new TextBlock { Text = " · " + stackLabel, FontSize = 10, Foreground = _theme.SecondaryText, VerticalAlignment = VerticalAlignment.Center });
+                }
+                if (autoDiscovered)
+                {
+                    titleRow.Children.Add(new TextBlock { Text = " · 自动点亮", FontSize = 10, Foreground = _theme.AccentBrush, VerticalAlignment = VerticalAlignment.Center });
+                }
+                r1.Children.Add(titleRow);
                 card.Children.Add(r1);
 
                 card.Children.Add(new TextBlock { Text = wsRoot, FontSize = 10, Foreground = _theme.TertiaryText, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 0, 0, 5) });
 
-                DockPanel r2 = new DockPanel();
-                TextBlock st = new TextBlock
+                if (confirmingRemove)
                 {
-                    Text = !exists ? "目录缺失" : (authorized ? "已点亮生效" : "未授权"),
-                    FontSize = 10,
-                    Foreground = !exists ? _theme.GoldBrush : (authorized ? _theme.OnlineDot : _theme.TertiaryText)
-                };
-                DockPanel.SetDock(st, Dock.Right);
-                r2.Children.Add(st);
+                    DockPanel confirmRow = new DockPanel();
+                    TextBlock confirmAction = new TextBlock { Text = "确认移除", FontSize = 10, FontWeight = FontWeights.SemiBold, Foreground = _theme.DangerBrush, Cursor = Cursors.Hand };
+                    confirmAction.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; RunRemoveWorkspace(id); };
+                    DockPanel.SetDock(confirmAction, Dock.Right);
+                    confirmRow.Children.Add(confirmAction);
+                    confirmRow.Children.Add(new TextBlock { Text = "将清理该工作区记录且不再自动加入（不删源码）", FontSize = 10, Foreground = _theme.DangerBrush, TextWrapping = TextWrapping.Wrap });
+                    card.Children.Add(confirmRow);
+                }
+                else
+                {
+                    DockPanel r2 = new DockPanel();
+                    TextBlock st = new TextBlock
+                    {
+                        Text = !exists ? "目录缺失" : (authorized ? "已点亮生效" : "未授权"),
+                        FontSize = 10,
+                        Foreground = !exists ? _theme.GoldBrush : (authorized ? _theme.OnlineDot : _theme.TertiaryText)
+                    };
+                    DockPanel.SetDock(st, Dock.Right);
+                    r2.Children.Add(st);
 
-                StackPanel counts = new StackPanel { Orientation = Orientation.Horizontal };
-                counts.Children.Add(MakeCountLink("经验 " + memos, "memo"));
-                counts.Children.Add(new TextBlock { Text = " · ", FontSize = 10, Foreground = _theme.TertiaryText });
-                counts.Children.Add(MakeCountLink("实证 " + claims, "claim"));
-                counts.Children.Add(new TextBlock { Text = " · ", FontSize = 10, Foreground = _theme.TertiaryText });
-                counts.Children.Add(MakeCountLink("机器任务 " + solutions, "solution"));
-                r2.Children.Add(counts);
-                card.Children.Add(r2);
+                    StackPanel counts = new StackPanel { Orientation = Orientation.Horizontal };
+                    counts.Children.Add(MakeCountLink("经验 " + memos, "memo"));
+                    counts.Children.Add(new TextBlock { Text = " · ", FontSize = 10, Foreground = _theme.TertiaryText });
+                    counts.Children.Add(MakeCountLink("实证 " + claims, "claim"));
+                    counts.Children.Add(new TextBlock { Text = " · ", FontSize = 10, Foreground = _theme.TertiaryText });
+                    counts.Children.Add(MakeCountLink("机器任务 " + solutions, "solution"));
+                    r2.Children.Add(counts);
+                    card.Children.Add(r2);
+                }
 
                 sp.Children.Add(MakeCard(card, new Thickness(10), null));
             }

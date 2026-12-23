@@ -23,8 +23,14 @@ Most coding-agent "memory" features are invisible, single-vendor prose scratchpa
   - **Lexical Salience Gate (`relevance_score`)**: Blocks single-stopword and generic-filler false positives (`no`, `PR`, `debug`, `fix`, `UI`) so unrelated rules never pollute context or inflate hit metrics.
   - **Noise Stop-Bleeding (`tool_traces`)**: Isolates routine `postToolUse` receipts in a lightweight trace table instead of polluting candidate memory, with `llr prune-noise --approve --vacuum` for instant storage compaction.
 - **Resilient Symbol Anchors & Portable `.noomesh` Cross-Machine Sharing (`llr bundle-*`)**
-  - Separates repo-relative source paths and declared symbols from machine-local checkout paths, packaging `Memos`, source-anchored `Claims` (+ immutable evidence blobs), `P/R/Q Solutions`, `L1 Themes`, and `acquisition_tokens` baselines into a single deterministic `.noomesh` archive with zero absolute-path or secret leakage.
-  - One-click **AirDrop** share on macOS (`NSSharingService(.sendViaAirDrop)`) or **Export to Explorer** on Windows, plus drag-and-drop `.noomesh` import directly in the desktop HUD: the receiving machine verifies `manifest.json` `SHA-256` digests, merges content-hash lineages (`NOOP` / `FAST_FORWARDED` / non-destructive `CONFLICT_PENDING`), re-attests anchors against its own local branch (`APPLICABLE` / `SOFT_DRIFT` / `BRANCH_MISMATCH`), and downgrades external-runner contracts until locally re-approved.
+  - Separates repo-relative source paths and declared symbols from machine-local checkout paths, packaging `Memos`, source-anchored `Claims` (+ immutable evidence blobs), `P/R/Q Solutions`, `L1 Themes`, workspace `Rulepacks`, and `acquisition_tokens` baselines into a single deterministic `.noomesh` archive with zero absolute-path or secret leakage.
+  - One-click **AirDrop** share on macOS (`NSSharingService(.sendViaAirDrop)`) or **Export to Explorer** on Windows, plus drag-and-drop `.noomesh` import directly in the desktop HUD: the receiving machine verifies `manifest.json` `SHA-256` digests, merges content-hash lineages (`NOOP` / `FAST_FORWARDED` / non-destructive `CONFLICT_PENDING`, resolvable via `llr bundle-resolve`), re-attests anchors against its own local branch (`APPLICABLE` / `SOFT_DRIFT` / `BRANCH_MISMATCH`), and downgrades external-runner contracts until locally re-approved.
+- **Workspace-Scoped Private Rulepacks & Deterministic Structural Diff Gates (`llr.rulepack.v1`)**
+  - Keep project-specific architecture rules, cross-platform porting invariants, and git-diff structural checks cleanly decoupled from the open-source engine in private workspace rulepacks (`llr rulepack-set / show / disable`), stored outside Git in SQLite and synced via `.noomesh` bundles.
+  - Runs 7 closed, deterministic zero-model check primitives (`single_gate_owner`, `composite_eligibility_bypass`, `state_reset_completeness`, `layer_purity_and_choke_point`, `pr_scope_and_stack_split`, `forbidden_pattern_in_added_lines`, `required_companion_pattern`) over git diffs (`local_learning_audit_diff`) plus a pre-edit porting gate (`local_learning_porting_plan`) that enforces black-box separation and target-precedent reading before editing production code.
+- **Language-Agnostic Active Workspace Auto-Discovery & Management**
+  - Automatically identifies project stacks (`Python`, `TypeScript`, `Node.js`, `Go`, `Rust`, `Swift`, `JVM`, `.NET`, `C/C++`, `Android`, `iOS`, or generic) and dynamically lights up real Git repositories you actively work on—triggering on file edits (`postToolUse`) or multi-turn sessions (`>= 2` turns) while filtering out temporary, cache, download, and already-covered monorepo paths.
+  - Manage workspaces directly inside the macOS Menu Bar or Windows System Tray HUD: drag-and-drop any repository folder to add immediately, or remove unwanted workspaces with two-step inline confirmation (`llr menubar-workspace-remove`, which cleans its runtime records without touching source files on disk and prevents automatic re-addition unless manually re-added later).
 - **Deterministic Offline Consolidation (`llr dream-pass` & Idle Auto-Dream)**
   - Audits symbol-anchor drift, repairs sharded `L1` theme links with optimistic CAS and bloat warnings, and surfaces sanitized `fail -> pass` debugging turnarounds—running with zero LLM calls via CLI, MCP (`local_learning_dream`), or automatically before the Host's 10-minute idle shutdown (`--auto-dream-source`).
   - Supports optional, pre-approved **workspace-scoped Dream collectors** (`llr dream-collector-register`, stored privately in `~/.local-learning-runtime/dream-collectors.json` outside Git): a workspace can attach its own zero-model external evidence collector during `APPLIED` dream passes while leaving unrelated workspaces and the core engine completely generic.
@@ -336,9 +342,17 @@ llr setup --client <vscode-copilot|copilot|codex|codex-hooks> --auto-dream-sourc
 llr setup <workspace> --root <path> --platform <android|ios|generic> --client <vscode-copilot|copilot|codex|codex-hooks> --auto-dream-source --approve
 llr register <workspace> --root <path> --platform <android|ios|generic> --authorize --auto-dream-source --approve
 llr register-alias --workspace <workspace> --root <monorepo_parent> --require-platform --approve
+llr menubar-workspace-add --root <path> --approve
+llr menubar-workspace-remove --workspace <workspace> --approve
 llr host-status
 llr doctor
 llr host-stop
+
+# Workspace-scoped private rulepacks & structural diff gates (llr.rulepack.v1)
+llr rulepack-set /private/path/rulepack.json --workspace <workspace> --expected-version 0 --approve
+llr rulepack-show --workspace <workspace>
+llr rulepack-disable --workspace <workspace> --id <rulepack_id> --approve
+llr audit-diff --cwd <path> --base-ref HEAD
 
 # Authoring & consolidating dual-layer doctrine
 llr anchor <workspace> <relative_file_path> --symbol "<symbol_declaration>"
@@ -357,6 +371,7 @@ llr bundle-export --workspace <workspace> --output ~/Desktop/team-doctrine.noome
 llr bundle-inspect ~/Downloads/team-doctrine.noomesh
 llr bundle-import ~/Downloads/team-doctrine.noomesh --workspace <workspace> --approve
 llr bundle-conflicts --workspace <workspace>
+llr bundle-resolve --workspace <workspace> --conflict-id <id> --resolution <keep-local|adopt-remote> --approve
 
 # macOS Liquid Glass Menu Bar HUD & offline HTML portal
 llr menubar-start --install-login-agent --approve
@@ -389,6 +404,8 @@ llr teams-network --auto-pause-private-ip --approve  # Restore default private-I
 | `local_learning_maintenance` | Inspect aging items, freshness windows, and observed reuse priorities. |
 | `local_learning_validators` / `local_learning_validate` | Discover and execute pre-authorized app/workspace validators with automatic evidence & claim publication. |
 | `local_learning_status` | Inspect task-run milestone capture and publication state. |
+| `local_learning_porting_plan` | Pre-edit gate for cross-platform alignment tasks: verifies black-box separation, read target precedents, and stack-split plans. |
+| `local_learning_audit_diff` | Run zero-model deterministic structural gates from workspace rulepacks over local git diffs before committing or opening a PR. |
 | `local_learning_ask_choice` | Dispatch an interactive Adaptive Card to Teams Workflows and await a mobile decision across Macs & IDEs. |
 
 ---
@@ -404,10 +421,10 @@ llr teams-network --auto-pause-private-ip --approve  # Restore default private-I
 
 ## Development & Verification
 
-Pure Python 3.9+ with zero third-party runtime dependencies:
+Pure Python 3.9+ with zero third-party runtime dependencies. CI runs on Ubuntu (Python 3.9 & 3.12) and Windows (`Tests` workflow) with strict `ResourceWarning` checks, plus native macOS Swift compilation and HUD tests (`macOS HUD & Tests` workflow) whenever macOS HUD or runtime files change:
 
 ```sh
-python3 -m unittest discover -s tests -v
+python3 -W error::ResourceWarning -m unittest discover -s tests -v
 python3 -m examples.demo
 python3 -m examples.agent_demo
 python3 -m examples.lifecycle_demo --output /tmp/noomesh-lifecycle

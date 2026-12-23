@@ -31,7 +31,7 @@ from .mcp import serve
 from .inbox import (claim_proactive_message, configure_inbox, inbox_status,
                     poll_proactive_inbox, register_live_session, set_session_display_title)
 from .menubar import (menubar_add_workspaces, menubar_hits_detail, menubar_item_detail,
-                      menubar_list, menubar_snapshot, open_live_portal,
+                      menubar_list, menubar_remove_workspace, menubar_snapshot, open_live_portal,
                       probe_menubar_running, start_menubar, stop_menubar, update_noomesh)
 from .memos import invalidate_memo, propose_memo
 from .investigation import ENDPOINTS, mark_time, record_time, sync_hook_investigation_time, time_report
@@ -451,6 +451,10 @@ def parser() -> argparse.ArgumentParser:
     mb_ws_add = commands.add_parser("menubar-workspace-add")
     mb_ws_add.add_argument("--root", type=Path, action="append", required=True)
     mb_ws_add.add_argument("--approve", action="store_true")
+    mb_ws_rm = commands.add_parser("menubar-workspace-remove")
+    mb_ws_rm.add_argument("--workspace", required=True)
+    mb_ws_rm.add_argument("--no-ignore-auto", action="store_true")
+    mb_ws_rm.add_argument("--approve", action="store_true")
     sess_title = commands.add_parser("session-title")
     sess_title.add_argument("--session", required=True)
     sess_title.add_argument("--title", required=True)
@@ -813,6 +817,9 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
         return open_live_portal(store, workspace=args.workspace, open_browser=not args.no_open)
     if args.command == "menubar-workspace-add":
         return menubar_add_workspaces(store, args.root, args.approve)
+    if args.command == "menubar-workspace-remove":
+        return menubar_remove_workspace(store, args.workspace, args.approve,
+                                        ignore_auto=not args.no_ignore_auto)
     if args.command == "session-title":
         return set_session_display_title(store, args.session, args.title)
     if args.command == "bundle-export":
@@ -991,7 +998,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                               "menubar-snapshot", "menubar-hits", "menubar-list", "menubar-item", "menubar-status",
                               "menubar-time", "time-start", "time-pause", "time-record",
                               "menubar-start", "menubar-stop", "menubar-update", "menubar-open-portal",
-                              "menubar-workspace-add", "session-title",
+                              "menubar-workspace-add", "menubar-workspace-remove", "session-title",
                               "bundle-export", "bundle-import", "bundle-conflicts", "bundle-resolve",
                               "rulepack-set", "rulepack-show", "rulepack-disable"):
             store = Store(args.home)

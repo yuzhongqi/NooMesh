@@ -9,7 +9,8 @@ from local_learning_runtime.inbox import register_live_session
 from local_learning_runtime.investigation import record_time, time_report
 from local_learning_runtime.learning import authorize, search
 from local_learning_runtime.menubar import (menubar_hits_detail, menubar_item_detail,
-                                            menubar_list, menubar_snapshot)
+                                            menubar_list, menubar_remove_workspace,
+                                            menubar_snapshot)
 from local_learning_runtime.memos import propose_memo
 from local_learning_runtime.solutions import execute_solution, propose_solution
 
@@ -188,6 +189,7 @@ class HudSchemaContractTests(unittest.TestCase):
             ("HitsTopItem", hits["top_items"][0]),
             ("HitsEventItem", hits["events"][0]),
             ("InvestigationReport", trep),
+            ("WorkspaceRemoveResponse", menubar_remove_workspace(self.store, "missing/generic", approve=True)),
         ]
         for struct_name, payload in checks:
             required = _extract_swift_required_fields(self.swift_src, struct_name)

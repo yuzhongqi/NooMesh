@@ -1503,6 +1503,103 @@ class MenuBarDashboardTests(unittest.TestCase):
         used = next(k for k in live["knowledge_used"] if k["subject"] == "custom-acq-memo")
         self.assertEqual(used["acquisition_tokens"], 18_500)
 
+    def test_detect_project_stack_identifies_common_ecosystems(self):
+        from local_learning_runtime.discovery import detect_project_stack
+
+        cases = [
+            ("pyrepo", {"pyproject.toml": "[project]\nname='x'\n"}, "generic", "Python"),
+            ("tsrepo", {"tsconfig.json": "{}", "package.json": "{}"}, "generic", "TypeScript"),
+            ("noderepo", {"package.json": "{}"}, "generic", "Node.js"),
+            ("rustrepo", {"Cargo.toml": "[package]\n"}, "generic", "Rust"),
+            ("gorepo", {"go.mod": "module example.com/x\n"}, "generic", "Go"),
+            ("swiftrepo", {"Package.swift": "// swift\n"}, "generic", "Swift"),
+            ("dotnetrepo", {"App.csproj": "<Project/>\n"}, "generic", ".NET"),
+            ("androidrepo", {}, "android", "Android"),
+            ("iosrepo", {}, "ios", "iOS"),
+            ("plainrepo", {"README.md": "# hi\n"}, "generic", "通用"),
+        ]
+        for dirname, files, plat, expected in cases:
+            d = self.root / dirname
+            d.mkdir(exist_ok=True)
+            for fname, content in files.items():
+                (d / fname).write_text(content, encoding="utf-8")
+            self.assertEqual(detect_project_stack(d, plat), expected, msg=dirname)
+
+    def test_auto_discover_rejects_temp_dirs_and_lights_up_active_git_repos(self):
+        from unittest.mock import patch
+        from local_learning_runtime.clients import hook
+        from local_learning_runtime.discovery import observe_active_repo
+        from local_learning_runtime.menubar import menubar_add_workspaces, menubar_remove_workspace
+
+        # 1. Temp directory git repos must be rejected by default anti-pollution guard.
+        py_repo = self.root / "my-python-tool"
+        (py_repo / ".git").mkdir(parents=True)
+        (py_repo / "pyproject.toml").write_text("[project]\nname='my-python-tool'\n", encoding="utf-8")
+        (py_repo / "app.py").write_text("print('hi')\n", encoding="utf-8")
+        self.assertIsNone(observe_active_repo(self.store, py_repo, signal="edit"))
+
+        with patch("local_learning_runtime.discovery._is_temp_or_ephemeral_dir", return_value=False):
+            # 2. Prompt signal requires >= 2 turns before lighting up.
+            hook(self.store, "copilot", "userPromptSubmitted", {
+                "cwd": str(py_repo), "sessionId": "s-py-1", "prompt": "check app.py",
+            })
+            self.assertEqual(self.store.db.execute("SELECT count(*) FROM workspaces WHERE root=?",
+                                                   (str(py_repo.resolve()),)).fetchone()[0], 0)
+
+            hook(self.store, "copilot", "userPromptSubmitted", {
+                "cwd": str(py_repo), "sessionId": "s-py-1", "prompt": "refactor app.py",
+            })
+            row = self.store.db.execute("SELECT id FROM workspaces WHERE root=?",
+                                        (str(py_repo.resolve()),)).fetchone()
+            self.assertIsNotNone(row)
+            ws_id = row["id"]
+            self.assertEqual(ws_id, "my-python-tool/generic")
+
+            snap = menubar_snapshot(self.store)
+            py_ws = next(w for w in snap["workspaces"] if w["id"] == ws_id)
+            self.assertEqual(py_ws["stack_label"], "Python")
+            self.assertTrue(py_ws["auto_discovered"])
+            self.assertTrue(py_ws["authorized"])
+
+            # 3. Cross-repo file edit from an already-registered workspace lights up the edited repo immediately.
+            go_repo = self.root / "go-service"
+            (go_repo / ".git").mkdir(parents=True)
+            (go_repo / "go.mod").write_text("module example.com/svc\n", encoding="utf-8")
+            go_main = go_repo / "main.go"
+            go_main.write_text("package main\n", encoding="utf-8")
+            hook(self.store, "copilot", "postToolUse", {
+                "cwd": str(py_repo),
+                "sessionId": "s-cross-edit",
+                "toolName": "edit",
+                "toolArgs": {"path": str(go_main)},
+                "toolResult": {"resultType": "success"},
+            })
+            snap2 = menubar_snapshot(self.store)
+            go_ws = next(w for w in snap2["workspaces"] if w["id"] == "go-service/generic")
+            self.assertEqual(go_ws["stack_label"], "Go")
+            self.assertTrue(go_ws["auto_discovered"])
+
+            # 4. Removing a workspace deletes its DB/policy records and blocks re-auto-discovery.
+            rm = menubar_remove_workspace(self.store, "go-service/generic", approve=True)
+            self.assertEqual(rm["status"], "REMOVED")
+            self.assertTrue(rm["ignored_for_auto_discovery"])
+            self.assertIsNone(self.store.db.execute("SELECT 1 FROM workspaces WHERE id=?",
+                                                    ("go-service/generic",)).fetchone())
+            # Source files on disk remain untouched.
+            self.assertTrue(go_main.is_file())
+            # Subsequent edit does NOT re-auto-add the dismissed workspace.
+            self.assertIsNone(observe_active_repo(self.store, go_main, signal="edit"))
+
+            # 5. Explicitly re-adding via HUD clears the ignore entry.
+            readd = menubar_add_workspaces(self.store, [go_repo], approve=True)
+            self.assertEqual(readd["status"], "ADDED")
+            self.assertIsNotNone(self.store.db.execute("SELECT 1 FROM workspaces WHERE id=?",
+                                                       ("go-service/generic",)).fetchone())
+
+            # 6. Removing an unknown workspace returns NOT_FOUND cleanly.
+            nf = menubar_remove_workspace(self.store, "missing/generic", approve=True)
+            self.assertEqual(nf["status"], "NOT_FOUND")
+
 
 if __name__ == "__main__":
     unittest.main()
