@@ -543,11 +543,16 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
             except ValueError:
                 pass
 
+    # VS Code sessions emit a 30s background heartbeat (90s cutoff); Codex sessions only
+    # touch live_sessions on turn hooks/notify, so keep recent Codex sessions visible for 4h.
     hb_cutoff_iso = (clock - timedelta(seconds=90)).isoformat()
+    codex_hb_cutoff_iso = (clock - timedelta(seconds=14400)).isoformat()
     live_rows = store.db.execute(
-        "SELECT * FROM live_sessions WHERE heartbeat_at >= ? "
+        "SELECT * FROM live_sessions "
+        "WHERE (client IN ('codex', 'codex-hooks') AND heartbeat_at >= ?) "
+        "   OR (client NOT IN ('codex', 'codex-hooks') AND heartbeat_at >= ?) "
         "ORDER BY CASE WHEN state='active' THEN 0 ELSE 1 END, updated_at DESC, session ASC LIMIT 20",
-        (hb_cutoff_iso,),
+        (codex_hb_cutoff_iso, hb_cutoff_iso),
     ).fetchall()
     live_ids = [row["session"] for row in live_rows]
 
@@ -622,7 +627,8 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
     userbot_views: Dict[str, Any] = {}
     for row in live_rows:
         hb = parsed(row["heartbeat_at"])
-        if not hb or (clock - hb).total_seconds() > 90:
+        max_hb_age = 14400 if row["client"] in ("codex", "codex-hooks") else 90
+        if not hb or (clock - hb).total_seconds() > max_hb_age:
             continue
         sid = row["session"]
         seen_sessions.add(sid)
