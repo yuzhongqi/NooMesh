@@ -1943,7 +1943,7 @@ def build_macos_menubar_app(home: Path, runtime_root: Optional[Path] = None) -> 
     try:
         completed = subprocess.run(
             cmd + ["-O", "-parse-as-library", str(src), "-o", str(tmp_binary)],
-            capture_output=True, text=True, timeout=90,
+            capture_output=True, text=True, timeout=240,
         )
         require(completed.returncode == 0,
                 "Failed to compile macOS menu bar app: " + (completed.stderr or completed.stdout)[:500])
