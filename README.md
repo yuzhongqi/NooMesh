@@ -8,7 +8,7 @@ A long debugging session can leave behind a short, useful lesson. When you retur
 
 NooMesh runs on macOS, Windows 10/11 and Linux with no third-party runtime dependencies. A single versioned record serves two readers.
 
-- **Developers** can browse a day or week of lessons, see how someone reached a conclusion, compare related experiences and correct a record from the CLI. The macOS menu bar and Windows tray can copy a review request for your agent.
+- **Developers** can browse a day or week of lessons, see how someone reached a conclusion, compare related experiences and correct a record from the CLI. The macOS menu bar and Windows tray accept local feedback. Mark a lesson for correction to pause its automatic reuse. [See how to rate a lesson and draft one from work](docs/shared-learning.md#complete-the-learning-loop).
 - **Agents** can look up a rule, its scope and its source. An explanation carries the author's assessment of whether it was observed or inferred. Only a separate check can establish a task outcome.
 
 Try the [offline reading list](docs/shared-learning.md#try-it) with two synthetic lessons, without changing your personal history.
@@ -363,6 +363,8 @@ llr audit-diff --cwd <path> --base-ref HEAD
 llr anchor <workspace> <relative_file_path> --symbol "<symbol_declaration>"
 llr memo-propose /private/path/memo.json --expected-version 0 --approve
 llr learning-digest --workspace <workspace> --days 7
+llr lesson-draft --workspace <workspace> --claim <claim-id>
+llr memo-feedback <id> --workspace <workspace> --expected-version <version> --rating helpful --approve
 llr memo-revise <id> --workspace <workspace> --expected-version <version> --why "<corrected explanation>" --basis inferred --approve
 llr solution-propose /private/path/solution.json --expected-version 0 --approve
 llr dream-pass --workspace <workspace> --apply --approve
@@ -407,6 +409,7 @@ llr teams-network --auto-pause-private-ip --approve  # Restore default private-I
 | `local_experience_context` | Progressive `L0 / L1 / L2 / L3` memory packets with pinned knowledge revisions and byte-bounded pagination. |
 | `local_experience_route` | Deterministic check whether an approved `P/R/Q` contract covers the exact request and parameter enum. |
 | `local_experience_execute` | Execute a verified `P/R/Q` contract locally (`model_calls = 0`) with full pre/postcondition proof recording. |
+| `local_learning_draft` | Prepare a read-only lesson draft from a local verified observation and list missing fields. |
 | `local_learning_digest` | Read local lessons and recorded checks from the past day or week, with separate counts and bounded pages. |
 | `local_learning_dream` | Read-only offline consolidation report (symbol-anchor drift, theme link/bloat checks, `fail -> pass` episodes). |
 | `local_learning_maintenance` | Inspect aging items, freshness windows, and observed reuse priorities. |

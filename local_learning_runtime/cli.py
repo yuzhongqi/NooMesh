@@ -47,6 +47,7 @@ from .missions import create_mission, mission_status, control, tick
 from .porting import submit_porting_plan
 from .preferences import save_preference
 from .reflection import learning_digest
+from .feedback import RATINGS, record_feedback
 from .rulepacks import (disable_rulepack, list_rulepacks, load_effective_rulepack,
                         set_rulepack)
 from .structural_gates import audit_diff
@@ -229,6 +230,18 @@ def parser() -> argparse.ArgumentParser:
     theme.add_argument("--expected-version", type=int)
     theme.add_argument("--strict-links", action="store_true")
     theme.add_argument("--approve", action="store_true")
+    draft = commands.add_parser("lesson-draft", help="Prepare a private Memo draft without publication")
+    draft.add_argument("--workspace", required=True)
+    source = draft.add_mutually_exclusive_group(required=True)
+    source.add_argument("--claim", help="ID of a published local runtime observation")
+    source.add_argument("--review", help="Workspace-relative path to a summarized review JSON file")
+    draft.add_argument("--output", type=Path, help="Write only the draft Memo to a new file outside Git")
+    feedback = commands.add_parser("memo-feedback", help="Rate the version of a lesson you read locally")
+    feedback.add_argument("memo")
+    feedback.add_argument("--workspace", required=True)
+    feedback.add_argument("--expected-version", type=int, required=True)
+    feedback.add_argument("--rating", choices=RATINGS, required=True)
+    feedback.add_argument("--approve", action="store_true")
     revise = commands.add_parser("memo-revise", help="Correct a lesson or enrich an existing memo")
     revise.add_argument("memo")
     revise.add_argument("--workspace", required=True)
@@ -661,6 +674,25 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
     if args.command == "define-theme":
         return define_theme(store, args.workspace, read_json(args.spec), args.approve,
                             args.expected_version, args.strict_links)
+    if args.command == "lesson-draft":
+        from .core import require_private_location
+        from .drafts import draft_from_claim, draft_from_review
+        if args.claim is not None:
+            preview = draft_from_claim(store, args.workspace, args.claim)
+        else:
+            root = Path(store.workspace(args.workspace)["root"])
+            require(".." not in Path(args.review).parts, "Use a workspace-relative review path")
+            review_path = workspace_file(root, args.review)
+            preview = draft_from_review(store, args.workspace, read_json(str(review_path)))
+        if args.output is not None:
+            output = args.output.expanduser().absolute()
+            require_private_location(output)
+            with open(output, "x", encoding="utf-8", opener=lambda path, flags: os.open(path, flags, 0o600)) as handle:
+                json.dump(preview["memo"], handle, indent=2, ensure_ascii=False)
+            preview["output"] = str(output)
+        return preview
+    if args.command == "memo-feedback":
+        return record_feedback(store, args.workspace, args.memo, args.expected_version, args.rating, args.approve)
     if args.command == "memo-revise":
         edits = {key: getattr(args, key) for key in ("title", "when", "rule", "trap", "summary",
                                                      "why", "transfer", "basis") if getattr(args, key) is not None}
@@ -1025,7 +1057,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     store.close()
         elif args.command in ("workspace-candidates", "teams-network",
                               "menubar-snapshot", "menubar-hits", "menubar-list", "menubar-item", "menubar-status",
-                              "learning-digest",
+                              "learning-digest", "memo-feedback", "lesson-draft",
                               "menubar-time", "time-start", "time-pause", "time-record",
                               "menubar-start", "menubar-stop", "menubar-update", "menubar-open-portal",
                               "session-title",

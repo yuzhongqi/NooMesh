@@ -218,6 +218,7 @@ def human_reason(reason: str) -> str:
     labels = {
         "Maximum evidence age exceeded; retrieval does not renew verification": "验证证据已超过有效期；多次查看不会延长有效期。",
         "Scheduled evidence review is due": "已到建议复验时间。",
+        "Reader requested a correction to this memo version": "读者已标记需修正，当前版本暂停自动复用。",
         "Frequently used knowledge has aging evidence": "这条经验经常被选用，但验证已较旧，应优先复验。",
         "Long inactive; consider archiving, not deleting evidence": "长期未使用，可考虑归档；不会因此删除证据或认定结论错误。",
         "Current source, dependency or runner condition changed": "源码、依赖或验证器条件发生变化。",
@@ -239,6 +240,25 @@ def legacy_card(item: Dict[str, Any]) -> str:
             + escaped(status.get(node.get("status"), "原状态：" + str(node.get("status", "未知"))))
             + '</p><div class="callout">可用于寻找线索，不能据此声明当前 app 已验证通过。'
             + "需要按原条件复验后才能发布。</div>" + technical_details(item) + "</article>")
+
+
+def _weekly_review(review: Dict[str, Any]) -> str:
+    feedback, runs = review["feedback"], review["solution_runs"]
+    parts = []
+    if any(feedback.values()):
+        parts.append(f'<p><strong>阅读反馈</strong> · 有帮助 {feedback["helpful"]} · 不适用 '
+                     f'{feedback["not_applicable"]} · 需修正 {feedback["needs_correction"]}</p>')
+    if any(runs.values()):
+        parts.append(f'<p><strong>本地流程执行</strong> · 有证据的复用 {runs["verified"]} · '
+                     f'失败 {runs["failed"]} · 证据不足 {runs["unverified"]} · 试运行 {runs["trials"]}</p>')
+    if review["recovery_candidates"]:
+        parts.append("<h3>值得复盘的重复现象</h3>")
+        for item in review["recovery_candidates"]:
+            parts.append(f'<p>{escaped(item["title"])}（{item["task_count"]} 个任务）</p>')
+        parts.append('<p class="muted">仅根据工具返回状态整理，原因与任务结果待核实。</p>')
+    if not parts:
+        return ""
+    return '<div class="callout"><strong>近 7 天的学习与复用</strong>' + "".join(parts) + '</div>'
 
 
 def export_portal(store: Store, workspace: str, output: Path) -> Dict[str, Any]:
@@ -346,23 +366,28 @@ def export_portal(store: Store, workspace: str, output: Path) -> Dict[str, Any]:
     sections.insert(0, '<section id="solutions"><h2>可复用解决流程</h2>'
                     + ("".join(solution_cards) or "<p>尚无完整解决 memo；验证观察不会自动升级为解决流程。</p>")
                     + "</section>")
-    if data.get("memos") or data.get("claims"):
+    from .reflection import learning_digest, reflection_groups
+    digest = learning_digest(store, workspace, days=7)
+    data["learning_review"] = digest["review"]
+    weekly = _weekly_review(digest["review"])
+    if data.get("memos") or data.get("claims") or weekly:
         from .memos import lesson_sections
-        from .reflection import learning_digest, reflection_groups
 
         def lesson_link(subject, title, kind="memo"):
             return '<a href="#' + kind + '-' + escaped(subject) + '">' + escaped(title) + '</a>'
 
-        digest = learning_digest(store, workspace, days=7)
         reading = []
         for item in digest["items"]:
             label = {"new": "新增", "revised": "修订", "observation": "实测记录，待提炼"}[item["change"]]
+            if item.get("needs_correction"):
+                label += " · 已暂停，待纠正"
             if item["basis"] == "inferred":
                 label += " · 推断待验证"
             reading.append('<li><span class="muted">' + label + '</span> '
                            + lesson_link(item["subject"], item["title"], item["kind"]) + '</li>')
-        groups = reflection_groups(item["body"] for item in data["memos"] if item["lifecycle"] == "active")
-        if reading or groups:
+        groups = reflection_groups(item["body"] for item in data["memos"]
+                                   if item["lifecycle"] == "active" and item["local_integrity"]["status"] != "BLOCKED")
+        if reading or groups or weekly:
             recent = ("<h3>近 7 天新增和修订</h3><ul>" + "".join(reading) + "</ul>") if reading else ""
             related = "".join('<p><strong>' + escaped(group["tag"]) + '</strong> · '
                               + " / ".join(lesson_link(m["id"], m["title"]) for m in group["examples"]) + '</p>'
@@ -371,7 +396,7 @@ def export_portal(store: Store, workspace: str, output: Path) -> Dict[str, Any]:
                               for group in groups)
             if related:
                 related = "<h3>同一主题下，哪些经验可以互相借鉴？</h3><p>共同标签只供对照，请逐条核对适用条件。</p>" + related
-            sections.insert(0, '<section id="learning"><h2>学习回顾</h2>' + recent + related + '</section>')
+            sections.insert(0, '<section id="learning"><h2>学习回顾</h2>' + weekly + recent + related + '</section>')
         memo_cards = []
         for memo_item in data["memos"]:
             spec = memo_item["body"]

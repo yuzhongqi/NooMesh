@@ -6,7 +6,8 @@ from pathlib import Path
 
 from local_learning_runtime.core import Store, file_digest
 from local_learning_runtime.knowledge import export_portal
-from local_learning_runtime.learning import authorize
+from local_learning_runtime.feedback import record_feedback
+from local_learning_runtime.learning import authorize, begin_task, record_tool_trace
 from local_learning_runtime.memos import propose_memo, revise_memo
 from local_learning_runtime.reflection import learning_digest
 
@@ -49,7 +50,14 @@ def main():
                 "title": "切换账号时应重新读取当前用户的语言设置",
                 "why": "示例代码在启动时读取语言偏好。账号切换后的实际行为还需要单独验证。",
             }, True)
+            record_feedback(store, workspace, "language", 2, "helpful", True)
+            for task in ("language", "theme"):
+                run = begin_task(store, workspace, "example", task, "Synthetic check")
+                record_tool_trace(store, workspace, run, "run_tests", "failure", 1)
+                record_tool_trace(store, workspace, run, "run_tests", "success", 2)
             digest = learning_digest(store, workspace)
+            assert digest["review"]["feedback"]["helpful"] == 1
+            assert digest["review"]["recovery_candidates"][0]["task_count"] == 2
             assert digest["counts"] == {"new": 1, "revised": 1}
             for item in digest["items"]:
                 print(item["change"], item["title"])

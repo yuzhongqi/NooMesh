@@ -334,7 +334,12 @@ struct KnowledgeReadingGuide: Decodable {
     let steps: [String]
     let guide, supporting: [KnowledgeDetailSection]
     let ask: String?
+    let feedback: String?
     let related_claims: [RelatedEvidence]
+}
+
+private struct MemoFeedbackReceipt: Decodable {
+    let status, rating: String
 }
 
 struct SelectedKnowledgeRef: Equatable {
@@ -736,6 +741,9 @@ final class DashboardViewModel: ObservableObject {
     private var timer: Timer?
     private var fetchInFlight = false
     private var detailCache: [String: KnowledgeItemDetail] = [:]
+    // Reopening a memo while its rating is saving must read after the write.
+    private let detailQueue = DispatchQueue(label: "com.noomesh.menubar.detail", qos: .userInitiated)
+    private var detailRequest = UUID()
     private var pinnedSessionOrder: [String] = []
 
     var isShowingDetail: Bool {
@@ -1151,7 +1159,10 @@ final class DashboardViewModel: ObservableObject {
         }
     }
 
-    func openKnowledgeDetail(kind: String, subject: String, workspace: String?, fallbackTitle: String) {
+    func openKnowledgeDetail(kind: String, subject: String, workspace: String?, fallbackTitle: String,
+                             feedback: (rating: String, version: Int)? = nil) {
+        let request = UUID()
+        detailRequest = request
         let cleanWS = (workspace?.isEmpty == false) ? workspace : nil
         let ref = SelectedKnowledgeRef(
             kind: kind,
@@ -1160,7 +1171,7 @@ final class DashboardViewModel: ObservableObject {
             fallbackTitle: fallbackTitle
         )
         detailError = nil
-        if let cached = detailCache[ref.cacheKey] {
+        if kind != "memo", let cached = detailCache[ref.cacheKey] {
             selectedDetail = cached
             isLoadingDetail = false
         } else {
@@ -1171,7 +1182,17 @@ final class DashboardViewModel: ObservableObject {
             selectedRef = ref
         }
         let localCLI = cli
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        detailQueue.async { [weak self] in
+            if let feedback = feedback, kind == "memo", let ws = cleanWS {
+                let result = localCLI.executeJSON(["memo-feedback", subject, "--workspace", ws,
+                                                   "--expected-version", String(feedback.version),
+                                                   "--rating", feedback.rating, "--approve"])
+                let receipt = result.flatMap { try? JSONDecoder().decode(MemoFeedbackReceipt.self, from: $0) }
+                let saved = receipt?.status == "RECORDED" && receipt?.rating == feedback.rating
+                DispatchQueue.main.async {
+                    self?.showTemporaryToast(saved ? "反馈已保存到本机" : "反馈未保存，请核对最新版本后重试")
+                }
+            }
             var args = ["menubar-item", "--kind", kind, "--subject", subject]
             if let ws = cleanWS {
                 args += ["--workspace", ws]
@@ -1184,10 +1205,11 @@ final class DashboardViewModel: ObservableObject {
                 decoded = nil
             }
             DispatchQueue.main.async {
-                guard let self = self, self.selectedRef == ref else { return }
+                guard let self = self, self.detailRequest == request, self.selectedRef == ref else { return }
                 self.isLoadingDetail = false
-                if let decoded = decoded {
-                    self.detailCache[ref.cacheKey] = decoded
+                if let decoded = decoded, decoded.kind == kind, decoded.id == subject,
+                   cleanWS == nil || cleanWS == decoded.workspace {
+                    if kind != "memo" { self.detailCache[ref.cacheKey] = decoded }
                     self.selectedDetail = decoded
                 } else if self.selectedDetail == nil {
                     self.detailError = "未能读取该条本地知识的完整内容"
@@ -2902,6 +2924,33 @@ struct KnowledgeDetailView: View {
         }
     }
 
+    private func feedbackControls(_ detail: KnowledgeItemDetail, current: String) -> some View {
+        let choices = [(key: "helpful", label: "有帮助"), (key: "not_applicable", label: "不适用"),
+                       (key: "needs_correction", label: "需修正")]
+        return VStack(alignment: .leading, spacing: 5) {
+            Text("反馈仅存本机。「需修正」会暂停复用，保留原文。")
+                .font(.caption).foregroundColor(GlassPalette.secondaryLabel)
+            HStack(spacing: 7) {
+                ForEach(choices, id: \.key) { option in
+                    let selected = current == option.key
+                    Button {
+                        guard !selected else { return }
+                        vm.openKnowledgeDetail(kind: "memo", subject: detail.id, workspace: detail.workspace,
+                                               fallbackTitle: detail.title, feedback: (option.key, detail.version))
+                    } label: {
+                        HStack(spacing: 3) {
+                            if selected { Image(systemName: "checkmark") }
+                            Text(option.label)
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(selected ? Color.accentColor : Color.secondary)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+        }
+    }
+
     private func overviewCard(_ detail: KnowledgeItemDetail) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(detail.reading.title)
@@ -2925,6 +2974,10 @@ struct KnowledgeDetailView: View {
                 .font(.caption)
                 .foregroundColor(GlassPalette.secondaryLabel)
                 .fixedSize(horizontal: false, vertical: true)
+            if detail.kind == "memo", detail.lifecycle == "active",
+               let feedback = detail.reading.feedback, !feedback.isEmpty {
+                feedbackControls(detail, current: feedback)
+            }
         }
         .padding(12)
         .liquidDroplet(cornerRadius: 16, emphasized: true, activeRim: true, interactiveHover: false)
