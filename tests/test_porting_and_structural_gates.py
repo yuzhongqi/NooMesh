@@ -563,6 +563,89 @@ class PortingAndStructuralGatesTests(unittest.TestCase):
         self.assertIn("structural_audit", sub_json)
         self.assertEqual(sub_json["structural_audit"]["verdict"], "FAIL")
 
+    def test_6_porting_repo_boundary_and_precision_vs_recall(self):
+        from local_learning_runtime.porting import infer_porting_intent, is_foreign_reference_source
+
+        # Precision: meta-tooling prompts, casual web mentions, and pure conceptual questions do NOT trigger porting.
+        for non_porting in (
+            "解释一下 NooMesh rulepack 怎么处理 ios 和 android",
+            "review 我们现在的 noomesh repo 里的 ios 和 android 适配",
+            "查一下 web 文档里的配置项说明",
+            "iOS 和 Android 在权限模型上有什么区别？",
+        ):
+            info = infer_porting_intent(non_porting, sticky_platform="android", registered_platforms=["android"])
+            self.assertFalse(info["is_porting"], f"False positive porting trigger for: {non_porting}")
+
+        # Recall: real Chinese and English porting prompts still trigger accurately.
+        for real_porting, expected_ref in (
+            ("对齐 iOS PR 10042 业务逻辑，保持 Android 架构", ["ios"]),
+            ("Port the quota banner from iOS to Android", ["ios"]),
+            ("参考 web 端对齐实现 Android 逻辑", ["web"]),
+        ):
+            info = infer_porting_intent(real_porting, sticky_platform="android", registered_platforms=["android"])
+            self.assertTrue(info["is_porting"], f"Missed real porting prompt: {real_porting}")
+            self.assertEqual(info["target_platform"], "android")
+            self.assertEqual(info["reference_platforms"], expected_ref)
+
+        # Repo boundary: reading a .swift file in a DIFFERENT repository must NOT trigger DIRECT_FOREIGN_SOURCE_READ!
+        other_repo = self.root / "unrelated_tool"
+        other_repo.mkdir()
+        other_swift = other_repo / "MenuBar.swift"
+        other_swift.write_text("struct MenuBar {}\n", encoding="utf-8")
+
+        sid = "cross-repo-boundary-session"
+        hook(
+            self.store,
+            "copilot",
+            "userPromptSubmitted",
+            {
+                "sessionId": sid,
+                "cwd": str(self.mono),
+                "prompt": "对齐 iOS PR 10042 业务逻辑，保持 Android 架构",
+                "timestamp": 1,
+            },
+        )
+        other_read = hook(
+            self.store,
+            "copilot",
+            "postToolUse",
+            {
+                "sessionId": sid,
+                "cwd": str(self.mono),
+                "timestamp": 2,
+                "toolName": "view",
+                "toolArgs": {"path": str(other_swift)},
+                "toolResult": {"resultType": "success", "textResultForLlm": "struct MenuBar"},
+            },
+        )
+        self.assertNotIn("DIRECT_FOREIGN_SOURCE_READ", json.dumps(other_read))
+
+        # Meanwhile, an in-repo iOS .swift file STILL triggers DIRECT_FOREIGN_SOURCE_READ.
+        in_repo_swift = self.mono / "demo-sdk" / "ios" / "Chat" / "BillingState.swift"
+        in_repo_read = hook(
+            self.store,
+            "copilot",
+            "postToolUse",
+            {
+                "sessionId": sid,
+                "cwd": str(self.mono),
+                "timestamp": 3,
+                "toolName": "view",
+                "toolArgs": {"path": str(in_repo_swift)},
+                "toolResult": {"resultType": "success", "textResultForLlm": "struct BillingState"},
+            },
+        )
+        self.assertIn("DIRECT_FOREIGN_SOURCE_READ", in_repo_read["additionalContext"])
+
+        # Windows drive-letter repo boundary check (case-insensitive, cross-drive rejected)
+        win_roots = [Path("C:/src/monorepo")]
+        self.assertTrue(is_foreign_reference_source(
+            r"c:\src\monorepo\ios\Chat\Foo.swift", "android", ["ios"], repo_roots=win_roots,
+        ))
+        self.assertFalse(is_foreign_reference_source(
+            r"D:\other\Tool\MenuBar.swift", "android", ["ios"], repo_roots=win_roots,
+        ))
+
 
 if __name__ == "__main__":
     unittest.main()

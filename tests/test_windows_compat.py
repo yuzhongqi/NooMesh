@@ -143,6 +143,14 @@ class WindowsCompatTests(unittest.TestCase):
         self.assertTrue(exe.name.startswith("NooMeshTray-"))
         self.assertTrue(exe.name.endswith(".exe"))
 
+    def test_windows_tray_duration_formatter_uses_64bit_long(self):
+        src = Path(__file__).resolve().parents[1] / "adapters" / "windows_tray" / "NooMeshTray.cs"
+        text = src.read_text(encoding="utf-8")
+        self.assertIn("public static long Long(", text)
+        self.assertIn("private static string FormatDurationMs(long ms)", text)
+        self.assertIn('JsonHelpers.Long(rec, "net_ms", 0)', text)
+        self.assertIn('JsonHelpers.Long(rec, "active_ms", 0)', text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1358,6 +1358,20 @@ class MenuBarDashboardTests(unittest.TestCase):
         finally:
             fresh_store.close()
 
+    def test_menubar_snapshot_surfaces_noop_auto_dream_pass_timestamp(self):
+        from local_learning_runtime.core import canonical, now
+
+        ts = now()
+        with self.store.transaction():
+            self.store.db.execute(
+                "INSERT INTO client_receipts VALUES (?,?,?,?,?,?,?)",
+                ("r-autodream-noop", "host-idle", "host-idle", "autoDreamPass",
+                 "sample/android", canonical({"reanchored": 0, "theme_repairs": 0}), ts),
+            )
+        snap = menubar_snapshot(self.store)
+        self.assertEqual(snap["host"]["last_dream_at"], ts)
+        self.assertNotEqual(snap["host"]["last_dream_ago"], "尚无记录")
+
 
 if __name__ == "__main__":
     unittest.main()

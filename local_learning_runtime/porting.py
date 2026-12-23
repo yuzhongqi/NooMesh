@@ -2,6 +2,7 @@
 
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -15,17 +16,17 @@ _WEB_RE = re.compile(r"(?<![a-z0-9_])web(?![a-z0-9_])|网页端|web\s*端", re.I
 
 _REF_CUE_Patterns = {
     "ios": re.compile(
-        r"(?:看|参考|对比|对照|对齐|移植|复刻|借鉴|port\s+from|align\s+with|match|compare\s+with)"
+        r"(?:看|参考|对比|对照|对齐|移植|复刻|借鉴|port\b[^.\n]{0,30}?\bfrom|align\s+with|match|compare\s+with)"
         r"[^。\n]{0,36}?(?:ios|苹果)",
         re.I,
     ),
     "web": re.compile(
-        r"(?:看|参考|对比|对照|对齐|移植|复刻|借鉴|port\s+from|align\s+with|match|compare\s+with)"
+        r"(?:看|参考|对比|对照|对齐|移植|复刻|借鉴|port\b[^.\n]{0,30}?\bfrom|align\s+with|match|compare\s+with)"
         r"[^。\n]{0,36}?(?:web|网页)",
         re.I,
     ),
     "android": re.compile(
-        r"(?:看|参考|对比|对照|对齐|移植|复刻|借鉴|port\s+from|align\s+with|match|compare\s+with)"
+        r"(?:看|参考|对比|对照|对齐|移植|复刻|借鉴|port\b[^.\n]{0,30}?\bfrom|align\s+with|match|compare\s+with)"
         r"[^。\n]{0,36}?(?:android|安卓)",
         re.I,
     ),
@@ -35,16 +36,22 @@ _TARGET_CUE_PATTERNS = {
     "android": re.compile(
         r"(?:android|安卓)\s*(?:这边|端|侧|上|实现|架构|代码|对齐|需要|还需)"
         r"|(?:保持|符合|按照|采用)\s*(?:android|安卓)"
-        r"|(?:implement|replicate|port|land)[^.\n]{0,30}?\bon\s+android\b",
+        r"|(?:implement|replicate|port|land)[^.\n]{0,40}?\b(?:on|to)\s+android\b",
         re.I,
     ),
     "ios": re.compile(
         r"(?:ios|苹果)\s*(?:这边|端|侧|上|实现|架构|代码)"
         r"|(?:保持|符合|按照|采用)\s*(?:ios|苹果)"
-        r"|(?:implement|replicate|port|land)[^.\n]{0,30}?\bon\s+ios\b",
+        r"|(?:implement|replicate|port|land)[^.\n]{0,40}?\b(?:on|to)\s+ios\b",
         re.I,
     ),
 }
+
+_META_TOOLING_RE = re.compile(
+    r"\b(?:noomesh|rulepack|rulepacks|local_learning(?:_[a-z_]+)?|llr\.[a-z0-9_.]+)\b",
+    re.I,
+)
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:/")
 
 _BASE_FOREIGN_LEAK_RE = re.compile(r"\.swift\b|\.tsx\b|\.jsx\b", re.I)
 
@@ -79,6 +86,14 @@ def infer_porting_intent(
             "reference_platforms": [],
         }
 
+    # Meta/tooling discussions about NooMesh or rulepacks themselves are never porting tasks.
+    if _META_TOOLING_RE.search(query):
+        return {
+            "is_porting": False,
+            "target_platform": sticky_platform,
+            "reference_platforms": [],
+        }
+
     mentioned = set()
     if _ANDROID_RE.search(query):
         mentioned.add("android")
@@ -102,6 +117,8 @@ def infer_porting_intent(
     if len(mentioned) == 1:
         only = next(iter(mentioned))
         if only == "web":
+            if "web" not in ref_hits:
+                return {"is_porting": False, "target_platform": sticky_platform, "reference_platforms": []}
             target = sticky_platform or (next(iter(reg_mobile)) if len(reg_mobile) == 1 else None)
             if target in ("android", "ios"):
                 return {
@@ -131,6 +148,13 @@ def infer_porting_intent(
         }
 
     # Multiple platforms mentioned (e.g. iOS + Android, Web + Android, Web + iOS + Android).
+    # Require at least one explicit porting/target/reference cue so casual conceptual comparisons do not trigger.
+    if not ref_hits and not target_hits:
+        return {
+            "is_porting": False,
+            "target_platform": sticky_platform if sticky_platform in ("android", "ios") else None,
+            "reference_platforms": [],
+        }
     candidate_targets: List[str] = []
     for plat in ("android", "ios"):
         if plat in target_hits and plat not in ref_hits:
@@ -267,13 +291,65 @@ def _has_foreign_leak(text: str, porting_cfg: Optional[Dict[str, Any]] = None) -
     return False
 
 
+def _is_absolute_track_path(norm: str) -> bool:
+    return norm.startswith("/") or bool(_WINDOWS_DRIVE_RE.match(norm))
+
+
+def _resolve_native_path_variants(raw_norm: str) -> List[str]:
+    variants = [raw_norm]
+    is_win_drive = bool(_WINDOWS_DRIVE_RE.match(raw_norm))
+    is_native = is_win_drive if sys.platform == "win32" else (raw_norm.startswith("/") and not is_win_drive)
+    if not is_native:
+        return variants
+    try:
+        p = Path(raw_norm)
+        resolved = normalize_track_path(str(p.resolve()))
+        if resolved not in variants:
+            variants.append(resolved)
+        # Also resolve the deepest existing ancestor so Windows 8.3 short paths (e.g. RUNNER~1)
+        # and macOS /var symlinks normalize reliably even when the leaf file does not exist yet.
+        tail: List[str] = []
+        cur = p
+        while not cur.exists() and cur.parent != cur:
+            tail.append(cur.name)
+            cur = cur.parent
+        if cur.exists():
+            anc = cur.resolve()
+            rebuilt = anc.joinpath(*reversed(tail)) if tail else anc
+            rebuilt_norm = normalize_track_path(str(rebuilt))
+            if rebuilt_norm not in variants:
+                variants.append(rebuilt_norm)
+    except OSError:
+        pass
+    return variants
+
+
+def _path_within_repo_roots(raw_norm: str, repo_roots: Sequence[Path]) -> bool:
+    """Return True if an absolute path falls within any root (handling POSIX symlinks and Windows 8.3/drives)."""
+    if not _is_absolute_track_path(raw_norm):
+        return True
+    cand_lower = [c.lower() for c in _resolve_native_path_variants(raw_norm)]
+    for root in repo_roots:
+        root_variants = _resolve_native_path_variants(normalize_track_path(str(root)))
+        for rv in root_variants:
+            rv_low = rv.lower()
+            for cl in cand_lower:
+                if cl == rv_low or cl.startswith(rv_low + "/"):
+                    return True
+    return False
+
+
 def is_foreign_reference_source(
     path: str,
     target_platform: str,
     reference_platforms: Sequence[str],
     porting_cfg: Optional[Dict[str, Any]] = None,
+    repo_roots: Optional[Sequence[Path]] = None,
 ) -> bool:
-    norm = normalize_track_path(path).lower()
+    raw_norm = normalize_track_path(path)
+    if repo_roots is not None and not _path_within_repo_roots(raw_norm, repo_roots):
+        return False
+    norm = raw_norm.lower()
     refs = set(reference_platforms)
     extra_prefixes = (porting_cfg or {}).get("foreign_path_prefixes") or {}
     if target_platform == "android":

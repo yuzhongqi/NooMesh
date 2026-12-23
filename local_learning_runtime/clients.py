@@ -560,9 +560,19 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
             porting_cfg = load_effective_rulepack(store, workspace)["porting"]
             gate_term = porting_cfg.get("prerequisite_gate_term", "ChangeGate")
             target_label = "Android" if target_plat == "android" else ("iOS" if target_plat == "ios" else "target-platform")
+            repo_bounds: List[Path] = list(scope_roots)
+            for sr in scope_roots:
+                gt = _git_toplevel(sr)
+                if gt is not None and gt not in repo_bounds:
+                    repo_bounds.append(gt)
+            cwd_git = _git_toplevel(Path(cwd))
+            if cwd_git is not None and cwd_git not in repo_bounds:
+                repo_bounds.append(cwd_git)
             foreign_reads = [
                 p for p in touched_paths
-                if tool_name in READ_TOOLS and is_foreign_reference_source(p, target_plat, prefs, porting_cfg)
+                if tool_name in READ_TOOLS and is_foreign_reference_source(
+                    p, target_plat, prefs, porting_cfg, repo_roots=repo_bounds,
+                )
             ]
             prod_edits = [
                 p for p in touched_paths
@@ -1107,12 +1117,16 @@ def doctor(store: Store) -> Dict[str, Any]:
         receipts.append(item)
     policy_path = store.home / "automation.json"
     policy = json.loads(policy_path.read_text()) if policy_path.is_file() else {}
+    ide_clients = ("copilot", "codex", "codex-hooks", "vscode-local")
+    placeholders = ",".join("?" for _ in ide_clients)
     mounted_row = store.db.execute(
-        "SELECT 1 FROM client_receipts WHERE client != 'host-idle' AND event != 'autoDreamPass' LIMIT 1"
+        f"SELECT 1 FROM client_receipts WHERE client IN ({placeholders}) LIMIT 1",
+        ide_clients,
     ).fetchone()
     if mounted_row is None:
         mounted_row = store.db.execute(
-            "SELECT 1 FROM live_sessions WHERE client != 'host-idle' LIMIT 1"
+            f"SELECT 1 FROM live_sessions WHERE client IN ({placeholders}) LIMIT 1",
+            ide_clients,
         ).fetchone()
     client_mounted = mounted_row is not None
     client_mount_hint = (

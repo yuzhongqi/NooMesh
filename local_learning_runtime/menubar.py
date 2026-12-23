@@ -798,7 +798,7 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
     notify_enabled = bool(notify_configured and not teams_paused_private_ip)
 
     dream_receipt = store.db.execute(
-        "SELECT max(created_at) FROM client_receipts WHERE event='autoDream'"
+        "SELECT max(created_at) FROM client_receipts WHERE event IN ('autoDreamPass', 'autoDream')"
     ).fetchone()
     dream_event = store.db.execute(
         "SELECT max(occurred_at) FROM memory_events WHERE session='dream-pass'"
