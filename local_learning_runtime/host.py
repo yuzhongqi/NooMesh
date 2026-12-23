@@ -194,7 +194,9 @@ class AgentServer(_BaseAgentServer):
         self.last_used = time.monotonic()
         self.last_inbox_poll = 0.0
         self.stopping = threading.Event()
+        self.wake = threading.Event()
         self.working = threading.Event()
+        self.worker_iterations = 0
         self.mission_lock = threading.Lock()
         self.slots = threading.BoundedSemaphore(16)
         self.active_lock = threading.Lock()
@@ -217,74 +219,137 @@ class AgentServer(_BaseAgentServer):
         self.worker = threading.Thread(target=self.learning_worker, daemon=True)
         self.worker.start()
 
+    def _file_sig(self, path: Path) -> Optional[tuple]:
+        try:
+            st = path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
     def learning_worker(self) -> None:
+        from .inbox import inbox_config_path, load_inbox_config, poll_proactive_inbox
         from .missions import tick
-        while not self.stopping.wait(0.5):
-            if not (self.home / "runtime.sqlite").exists():
-                self.stopping.set()
-                self.shutdown()
-                return
-            store = Store(self.home)
-            row = None
-            try:
-                from .inbox import load_inbox_config, poll_proactive_inbox
-                from .notifier import evaluate_teams_network_gate
-                inbox_cfg = load_inbox_config(store)
-                inbox_gate = evaluate_teams_network_gate(
-                    store, inbox_cfg.get("reader_url") if inbox_cfg else None
-                )
-                inbox_enabled = bool(
-                    inbox_cfg
-                    and inbox_cfg.get("enabled", True)
-                    and not inbox_gate["paused_private_network"]
-                )
-                if inbox_enabled:
-                    poll_every = max(3, int(inbox_cfg.get("poll_seconds", 8)))
-                    if time.monotonic() - self.last_inbox_poll >= poll_every:
-                        self.last_inbox_poll = time.monotonic()
-                        try:
-                            poll_proactive_inbox(store)
-                        except (RuntimeErrorBase, OSError, ValueError):
-                            pass
-                row = store.db.execute("SELECT id FROM missions WHERE state='RUNNING' "
-                                       "ORDER BY updated_at LIMIT 1").fetchone()
-                if row is not None:
-                    self.working.set()
-                    with self.mission_lock:
-                        tick(store, row["id"])
-                        from .notifier import maybe_notify_mission
-                        maybe_notify_mission(store, row["id"])
-                    self.last_used = time.monotonic()
-                elif time.monotonic() - self.last_used > self.idle_seconds:
-                    with self.active_lock:
-                        if self.active_requests > 0:
-                            continue
-                    self.working.set()
-                    with self.mission_lock:
-                        from .dream import run_idle_dreams
-                        run_idle_dreams(store)
-                    self.working.clear()
-                    if inbox_enabled:
-                        self.last_used = time.monotonic()
-                        continue
-                    with self.active_lock:
-                        if self.active_requests > 0 or time.monotonic() - self.last_used <= self.idle_seconds:
-                            continue
+        from .notifier import evaluate_teams_network_gate
+
+        db_path = self.home / "runtime.sqlite"
+        inbox_path = self.home / "inbox.json"
+        policy_path = self.home / "automation.json"
+        store: Optional[Store] = None
+        cached_inbox_sig: Optional[tuple] = None
+        cached_inbox_cfg: Optional[Dict[str, Any]] = None
+        cached_gate_sig: Optional[tuple] = None
+        cached_gate_at = 0.0
+        cached_gate: Dict[str, Any] = {"paused_private_network": False}
+        wait_sec = min(0.5, max(0.05, self.idle_seconds))
+
+        try:
+            while True:
+                if self.stopping.is_set():
+                    return
+                self.wake.wait(wait_sec)
+                woke_explicitly = self.wake.is_set()
+                self.wake.clear()
+                if self.stopping.is_set():
+                    return
+                if not db_path.exists():
                     self.stopping.set()
                     self.shutdown()
                     return
-            except (RuntimeErrorBase, OSError, ValueError, sqlite3.Error) as exc:
-                # Only the exception type is logged; private content is kept in task records.
-                print("Learning worker blocked: " + type(exc).__name__, file=sys.stderr, flush=True)
-                if row is not None:
-                    with store.transaction():
-                        store.db.execute("UPDATE missions SET state='WAITING_USER' WHERE id=?", (row["id"],))
-            finally:
-                self.working.clear()
-                store.close()
+                self.worker_iterations += 1
+                row = None
+                try:
+                    if store is None:
+                        store = Store(self.home)
+                    inbox_sig = self._file_sig(inbox_path)
+                    if inbox_sig != cached_inbox_sig or woke_explicitly:
+                        cached_inbox_sig = inbox_sig
+                        cached_inbox_cfg = load_inbox_config(store) if inbox_sig is not None else None
+                    inbox_cfg = cached_inbox_cfg
+                    inbox_enabled = False
+                    poll_every = 8
+                    if inbox_cfg and inbox_cfg.get("enabled", True):
+                        now_mono = time.monotonic()
+                        policy_sig = self._file_sig(policy_path)
+                        if (woke_explicitly or policy_sig != cached_gate_sig
+                                or (now_mono - cached_gate_at) >= 15.0):
+                            cached_gate_sig = policy_sig
+                            cached_gate_at = now_mono
+                            cached_gate = evaluate_teams_network_gate(store, inbox_cfg.get("reader_url"))
+                        inbox_enabled = not cached_gate.get("paused_private_network", False)
+                        if inbox_enabled:
+                            poll_every = max(3, int(inbox_cfg.get("poll_seconds", 8)))
+                            if now_mono - self.last_inbox_poll >= poll_every:
+                                self.last_inbox_poll = now_mono
+                                try:
+                                    poll_proactive_inbox(store)
+                                except (RuntimeErrorBase, OSError, ValueError):
+                                    pass
+                    row = store.db.execute("SELECT id FROM missions WHERE state='RUNNING' "
+                                           "ORDER BY updated_at LIMIT 1").fetchone()
+                    if row is not None:
+                        self.working.set()
+                        with self.mission_lock:
+                            tick(store, row["id"])
+                            from .notifier import maybe_notify_mission
+                            maybe_notify_mission(store, row["id"])
+                        self.last_used = time.monotonic()
+                        wait_sec = 0.05
+                    elif time.monotonic() - self.last_used > self.idle_seconds:
+                        with self.active_lock:
+                            if self.active_requests > 0:
+                                wait_sec = 0.5
+                                continue
+                        self.working.set()
+                        with self.mission_lock:
+                            from .dream import run_idle_dreams
+                            run_idle_dreams(store)
+                        self.working.clear()
+                        if inbox_enabled:
+                            self.last_used = time.monotonic()
+                            wait_sec = min(2.0, float(poll_every))
+                            continue
+                        with self.active_lock:
+                            if self.active_requests > 0 or time.monotonic() - self.last_used <= self.idle_seconds:
+                                wait_sec = 0.5
+                                continue
+                        self.stopping.set()
+                        self.shutdown()
+                        return
+                    else:
+                        remaining_idle = max(0.05, self.idle_seconds - (time.monotonic() - self.last_used))
+                        if inbox_enabled:
+                            poll_rem = max(0.2, poll_every - (time.monotonic() - self.last_inbox_poll))
+                            wait_sec = min(2.0, poll_rem, remaining_idle)
+                        else:
+                            wait_sec = min(5.0, remaining_idle)
+                except (RuntimeErrorBase, OSError, ValueError, sqlite3.Error) as exc:
+                    # Only the exception type is logged; private content is kept in task records.
+                    print("Learning worker blocked: " + type(exc).__name__, file=sys.stderr, flush=True)
+                    if row is not None and store is not None:
+                        try:
+                            with store.transaction():
+                                store.db.execute("UPDATE missions SET state='WAITING_USER' WHERE id=?", (row["id"],))
+                        except sqlite3.Error:
+                            pass
+                    if store is not None:
+                        try:
+                            store.close()
+                        except sqlite3.Error:
+                            pass
+                        store = None
+                    wait_sec = 1.0
+                finally:
+                    self.working.clear()
+        finally:
+            if store is not None:
+                try:
+                    store.close()
+                except sqlite3.Error:
+                    pass
 
     def server_close(self) -> None:
         self.stopping.set()
+        self.wake.set()
         if hasattr(self, "worker") and self.worker.is_alive() and threading.current_thread() is not self.worker:
             self.worker.join(timeout=3)
         super().server_close()
@@ -334,6 +399,9 @@ class AgentHandler(socketserver.StreamRequestHandler):
                         result = dispatch_request(server.home, request)
                 else:
                     result = dispatch_request(server.home, request)
+                if (request["method"] == "command" and hasattr(server, "wake")
+                        and any(cmd in argv for cmd in ("mission-control", "inbox-config", "teams-network"))):
+                    server.wake.set()
             response = {"result": result}
         except (RuntimeErrorBase, OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
             response = {"error": str(exc)}

@@ -509,6 +509,93 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(packet["knowledge_counts"]["published"], 1)
         self.assertEqual(self.store.db.execute("SELECT count(*) FROM discoveries").fetchone()[0], 1)
 
+    def test_store_skips_redundant_ddl_and_reinitializes_after_db_delete(self):
+        import sqlite3
+        from unittest.mock import patch
+        from local_learning_runtime import core as core_mod
+
+        # Fresh store sets PRAGMA user_version == SCHEMA_VERSION
+        fresh_home = self.root / "ddl-check-home"
+        s0 = Store(fresh_home)
+        self.assertEqual(
+            int(s0.db.execute("PRAGMA user_version").fetchone()[0]),
+            core_mod.SCHEMA_VERSION,
+        )
+        s0.close()
+
+        # Subsequent Store(fresh_home) opens must execute ZERO CREATE TABLE DDL statements!
+        ddl_calls = []
+        real_connect = sqlite3.connect
+
+        def traced_connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            conn.set_trace_callback(lambda sql: ddl_calls.append(sql) if "CREATE TABLE" in sql.upper() else None)
+            return conn
+
+        with patch.object(core_mod.sqlite3, "connect", side_effect=traced_connect):
+            for _ in range(5):
+                s = Store(fresh_home)
+                s.close()
+        self.assertEqual(ddl_calls, [], "Expected 0 CREATE TABLE DDL executions on already-initialized DB")
+
+        # Deleting runtime.sqlite and reopening at the EXACT same path must reinitialize cleanly!
+        for suffix in ("", "-wal", "-shm"):
+            p = fresh_home / ("runtime.sqlite" + suffix)
+            if p.exists():
+                p.unlink()
+        s_reborn = Store(fresh_home)
+        try:
+            s_reborn.register("reborn/android", self.source, "android")
+            self.assertEqual(s_reborn.workspace("reborn/android")["id"], "reborn/android")
+            self.assertEqual(
+                int(s_reborn.db.execute("PRAGMA user_version").fetchone()[0]),
+                core_mod.SCHEMA_VERSION,
+            )
+        finally:
+            s_reborn.close()
+
+    def test_build_view_concurrent_cold_cache_miss_and_readonly_cache_hit(self):
+        import threading
+        from local_learning_runtime.context import build_view
+
+        self.publish()
+        with self.store.transaction():
+            self.store.db.execute("DELETE FROM context_views")
+
+        barrier = threading.Barrier(8)
+        revisions = []
+        errors = []
+
+        def worker():
+            s = Store(self.home)
+            try:
+                barrier.wait(timeout=5)
+                view = build_view(s)
+                revisions.append(view["revision"])
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                s.close()
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(revisions), 8)
+        self.assertEqual(len(set(revisions)), 1)
+
+        # Warm cache hit must NOT acquire a BEGIN IMMEDIATE write transaction!
+        writes = []
+        self.store.db.set_trace_callback(lambda sql: writes.append(sql) if "BEGIN IMMEDIATE" in sql.upper() else None)
+        try:
+            cached = build_view(self.store)
+        finally:
+            self.store.db.set_trace_callback(None)
+        self.assertEqual(cached["revision"], revisions[0])
+        self.assertEqual(writes, [])
+
 
 if __name__ == "__main__":
     unittest.main()

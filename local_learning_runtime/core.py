@@ -14,6 +14,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 MAX_EVIDENCE_BYTES = 16 * 1024 * 1024
 MAX_PACKET_BYTES = 12_000
+SCHEMA_VERSION = 1
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}\Z")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -186,6 +187,10 @@ class Store:
         self.db = sqlite3.connect(str(self.home / "runtime.sqlite"), timeout=30)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
+        if int(self.db.execute("PRAGMA user_version").fetchone()[0]) != SCHEMA_VERSION:
+            self._init_schema()
+
+    def _init_schema(self) -> None:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS workspaces (
@@ -410,27 +415,25 @@ class Store:
                 fingerprint TEXT NOT NULL,
                 PRIMARY KEY(workspace, id, version));
         """)
-        trace_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(tool_traces)")}
-        if "detail" not in trace_cols:
-            self.db.execute("ALTER TABLE tool_traces ADD COLUMN detail TEXT NOT NULL DEFAULT ''")
-            self.db.commit()
-        live_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(live_sessions)")}
-        if "display_title" not in live_cols:
-            self.db.execute("ALTER TABLE live_sessions ADD COLUMN display_title TEXT NOT NULL DEFAULT ''")
-            self.db.commit()
-        epoch_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(session_epoch_state)")}
-        for col_name, col_ddl in (
-            ("tool_seq", "INTEGER NOT NULL DEFAULT 0"),
-            ("porting_state", "TEXT NOT NULL DEFAULT 'NONE'"),
-            ("porting_refs", "TEXT NOT NULL DEFAULT '[]'"),
-        ):
-            if col_name not in epoch_cols:
-                self.db.execute(f"ALTER TABLE session_epoch_state ADD COLUMN {col_name} {col_ddl}")
-                self.db.commit()
-        inj_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(session_injected_memos)")}
-        if "tool_seq" not in inj_cols:
-            self.db.execute("ALTER TABLE session_injected_memos ADD COLUMN tool_seq INTEGER NOT NULL DEFAULT 0")
-            self.db.commit()
+        with self.transaction():
+            trace_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(tool_traces)")}
+            if "detail" not in trace_cols:
+                self.db.execute("ALTER TABLE tool_traces ADD COLUMN detail TEXT NOT NULL DEFAULT ''")
+            live_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(live_sessions)")}
+            if "display_title" not in live_cols:
+                self.db.execute("ALTER TABLE live_sessions ADD COLUMN display_title TEXT NOT NULL DEFAULT ''")
+            epoch_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(session_epoch_state)")}
+            for col_name, col_ddl in (
+                ("tool_seq", "INTEGER NOT NULL DEFAULT 0"),
+                ("porting_state", "TEXT NOT NULL DEFAULT 'NONE'"),
+                ("porting_refs", "TEXT NOT NULL DEFAULT '[]'"),
+            ):
+                if col_name not in epoch_cols:
+                    self.db.execute(f"ALTER TABLE session_epoch_state ADD COLUMN {col_name} {col_ddl}")
+            inj_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(session_injected_memos)")}
+            if "tool_seq" not in inj_cols:
+                self.db.execute("ALTER TABLE session_injected_memos ADD COLUMN tool_seq INTEGER NOT NULL DEFAULT 0")
+            self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def close(self) -> None:
         self.db.close()
