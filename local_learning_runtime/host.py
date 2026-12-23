@@ -16,8 +16,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from .core import Store, RuntimeErrorBase, canonical, digest, require, require_private_location
-from .platform_compat import (IS_POSIX, detached_popen_kwargs, lock_file_exclusive,
-                              safe_chmod, unlock_file)
+from .platform_compat import (IS_POSIX, detached_popen_kwargs, is_lock_held,
+                              lock_file_exclusive, safe_chmod, terminate_process, unlock_file)
 from . import __version__
 
 MAX_FRAME = 256_000
@@ -84,13 +84,30 @@ def ensure_host(home: Path) -> Dict[str, Any]:
     home = home.expanduser().resolve()
     require_private_location(home)
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    owner_lock = home / "host-owner.lock"
     with (home / "host-start.lock").open("a+b") as lock:
         lock_file_exclusive(lock, blocking=True)
         try:
             try:
-                return raw_call(home, {"method": "health"}, timeout=1)
+                return raw_call(home, {"method": "health"}, timeout=2.0)
             except (FileNotFoundError, ConnectionRefusedError, OSError):
                 pass
+            if is_lock_held(owner_lock):
+                # Never unlink the endpoint of a live Host holding host-owner.lock;
+                # wait for either a transient stall to clear or an orderly shutdown to finish.
+                wait_deadline = time.monotonic() + 6.0
+                while time.monotonic() < wait_deadline:
+                    if not is_lock_held(owner_lock):
+                        break
+                    try:
+                        return raw_call(home, {"method": "health"}, timeout=1.5)
+                    except (FileNotFoundError, ConnectionRefusedError, OSError):
+                        time.sleep(0.1)
+                if is_lock_held(owner_lock):
+                    raise RuntimeErrorBase(
+                        "Existing Host still holds host-owner.lock but did not respond to health; "
+                        "run 'llr host-stop' to recover"
+                    )
             sock = endpoint(home)
             if sock.exists():
                 try:
@@ -383,22 +400,58 @@ def _wait_process_exit(pid: Optional[int], timeout_ms: int = 3000) -> None:
         pass
 
 
+def _pid_looks_like_host(pid: int) -> bool:
+    if pid <= 1 or pid == os.getpid():
+        return False
+    if not IS_POSIX:
+        return True
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode != 0:
+        return False
+    cmdline = proc.stdout.strip()
+    return "local_learning_runtime" in cmdline and "host-serve" in cmdline
+
+
 def stop_host(home: Path) -> Dict[str, Any]:
     resolved = home.expanduser().resolve()
     pid_file = resolved / "host.pid"
+    owner_lock = resolved / "host-owner.lock"
     pid: Optional[int] = None
     if pid_file.is_file():
         try:
             pid = int(pid_file.read_text(encoding="utf-8-sig").strip())
         except (OSError, ValueError):
             pid = None
-    result = raw_call(resolved, {"method": "shutdown"})
+    try:
+        result = raw_call(resolved, {"method": "shutdown"})
+    except (FileNotFoundError, ConnectionRefusedError, OSError):
+        if not is_lock_held(owner_lock):
+            raise
+        require(
+            pid is not None and _pid_looks_like_host(pid),
+            "Orphan Host holds host-owner.lock without a verifiable host-serve PID; stop it manually",
+        )
+        terminate_process(pid)
+        result = {"status": "TERMINATED_ORPHAN", "pid": pid}
     deadline = time.monotonic() + 5
-    with (resolved / "host-owner.lock").open("a+b") as owner:
+    with owner_lock.open("a+b") as owner:
         while time.monotonic() < deadline:
             if lock_file_exclusive(owner, blocking=False):
                 unlock_file(owner)
                 _wait_process_exit(pid, timeout_ms=2500)
+                if result.get("status") == "TERMINATED_ORPHAN":
+                    for stale in (endpoint(resolved), pid_file):
+                        if stale.exists():
+                            try:
+                                stale.unlink()
+                            except OSError:
+                                pass
                 return result
             time.sleep(0.02)
     raise RuntimeErrorBase("Host shutdown did not complete within 5 seconds")

@@ -31,6 +31,7 @@ class AgentTests(unittest.TestCase):
         (self.repo / "data.json").write_text('{"ready":true}\n')
         (self.repo / "same.json").write_text('{"ready":true}\n')
         self.store = Store(self.root / "state")
+        self.home = self.store.home
         self.store.register("sample/android", self.repo, "android")
         authorize(self.store, ["sample/android"], True)
         self.spec = {
@@ -575,16 +576,26 @@ class AgentTests(unittest.TestCase):
         self.assertIsNotNone(doc_before["client_mount_hint"])
         self.assertIn("Reload Window", doc_before["client_mount_hint"])
 
-        # Background host-idle autoDreamPass receipt must NOT count as IDE client mounted
+        # Background host-idle, CLI retrieval, and teams-webhook receipts must NOT count as IDE client mounted
         with self.store.transaction():
             self.store.db.execute(
                 "INSERT INTO client_receipts VALUES (?,?,?,?,?,?,?)",
-                ("r-idle-dream", "host-idle", "autoDreamPass", "idle-dream",
+                ("r-idle-dream", "host-idle", "host-idle", "autoDreamPass",
                  "sample/android", canonical({"reanchored": 0}), now()),
             )
-        doc_idle_only = doctor(self.store)
-        self.assertFalse(doc_idle_only["client_mounted"])
-        self.assertIsNotNone(doc_idle_only["client_mount_hint"])
+            self.store.db.execute(
+                "INSERT INTO client_receipts VALUES (?,?,?,?,?,?,?)",
+                ("r-cli-search", "retrieval", "cli-sess", "search",
+                 "sample/android", canonical({"query": "test"}), now()),
+            )
+            self.store.db.execute(
+                "INSERT INTO client_receipts VALUES (?,?,?,?,?,?,?)",
+                ("r-teams-hook", "teams-webhook", "teams-webhook", "notificationSent",
+                 "sample/android", canonical({"http_status": 200}), now()),
+            )
+        doc_non_ide = doctor(self.store)
+        self.assertFalse(doc_non_ide["client_mounted"])
+        self.assertIsNotNone(doc_non_ide["client_mount_hint"])
 
         # Even a workspace-free sessionStart hook (recorded in live_sessions) flips client_mounted to True
         unregistered_dir = self.root / "unregistered-repo"
@@ -597,6 +608,78 @@ class AgentTests(unittest.TestCase):
         doc_after = doctor(self.store)
         self.assertTrue(doc_after["client_mounted"])
         self.assertIsNone(doc_after["client_mount_hint"])
+
+    def test_ensure_host_never_unlinks_live_socket_on_timeout_and_recovers_orphan(self):
+        import socket
+        from unittest.mock import patch
+        from local_learning_runtime import host as host_mod
+        from local_learning_runtime.platform_compat import IS_POSIX, is_lock_held
+
+        # 1) Start a live Shared Host and record its endpoint identity
+        first = host_mod.ensure_host(self.home)
+        self.assertEqual(first["status"], "READY")
+        ep = host_mod.endpoint(self.home)
+        self.assertTrue(ep.exists())
+        orig_ino = ep.stat().st_ino
+        orig_pid = first["pid"]
+
+        # 2) Simulate transient health timeout while live Host still holds host-owner.lock:
+        #    ensure_host MUST NOT unlink the live socket and must reuse the same Host PID!
+        real_raw_call = host_mod.raw_call
+        calls = {"n": 0}
+
+        def flaky_raw_call(home_arg, req, timeout=120):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise socket.timeout("simulated transient stall")
+            return real_raw_call(home_arg, req, timeout=timeout)
+
+        with patch.object(host_mod, "raw_call", side_effect=flaky_raw_call):
+            reused = host_mod.ensure_host(self.home)
+        self.assertEqual(reused["pid"], orig_pid)
+        self.assertTrue(ep.exists())
+        self.assertEqual(ep.stat().st_ino, orig_ino)
+
+        # 3) Simulate an orphaned Host (endpoint deleted while host-owner.lock is still held):
+        #    stop_host must recover it cleanly via TERMINATED_ORPHAN and release the lock.
+        ep.unlink()
+        self.assertTrue(is_lock_held(self.home / "host-owner.lock"))
+        recovered = host_mod.stop_host(self.home)
+        self.assertEqual(recovered["status"], "TERMINATED_ORPHAN")
+        self.assertEqual(recovered["pid"], orig_pid)
+        self.assertFalse(is_lock_held(self.home / "host-owner.lock"))
+
+        # 4) A stale dead socket with NO lock holder must still be cleaned and restarted cleanly.
+        ep.write_text("stale-garbage", encoding="utf-8")
+        restarted = host_mod.ensure_host(self.home)
+        self.assertEqual(restarted["status"], "READY")
+        host_mod.stop_host(self.home)
+
+        # 5) On POSIX, stop_host must refuse to terminate a non-host PID even if host-owner.lock is held.
+        if IS_POSIX:
+            locker_code = (
+                "import fcntl, sys, time\n"
+                "f = open(sys.argv[1], 'a+b')\n"
+                "fcntl.flock(f.fileno(), fcntl.LOCK_EX)\n"
+                "print('LOCKED', flush=True)\n"
+                "time.sleep(30)\n"
+            )
+            locker = subprocess.Popen(
+                [sys.executable, "-c", locker_code, str(self.home / "host-owner.lock")],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            )
+            try:
+                self.assertEqual(locker.stdout.readline().strip(), "LOCKED")
+                (self.home / "host.pid").write_text(str(locker.pid), encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeErrorBase, "verifiable host-serve PID"):
+                    host_mod.stop_host(self.home)
+                # Confirm the unrelated process was NOT killed!
+                self.assertIsNone(locker.poll())
+            finally:
+                locker.terminate()
+                locker.wait(timeout=5)
+                if locker.stdout is not None:
+                    locker.stdout.close()
 
 
 if __name__ == "__main__":

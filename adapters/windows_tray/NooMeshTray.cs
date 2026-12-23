@@ -141,6 +141,13 @@ namespace NooMeshTray
             catch { return fallback; }
         }
 
+        public static long Long(Dictionary<string, object> d, string key, long fallback)
+        {
+            if (d == null || !d.ContainsKey(key) || d[key] == null) return fallback;
+            try { return Convert.ToInt64(d[key]); }
+            catch { return fallback; }
+        }
+
         public static double Double(Dictionary<string, object> d, string key, double fallback)
         {
             if (d == null || !d.ContainsKey(key) || d[key] == null) return fallback;
@@ -2442,10 +2449,10 @@ namespace NooMeshTray
             return root;
         }
 
-        private static string FormatDurationMs(int ms)
+        private static string FormatDurationMs(long ms)
         {
             string sign = ms < 0 ? "-" : "";
-            double sec = Math.Abs(ms) / 1000.0;
+            double sec = Math.Abs((double)ms) / 1000.0;
             if (sec < 60.0) return sign + Math.Round(sec).ToString("0") + "秒";
             if (sec < 3600.0) return sign + (sec / 60.0).ToString("0.0") + "分";
             return sign + (sec / 3600.0).ToString("0.0") + "小时";
@@ -2478,8 +2485,8 @@ namespace NooMeshTray
                     string subj = JsonHelpers.Str(rec, "subject", "");
                     string ws = JsonHelpers.Str(rec, "workspace", "");
                     string netLabel = (rec.ContainsKey("net_ms") && rec["net_ms"] != null)
-                        ? ("净省 " + FormatDurationMs(JsonHelpers.Int(rec, "net_ms", 0)))
-                        : ("耗时 " + FormatDurationMs(JsonHelpers.Int(rec, "active_ms", 0)));
+                        ? ("净省 " + FormatDurationMs(JsonHelpers.Long(rec, "net_ms", 0)))
+                        : ("耗时 " + FormatDurationMs(JsonHelpers.Long(rec, "active_ms", 0)));
                     StackPanel card = new StackPanel();
                     StackPanel top = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 4) };
                     top.Children.Add(MakeKindTag(k));
