@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
 
 from .core import Store, RuntimeErrorBase, canonical, digest, now, require
 from .discovery import (_git_toplevel, discover, federated_workspaces, infer_platform,
-                        infer_repo_platform, suggest_workspace_id)
+                        infer_repo_platform, observe_active_repo, suggest_workspace_id)
 from .inbox import inbox_status, register_live_session
 from .learning import (LOW_SALIENCE_TERMS, begin_task, ingest, load_policy,
                        matching_theme_members, privacy_key, record_tool_trace,
@@ -405,6 +405,27 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
         # short follow-ups ("1，2都改"), subagents, and tool/stop events.
         if event != "sessionStart" and (inferred is None or port_info["is_porting"]):
             found = discover(store, Path(cwd), session, sticky_plat)
+    if found["status"] == "UNKNOWN_WORKSPACE":
+        auto_ws = None
+        if event == "userPromptSubmitted" and prompt_text.strip():
+            auto_ws = observe_active_repo(store, Path(cwd), signal="prompt", session=session)
+        elif event == "postToolUse":
+            t_name = payload.get("toolName", payload.get("tool_name", "unknown"))
+            if t_name in EDIT_TOOLS:
+                raw_res = payload.get("toolResult", payload.get("tool_response", {}))
+                r_txt = raw_res.get("textResultForLlm", raw_res.get("text_result_for_llm", "")) if isinstance(raw_res, dict) else ""
+                for tp in _extract_tool_paths(payload, r_txt if isinstance(r_txt, str) else ""):
+                    auto_ws = observe_active_repo(store, Path(tp), signal="edit", session=session) or auto_ws
+                if auto_ws is None:
+                    auto_ws = observe_active_repo(store, Path(cwd), signal="edit", session=session)
+        if auto_ws is not None:
+            found = discover(store, Path(cwd), session, inferred)
+            if found["status"] == "DISCOVERED":
+                register_live_session(
+                    store, session, client=client, cwd=cwd,
+                    title=prompt_text if event == "userPromptSubmitted" else "",
+                    state="active", touch_activity=False,
+                )
     if found["status"] != "DISCOVERED":
         if found["status"] == "AMBIGUOUS" and event in ("sessionStart", "userPromptSubmitted"):
             candidates = found.get("candidates", [])
@@ -550,6 +571,9 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
         touched_paths = _extract_tool_paths(payload, raw_text if isinstance(raw_text, str) else "")
         if tool_name in READ_TOOLS and touched_paths:
             record_viewed_paths(store, session, epoch, touched_paths)
+        if tool_name in EDIT_TOOLS and touched_paths:
+            for tp in touched_paths:
+                observe_active_repo(store, Path(tp), signal="edit", session=session)
 
         _, pstate, prefs = get_porting_state(store, session)
         target_plat = store.workspace(workspace)["platform"]

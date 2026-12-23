@@ -822,6 +822,8 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
         if hb and (clock - hb).total_seconds() <= 90 and row["workspace"]:
             ws_live_counts[row["workspace"]] = ws_live_counts.get(row["workspace"], 0) + 1
 
+    from .discovery import detect_project_stack
+    auto_discovered_set = set(policy.get("auto_discovered_workspaces") or [])
     workspaces_out: List[Dict[str, Any]] = []
     for row in store.db.execute("SELECT id, root, platform FROM workspaces ORDER BY id"):
         ws_id = row["id"]
@@ -832,6 +834,8 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
             "id": ws_id,
             "root": root_str,
             "platform": row["platform"],
+            "stack_label": detect_project_stack(Path(root_str), row["platform"]),
+            "auto_discovered": ws_id in auto_discovered_set,
             "exists": Path(root_str).is_dir(),
             "authorized": ws_id in authorized_set,
             "is_primary": ws_id == primary_ws,
@@ -1757,33 +1761,15 @@ def open_live_portal(store: Store, workspace: Optional[str] = None,
 
 
 def _unique_workspace_id(store: Store, root: Path, platform: str) -> str:
-    from .discovery import suggest_workspace_id
-    base = suggest_workspace_id(root, platform)
-    existing_ids = {row["id"] for row in store.db.execute("SELECT id FROM workspaces")}
-    if base not in existing_ids:
-        return base
-    leaf_slug = base.split("/", 1)[0]
-    parent_slug = re.sub(r"[^a-z0-9._-]+", "-", root.parent.name.lower()).strip("-._")
-    if parent_slug and parent_slug[0].isalnum() and parent_slug != leaf_slug:
-        parent_candidate = f"{parent_slug[:72]}-{leaf_slug[:80]}/{platform}"
-        try:
-            identifier(parent_candidate, "Workspace")
-            if parent_candidate not in existing_ids:
-                return parent_candidate
-        except (RuntimeErrorBase, ValueError):
-            pass
-    idx = 2
-    while f"{leaf_slug[:148]}-{idx}/{platform}" in existing_ids:
-        idx += 1
-    candidate = f"{leaf_slug[:148]}-{idx}/{platform}"
-    identifier(candidate, "Workspace")
-    return candidate
+    from .discovery import unique_workspace_id
+    return unique_workspace_id(store, root, platform)
 
 
 def menubar_add_workspaces(store: Store, roots: Sequence[Path],
                            approve: bool) -> Dict[str, Any]:
     require(approve, "Explicit approval required to register workspace")
-    from .discovery import _is_non_project_dir, infer_repo_platform
+    from .discovery import (_is_non_project_dir, _load_automation_data,
+                            _save_automation_data, infer_repo_platform)
     from .learning import authorize
 
     total_before = store.db.execute("SELECT count(*) FROM workspaces").fetchone()[0]
@@ -1864,6 +1850,15 @@ def menubar_add_workspaces(store: Store, roots: Sequence[Path],
             added_out.append(reg)
 
     auth = authorize(store, ws_ids_to_auth, True)
+    # Manually re-adding a workspace removes its root from ignored_workspace_roots.
+    policy_data = _load_automation_data(store)
+    old_ignored = list(policy_data.get("ignored_workspace_roots") or [])
+    if old_ignored:
+        added_keys = {str(r) for r in resolved_roots}
+        new_ignored = [p for p in old_ignored if str(Path(p).expanduser().resolve()) not in added_keys]
+        if new_ignored != old_ignored:
+            policy_data["ignored_workspace_roots"] = new_ignored
+            _save_automation_data(store, policy_data)
     total_after = store.db.execute("SELECT count(*) FROM workspaces").fetchone()[0]
 
     if len(added_out) == 1 and total_before == 0:
@@ -1885,6 +1880,59 @@ def menubar_add_workspaces(store: Store, roots: Sequence[Path],
         "authorized_workspaces": auth["workspaces"],
         "total_workspaces": total_after,
         "message": message,
+    }
+
+
+def menubar_remove_workspace(store: Store, workspace: str, approve: bool,
+                             ignore_auto: bool = True) -> Dict[str, Any]:
+    require(approve, "Explicit approval required to remove a workspace")
+    from .discovery import _load_automation_data, _save_automation_data
+    from .learning import forget_workspace
+
+    row = store.db.execute("SELECT id, root, platform FROM workspaces WHERE id=?", (workspace,)).fetchone()
+    if row is None:
+        total_now = store.db.execute("SELECT count(*) FROM workspaces").fetchone()[0]
+        return {
+            "schema": "llr.menubar_workspace_remove.v1",
+            "status": "NOT_FOUND",
+            "workspace": workspace,
+            "total_workspaces": total_now,
+            "message": f"未找到工作区：{workspace}",
+        }
+    root_resolved = str(Path(row["root"]).expanduser().resolve())
+    forget_workspace(store, workspace, approve=True)
+    with store.transaction():
+        store.db.execute("DELETE FROM workspace_aliases WHERE workspace=?", (workspace,))
+        store.db.execute("DELETE FROM porting_plans WHERE workspace=?", (workspace,))
+        store.db.execute("DELETE FROM session_injected_memos WHERE workspace=?", (workspace,))
+        store.db.execute("UPDATE live_sessions SET workspace=NULL WHERE workspace=?", (workspace,))
+        store.db.execute("DELETE FROM workspaces WHERE id=?", (workspace,))
+        store.db.execute("DELETE FROM context_views")
+
+    policy_data = _load_automation_data(store)
+    if policy_data:
+        ws_list = [w for w in (policy_data.get("workspaces") or []) if w != workspace]
+        policy_data["workspaces"] = ws_list
+        auto_list = [w for w in (policy_data.get("auto_discovered_workspaces") or []) if w != workspace]
+        policy_data["auto_discovered_workspaces"] = auto_list
+    if ignore_auto:
+        ignored = list(policy_data.get("ignored_workspace_roots") or [])
+        if root_resolved not in ignored:
+            ignored.append(root_resolved)
+        policy_data["ignored_workspace_roots"] = sorted(set(ignored))
+    if policy_data:
+        _save_automation_data(store, policy_data)
+
+    total_after = store.db.execute("SELECT count(*) FROM workspaces").fetchone()[0]
+    suffix = "（不会再自动加入）" if ignore_auto else ""
+    return {
+        "schema": "llr.menubar_workspace_remove.v1",
+        "status": "REMOVED",
+        "workspace": workspace,
+        "root": root_resolved,
+        "ignored_for_auto_discovery": bool(ignore_auto),
+        "total_workspaces": total_after,
+        "message": f"已移除工作区：{workspace}{suffix}",
     }
 
 

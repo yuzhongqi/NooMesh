@@ -2,10 +2,12 @@
 
 import json
 import re
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .core import Store, canonical, identifier, now, require
+from .core import Store, canonical, digest, identifier, now, require
+from .platform_compat import safe_chmod
 
 DEFAULT_CANDIDATE_SEARCH_DIRS = (
     "Developer", "Projects", "projects", "workspace", "workspaces", "src", "code", "repos",
@@ -111,6 +113,223 @@ def infer_repo_platform(root: Path) -> Tuple[str, str]:
     if ios_markers:
         return ("ios", ios_markers[0])
     return ("generic", "default")
+
+
+def detect_project_stack(root: Path, platform: Optional[str] = None) -> str:
+    """Return a concise, language/stack-agnostic display label for any repository."""
+    if platform == "android":
+        return "Android"
+    if platform == "ios":
+        return "iOS"
+    resolved = root.expanduser().resolve()
+    if not resolved.is_dir():
+        return "通用"
+    if any((resolved / f).is_file() for f in ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt")):
+        return "Python"
+    if (resolved / "tsconfig.json").is_file():
+        return "TypeScript"
+    if (resolved / "package.json").is_file():
+        return "Node.js"
+    if (resolved / "Cargo.toml").is_file():
+        return "Rust"
+    if (resolved / "go.mod").is_file():
+        return "Go"
+    if (resolved / "Package.swift").is_file():
+        return "Swift"
+    if any((resolved / f).is_file() for f in ("pom.xml", "build.gradle", "build.gradle.kts")):
+        return "JVM"
+    if (resolved / "CMakeLists.txt").is_file():
+        return "C/C++"
+    try:
+        for entry in resolved.iterdir():
+            if entry.name.endswith((".csproj", ".sln", ".fsproj")):
+                return ".NET"
+    except OSError:
+        pass
+    return "通用"
+
+
+def unique_workspace_id(store: Store, root: Path, platform: str) -> str:
+    base = suggest_workspace_id(root, platform)
+    existing_ids = {row["id"] for row in store.db.execute("SELECT id FROM workspaces")}
+    if base not in existing_ids:
+        return base
+    leaf_slug = base.split("/", 1)[0]
+    parent_raw = root.expanduser().resolve().parent.name.lower()
+    parent_slug = re.sub(r"[^a-z0-9._-]+", "-", parent_raw).strip("-._")
+    if parent_slug:
+        combo = f"{parent_slug}-{leaf_slug}"[:158]
+        if combo and combo[0].isalnum():
+            cand = f"{combo}/{platform}"
+            if cand not in existing_ids:
+                identifier(cand, "Workspace")
+                return cand
+    idx = 2
+    while f"{leaf_slug[:148]}-{idx}/{platform}" in existing_ids:
+        idx += 1
+    candidate = f"{leaf_slug[:148]}-{idx}/{platform}"
+    identifier(candidate, "Workspace")
+    return candidate
+
+
+def _is_temp_or_ephemeral_dir(path: Path) -> bool:
+    """Reject temporary, cache, download, and build directories from auto-discovery."""
+    resolved = path.expanduser().resolve()
+    home = Path.home().resolve()
+    ephemeral_parts = {".Trash", "node_modules", ".venv", "venv", "DerivedData", "__pycache__"}
+    if any(part in ephemeral_parts for part in resolved.parts):
+        return True
+    ephemeral_roots: List[Path] = [
+        Path(tempfile.gettempdir()).resolve(),
+        home / "Downloads",
+        home / ".cache",
+        home / "Library" / "Caches",
+    ]
+    for raw in ("/tmp", "/private/tmp", "/var/folders", "/private/var/folders"):
+        p = Path(raw)
+        if p.exists():
+            ephemeral_roots.append(p.resolve())
+    for eroot in ephemeral_roots:
+        try:
+            resolved.relative_to(eroot)
+            return True
+        except ValueError:
+            continue
+    norm_low = str(resolved).replace("\\", "/").lower()
+    if "/appdata/local/temp" in norm_low:
+        return True
+    return False
+
+
+def _load_automation_data(store: Store) -> Dict[str, Any]:
+    policy_path = store.home / "automation.json"
+    if not policy_path.is_file():
+        return {}
+    try:
+        data = json.loads(policy_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_automation_data(store: Store, data: Dict[str, Any]) -> None:
+    policy_path = store.home / "automation.json"
+    policy_path.write_text(canonical(data), encoding="utf-8")
+    safe_chmod(policy_path, 0o600)
+
+
+def _is_root_covered_by_registered(store: Store, repo_root: Path) -> bool:
+    resolved = repo_root.expanduser().resolve()
+    existing_roots: List[Path] = []
+    for row in store.db.execute("SELECT root FROM workspaces"):
+        existing_roots.append(Path(row["root"]).expanduser().resolve())
+    for row in store.db.execute("SELECT root FROM workspace_aliases"):
+        existing_roots.append(Path(row["root"]).expanduser().resolve())
+    for eroot in existing_roots:
+        if resolved == eroot:
+            return True
+        try:
+            resolved.relative_to(eroot)
+            return True
+        except ValueError:
+            pass
+        try:
+            eroot.relative_to(resolved)
+            return True
+        except ValueError:
+            pass
+    return False
+
+
+def observe_active_repo(
+    store: Store,
+    path: Path,
+    signal: str = "prompt",
+    session: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Auto-discover and light up an active Git repository under strict anti-pollution guards.
+
+    Qualifies only when:
+    - `path` resolves inside a real `.git` repository root;
+    - the root is not a system/temp/cache/download/private directory;
+    - the root is not already covered by an existing workspace or alias;
+    - the root has not been dismissed/ignored by the user; and
+    - either a write tool edited a file in the repo (`signal == 'edit'`) or >= 2 prompt turns
+      ran directly inside the repo (`signal == 'prompt'`).
+    """
+    require(signal in ("edit", "prompt"), "Unknown active repo signal")
+    try:
+        candidate = path.expanduser()
+        if not candidate.is_absolute():
+            return None
+        cur = candidate
+        while not cur.exists() and cur.parent != cur:
+            cur = cur.parent
+        target_dir = cur if cur.is_dir() else cur.parent
+        if not target_dir.is_dir():
+            return None
+        repo_root = _git_toplevel(target_dir)
+    except OSError:
+        return None
+    if repo_root is None:
+        return None
+    repo_root = repo_root.resolve()
+    if _is_non_project_dir(repo_root) or _is_temp_or_ephemeral_dir(repo_root):
+        return None
+
+    policy = _load_automation_data(store)
+    if policy.get("auto_discover_workspaces", True) is False:
+        return None
+    ignored = {
+        str(Path(p).expanduser().resolve())
+        for p in (policy.get("ignored_workspace_roots") or [])
+        if isinstance(p, str) and p.strip()
+    }
+    if str(repo_root) in ignored:
+        return None
+    if _is_root_covered_by_registered(store, repo_root):
+        return None
+
+    state_key = "active_repo_turns:" + digest(str(repo_root).encode("utf-8"))[:24]
+    if signal == "prompt":
+        with store.transaction():
+            row = store.db.execute("SELECT value FROM state WHERE key=?", (state_key,)).fetchone()
+            turns = 0
+            if row is not None:
+                try:
+                    turns = int(json.loads(row["value"]).get("turns", 0))
+                except (ValueError, TypeError):
+                    turns = 0
+            turns += 1
+            store.db.execute(
+                "INSERT INTO state VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (state_key, canonical({"root": str(repo_root), "turns": turns, "session": session[:64], "updated_at": now()})),
+            )
+        if turns < 2:
+            return None
+
+    platform, _ = infer_repo_platform(repo_root)
+    ws_id = unique_workspace_id(store, repo_root, platform)
+    reg = store.register(ws_id, repo_root, platform)
+    from .learning import authorize
+    authorize(store, [ws_id], True)
+
+    policy = _load_automation_data(store)
+    auto_list = list(policy.get("auto_discovered_workspaces") or [])
+    if ws_id not in auto_list:
+        auto_list.append(ws_id)
+        policy["auto_discovered_workspaces"] = sorted(set(auto_list))
+        _save_automation_data(store, policy)
+    with store.transaction():
+        store.db.execute("DELETE FROM state WHERE key=?", (state_key,))
+
+    return {
+        "workspace": reg["workspace"],
+        "root": reg["root"],
+        "platform": reg["platform"],
+        "stack_label": detect_project_stack(repo_root, platform),
+        "auto_discovered": True,
+    }
 
 
 def suggest_workspace_id(root: Path, platform: str) -> str:

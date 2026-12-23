@@ -109,6 +109,8 @@ struct WorkspaceSummaryItem: Decodable, Identifiable, Equatable {
     let id: String
     let root: String
     let platform: String
+    let stack_label: String?
+    let auto_discovered: Bool?
     let exists: Bool
     let authorized: Bool
     let is_primary: Bool
@@ -234,6 +236,8 @@ struct MenuBarSnapshot: Decodable, Equatable {
                 id: wsId,
                 root: "",
                 platform: wsId.components(separatedBy: "/").last ?? "generic",
+                stack_label: nil,
+                auto_discovered: nil,
                 exists: true,
                 authorized: true,
                 is_primary: wsId == primary_workspace,
@@ -587,6 +591,13 @@ struct WorkspaceAddResponse: Decodable {
     let status: String
     let added: [Entry]?
     let already_registered: [Entry]?
+    let total_workspaces: Int?
+    let message: String
+}
+
+struct WorkspaceRemoveResponse: Decodable {
+    let status: String
+    let workspace: String
     let total_workspaces: Int?
     let message: String
 }
@@ -1100,6 +1111,30 @@ final class DashboardViewModel: ObservableObject {
                     self.refreshDashboardAndList()
                 } else {
                     self.showTemporaryToast("添加工作区失败，请确认拖入的是有效的项目文件夹")
+                }
+            }
+        }
+    }
+
+    func removeWorkspace(_ workspaceId: String) {
+        guard !isBusyAction, !workspaceId.isEmpty else { return }
+        isBusyAction = true
+        toastMessage = "正在移除工作区 \(workspaceId)…"
+        let localCLI = cli
+        let args = ["menubar-workspace-remove", "--workspace", workspaceId, "--approve"]
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let data = localCLI.executeJSON(args)
+            let decoded: WorkspaceRemoveResponse? = data.flatMap {
+                try? JSONDecoder().decode(WorkspaceRemoveResponse.self, from: $0)
+            }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isBusyAction = false
+                if let resp = decoded {
+                    self.showTemporaryToast(resp.message)
+                    self.refreshDashboardAndList()
+                } else {
+                    self.showTemporaryToast("移除工作区失败，请确认当前没有正在执行的机器任务")
                 }
             }
         }
@@ -4200,7 +4235,7 @@ struct WorkspaceDropAddCard: View {
                     Text(isDropTargeted ? "松开鼠标即可接入工作区" : "添加工作区")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(GlassPalette.primaryLabel)
-                    Text("将项目文件夹直接拖入此区域，或点击从访达选择（自动识别 Android / iOS / 通用）")
+                    Text("任意 Git 仓库开发中会自动点亮；也可直接拖入文件夹或点击手动接入")
                         .font(.system(size: 10))
                         .foregroundColor(GlassPalette.secondaryLabel)
                         .lineLimit(2)
@@ -4245,11 +4280,15 @@ struct WorkspaceDropAddCard: View {
 struct WorkspaceListView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var vm: DashboardViewModel
+    @State private var pendingRemoveWorkspaceId: String? = nil
 
     static let litFolderColor = Color(red: 0.22, green: 0.68, blue: 0.98)
 
-    private func platformLabel(_ raw: String) -> String {
-        switch raw.lowercased() {
+    private func stackDisplayLabel(_ item: WorkspaceSummaryItem) -> String {
+        if let label = item.stack_label, !label.isEmpty {
+            return label
+        }
+        switch item.platform.lowercased() {
         case "android": return "Android"
         case "ios": return "iOS"
         default: return "通用"
@@ -4282,7 +4321,7 @@ struct WorkspaceListView: View {
                             Text("尚未接入本地工作区")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundColor(GlassPalette.primaryLabel)
-                            Text("将任意代码仓库文件夹拖入下方区域，NooMesh 将自动点亮本地经验库。")
+                            Text("任意 Git 仓库开发中会自动点亮，或将项目文件夹拖入下方区域立即接入。")
                                 .font(.system(size: 10.5))
                                 .foregroundColor(GlassPalette.secondaryLabel)
                                 .multilineTextAlignment(.center)
@@ -4311,6 +4350,7 @@ struct WorkspaceListView: View {
 
     private func workspaceCard(_ item: WorkspaceSummaryItem) -> some View {
         let isHealthy = item.exists && item.authorized
+        let isConfirmingRemove = pendingRemoveWorkspaceId == item.id
         return VStack(alignment: .leading, spacing: 6.5) {
             HStack(spacing: 6.5) {
                 Image(systemName: item.exists ? "folder.fill" : "folder.badge.questionmark")
@@ -4327,7 +4367,7 @@ struct WorkspaceListView: View {
                     .foregroundColor(GlassPalette.primaryLabel)
                     .lineLimit(1)
 
-                Text(platformLabel(item.platform))
+                Text(stackDisplayLabel(item))
                     .font(.system(size: 9.5, weight: .medium))
                     .foregroundColor(GlassPalette.secondaryLabel)
                     .padding(.horizontal, 6)
@@ -4337,6 +4377,15 @@ struct WorkspaceListView: View {
                         Capsule()
                             .strokeBorder(GlassPalette.specularRimGradient(colorScheme), lineWidth: 0.5)
                     )
+
+                if item.auto_discovered == true {
+                    Text("自动点亮")
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundColor(Self.litFolderColor)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(Self.litFolderColor.opacity(colorScheme == .dark ? 0.16 : 0.11)))
+                }
 
                 if item.open_sessions > 0 {
                     HStack(spacing: 3.5) {
@@ -4386,6 +4435,31 @@ struct WorkspaceListView: View {
                     .buttonStyle(.plain)
                     .help("在访达中定位该目录")
                 }
+
+                Button(action: {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        pendingRemoveWorkspaceId = isConfirmingRemove ? nil : item.id
+                    }
+                }) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(
+                            isConfirmingRemove
+                                ? Color(nsColor: .systemRed)
+                                : GlassPalette.secondaryLabel
+                        )
+                        .frame(width: 22, height: 22)
+                        .background(
+                            Circle().fill(
+                                isConfirmingRemove
+                                    ? Color(nsColor: .systemRed).opacity(colorScheme == .dark ? 0.22 : 0.14)
+                                    : GlassPalette.microCapsuleFill(colorScheme)
+                            )
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(vm.isBusyAction)
+                .help("移除此工作区（不会删除磁盘源码，且不再自动加入）")
             }
 
             if !item.root.isEmpty {
@@ -4397,46 +4471,81 @@ struct WorkspaceListView: View {
                     .textSelection(.enabled)
             }
 
-            HStack(spacing: 8) {
-                if item.total_knowledge > 0 {
-                    HStack(spacing: 4) {
-                        Button(action: { vm.showKindDefinition("memo") }) {
-                            Text("经验 \(item.memos)")
-                        }
-                        .buttonStyle(.plain)
-                        .help("点击查看「经验」定义")
-                        Text("·")
-                        Button(action: { vm.showKindDefinition("claim") }) {
-                            Text("实证 \(item.claims)")
-                        }
-                        .buttonStyle(.plain)
-                        .help("点击查看「实证」定义")
-                        Text("·")
-                        Button(action: { vm.showKindDefinition("solution") }) {
-                            Text("机器任务 \(item.solutions)")
-                        }
-                        .buttonStyle(.plain)
-                        .help("点击查看「机器任务」定义")
-                    }
-                    .font(.system(size: 10))
-                    .foregroundColor(GlassPalette.secondaryLabel)
-                } else {
-                    Text("已接入 · 会话排障与验证后自动沉淀本地经验")
+            if isConfirmingRemove {
+                HStack(spacing: 8) {
+                    Text("移出工作区并清理其经验记录？（不会删除源码，也不再自动加入）")
                         .font(.system(size: 10))
-                        .foregroundColor(GlassPalette.tertiaryLabel)
+                        .foregroundColor(Color(nsColor: .systemRed))
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button("取消") {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            pendingRemoveWorkspaceId = nil
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(GlassPalette.secondaryLabel)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(Capsule().fill(GlassPalette.microCapsuleFill(colorScheme)))
+
+                    Button("确认移除") {
+                        let target = item.id
+                        pendingRemoveWorkspaceId = nil
+                        vm.removeWorkspace(target)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+                    .background(Capsule().fill(Color(nsColor: .systemRed)))
+                    .disabled(vm.isBusyAction)
                 }
-                Spacer()
-                Text(
-                    !item.exists
-                        ? "目录缺失"
-                        : (item.authorized ? "已点亮生效" : "未授权")
-                )
-                .font(.system(size: 10, weight: .medium))
-                .foregroundColor(
-                    !item.exists
-                        ? Color(nsColor: .systemOrange)
-                        : (item.authorized ? GlassPalette.onlineDot : GlassPalette.tertiaryLabel)
-                )
+                .padding(.top, 2)
+            } else {
+                HStack(spacing: 8) {
+                    if item.total_knowledge > 0 {
+                        HStack(spacing: 4) {
+                            Button(action: { vm.showKindDefinition("memo") }) {
+                                Text("经验 \(item.memos)")
+                            }
+                            .buttonStyle(.plain)
+                            .help("点击查看「经验」定义")
+                            Text("·")
+                            Button(action: { vm.showKindDefinition("claim") }) {
+                                Text("实证 \(item.claims)")
+                            }
+                            .buttonStyle(.plain)
+                            .help("点击查看「实证」定义")
+                            Text("·")
+                            Button(action: { vm.showKindDefinition("solution") }) {
+                                Text("机器任务 \(item.solutions)")
+                            }
+                            .buttonStyle(.plain)
+                            .help("点击查看「机器任务」定义")
+                        }
+                        .font(.system(size: 10))
+                        .foregroundColor(GlassPalette.secondaryLabel)
+                    } else {
+                        Text("已接入 · 会话排障与验证后自动沉淀本地经验")
+                            .font(.system(size: 10))
+                            .foregroundColor(GlassPalette.tertiaryLabel)
+                    }
+                    Spacer()
+                    Text(
+                        !item.exists
+                            ? "目录缺失"
+                            : (item.authorized ? "已点亮生效" : "未授权")
+                    )
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(
+                        !item.exists
+                            ? Color(nsColor: .systemOrange)
+                            : (item.authorized ? GlassPalette.onlineDot : GlassPalette.tertiaryLabel)
+                    )
+                }
             }
         }
         .padding(11.5)
