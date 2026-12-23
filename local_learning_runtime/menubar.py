@@ -364,6 +364,8 @@ def menubar_list(store: Store, kind: str, days: Optional[int] = None) -> Dict[st
         items = []
         for item in learning_digest(store, None, days)["items"]:
             prefix = {"new": "新经验", "revised": "已修订", "observation": "实测记录"}[item["change"]]
+            if item.get("needs_correction"):
+                prefix += " · 已暂停，待纠正"
             if item["basis"] == "inferred":
                 prefix += " · 推断待验证"
             items.append({"workspace": item["workspace"], "subject": item["subject"], "kind": item["kind"],
@@ -382,7 +384,10 @@ def _frequent_knowledge(store: Store, lookup: _TitleCatalog, clock: datetime) ->
     # Join the current version before counting: a popular retired version cannot promote its replacement.
     rows = store.db.execute("""
         WITH current_items(kind,workspace,subject,version) AS (
-            SELECT 'memo',workspace,id,version FROM memos WHERE lifecycle=?
+            SELECT 'memo',workspace,id,version FROM memos m WHERE lifecycle=? AND NOT EXISTS (
+                SELECT 1 FROM memory_events f WHERE f.workspace=m.workspace AND f.subject=m.id
+                AND f.kind='memo' AND f.version=m.version AND f.event='reader_feedback'
+                AND f.source='local-reader' AND f.reason='needs_correction')
             UNION ALL
             SELECT 'solution',workspace,id,version FROM solutions WHERE lifecycle=?
         )
@@ -1083,6 +1088,7 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
     ask = None
     steps: List[str] = []
     related_claims: List[Dict[str, str]] = []
+    feedback = None
 
     if kind == "memo":
         from .memos import lesson_sections, verify_memo_live
@@ -1115,6 +1121,11 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
             integrity_status = "BLOCKED"
             integrity_label = "已阻断 · " + str(exc)[:72]
 
+        if lifecycle == "active":
+            from .feedback import rating_for
+            feedback = rating_for(store, resolved_ws, subject, version)
+            if feedback == "needs_correction":
+                integrity_label = "已暂停复用 · 等待纠正这条经验"
         ver_obj = spec["verification"]
         method_label = {"source_symbol_contract": "源码核对", "test_case": "测试记录",
                         "incident_fix": "问题修复记录"}.get(ver_obj["method"], ver_obj["method"])
@@ -1140,7 +1151,11 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
                    "请用一句话概括值得记住的结论，解释原因和适用范围，标出仍待验证的推断。"
                    "先展示建议修订的内容，等我确认后再用 memo-revise 保存。")
         if "lesson" in spec:
+            from .reflection import lesson_changes, same_source_lessons
             guide[1:1] = lesson_sections(spec)
+            supporting.extend(lesson_changes(store, spec, version))
+            if integrity_status == "PASS":
+                supporting.extend(same_source_lessons(store, spec))
             sections = guide + supporting
             note = "源码锚点只核对出处。请结合当前情境判断这条经验是否适用。"
         display_title = title
@@ -1233,7 +1248,7 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
         guide, supporting = sections[:1], sections[1:]
         note = "这是在记录条件下得到的结论；在其他版本或环境使用前，需要重新核对。"
         if prov.get("kind") == "runtime_observation" and integrity_status == "PASS":
-            ask = (f"请复核 NooMesh 工作区 {resolved_ws} 的验证记录 {subject}（版本 {version}）。"
+            ask = (f"请用 local_learning_draft 复核 NooMesh 工作区 {resolved_ws} 的验证记录 {subject}（版本 {version}）。"
                    "用一句话说明当时验证了什么。若能从工作经历中提炼出可复用做法，"
                    "请给出标题、适用范围、依据和下次可尝试的步骤，标明原因是否为推断。"
                    "缺少证据时保留为观察，先给我看草稿，确认后才发布 Memo。")
@@ -1461,7 +1476,8 @@ def menubar_item_detail(store: Store, kind: str, subject: str,
         "workspace": resolved_ws,
         "title": title,
         "reading": {"title": display_title, "note": note, "steps": steps, "guide": guide, "supporting": supporting,
-                    "ask": ask, "related_claims": related_claims},
+                    "ask": ask, "related_claims": related_claims,
+                    **({"feedback": feedback} if feedback else {})},
         "version": version,
         "lifecycle": lifecycle,
         "integrity_status": integrity_status,
@@ -1793,8 +1809,13 @@ def open_live_portal(store: Store, workspace: Optional[str] = None,
     from .context import knowledge_revision
     from .reflection import learning_digest
     # Expiration from the seven-day reading list also invalidates the cached page.
-    recent = learning_digest(store, target_ws, 7)["items"]
-    rev = digest(canonical([knowledge_revision(store), recent]).encode())[:12]
+    recent = learning_digest(store, target_ws, 7)
+    # Include stable feedback state even for an older lesson outside the digest window.
+    ratings = list(store.db.execute(
+        "SELECT subject,version,reason FROM memory_events WHERE workspace=? AND kind='memo' "
+        "AND event='reader_feedback' ORDER BY subject,version", (target_ws,)))
+    snapshot = [knowledge_revision(store), recent["items"], recent["review"], [list(row) for row in ratings]]
+    rev = digest(canonical(snapshot).encode())[:12]
     base_dir = store.home / "portal-live"
     base_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     out_dir = base_dir / f"{target_ws.replace('/', '_')}-{rev}"

@@ -4,6 +4,7 @@ import copy
 import json
 import os
 import subprocess
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -176,34 +177,84 @@ def _run_dream_collectors(store: Store, workspace: str, root: Path,
     return outcomes
 
 
+_TOOL_SIGNAL_NOTICE = "仅反映工具返回状态，任务是否完成和原因均待核实。"
+# Only these fixed descriptions can appear in a reader-facing title. Tool names
+# may be custom strings, so never interpolate names, arguments or diagnostics.
+_TOOL_TITLES = {
+    "bash": "终端命令", "run_in_terminal": "终端命令", "exec_command": "终端命令",
+    "read": "文件读取", "read_file": "文件读取", "view": "文件读取",
+    "edit": "文件编辑", "apply_patch": "文件编辑", "write_file": "文件编辑",
+    "test": "测试工具", "run_tests": "测试工具", "build": "构建工具",
+    "search": "搜索工具", "grep": "搜索工具",
+}
+
+
+def _tool_recoveries(rows):
+    """Read newest first. A later failure cancels an older recovery for that pair."""
+    latest = {}
+    for row in rows:
+        tool = row["tool"]
+        if not tool.strip() or tool.strip().casefold() == "unknown":
+            continue
+        key = (row["task_run"], tool)
+        if key not in latest:
+            latest[key] = row["result_type"]
+        elif latest[key] == "success" and row["result_type"] == "failure":
+            latest[key] = "counted"
+            yield row
+
+
 def _collect_turnarounds(store: Store, workspace: str, limit: int = 8) -> List[Dict[str, Any]]:
     episodes: List[Dict[str, Any]] = []
     tasks = store.db.execute(
-        "SELECT id,title,state,updated_at FROM task_runs WHERE workspace=? "
-        "ORDER BY updated_at DESC LIMIT 64", (workspace,)).fetchall()
+        "SELECT id,title FROM task_runs WHERE workspace=? ORDER BY updated_at DESC,id LIMIT 64",
+        (workspace,))
     for task in tasks:
         traces = store.db.execute(
-            "SELECT tool,result_type,detail,created_at FROM tool_traces "
-            "WHERE task_run=? ORDER BY created_at ASC, rowid ASC", (task["id"],)).fetchall()
-        first_fail_idx = next((i for i, row in enumerate(traces)
-                               if row["result_type"] == "failure"), None)
-        if first_fail_idx is None:
+            "SELECT task_run,tool,result_type,detail FROM tool_traces WHERE task_run=? "
+            "AND result_type IN ('failure','success') ORDER BY created_at DESC,rowid DESC LIMIT 256",
+            (task["id"],))
+        failure = next(_tool_recoveries(traces), None)
+        if failure is None:
             continue
-        recovery = [row["tool"] for row in traces[first_fail_idx + 1:]
-                    if row["result_type"] == "success"]
-        if not recovery and task["state"] != "PASS":
-            continue
-        first_fail = traces[first_fail_idx]
         episodes.append({
-            "task_run": task["id"],
-            "title": task["title"][:120],
-            "failed_tool": first_fail["tool"],
-            "error_signature": first_fail["detail"][:200],
-            "recovered_via": list(dict.fromkeys(recovery))[:3],
+            "task_run": task["id"], "title": task["title"][:120],
+            "failed_tool": failure["tool"], "error_signature": failure["detail"][:200],
+            "recovered_via": [failure["tool"]], "basis": "tool_signal", "notice": _TOOL_SIGNAL_NOTICE,
         })
         if len(episodes) >= limit:
             break
     return episodes
+
+
+def recovery_candidates(store: Store, workspace: str, since: str, until: str) -> List[Dict[str, Any]]:
+    """Bounded, workspace-local signals for human review. Never publish or infer a fix."""
+    store.workspace(workspace)
+    start, end = parsed(since), parsed(until)
+    require(start is not None and end is not None and start <= end, "Invalid recovery interval")
+    rows = store.db.execute(
+        "SELECT r.task_run,r.tool,r.result_type FROM tool_traces r JOIN task_runs t ON t.id=r.task_run "
+        "WHERE t.workspace=? AND r.created_at>=? AND r.created_at<=? "
+        "AND r.result_type IN ('failure','success') ORDER BY r.created_at DESC,r.rowid DESC LIMIT 4096",
+        (workspace, start.isoformat(), end.isoformat()))
+    tasks = {}
+    for row in _tool_recoveries(rows):
+        tasks.setdefault(row["tool"], set()).add(row["task_run"])
+    # Count by exact tool identity first. Two unrelated custom tools must never
+    # make one recurring signal merely because their public labels coincide.
+    results = []
+    seen = set()
+    for tool in sorted(tasks, key=lambda name: (-len(tasks[name]), name)):
+        label = _TOOL_TITLES.get(tool, "同一工具")
+        if len(tasks[tool]) < 2 or label in seen:
+            continue
+        seen.add(label)
+        results.append({"title": label + "先报错后返回成功，复核两次调用的输入和条件",
+                        "task_count": len(tasks[tool]), "status": "FOR_REVIEW",
+                        "basis": "tool_signal", "notice": _TOOL_SIGNAL_NOTICE})
+        if len(results) >= 3:
+            break
+    return results
 
 
 def dream_pass(store: Store, workspace: str, apply: bool = False,
@@ -216,6 +267,7 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
     reanchorable: List[Dict[str, Any]] = []
     reanchored: List[Dict[str, Any]] = []
     broken_anchors: List[Dict[str, Any]] = []
+    held_memos = set()
 
     for row in store.db.execute(
             "SELECT * FROM memos WHERE workspace=? AND lifecycle='active' ORDER BY id",
@@ -227,6 +279,9 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
             broken_anchors.append({"kind": "memo", "id": row["id"], "reason": str(exc)})
             continue
         health = assess(store, workspace, "memo", row["id"])
+        if health["status"] in ("REVIEW_REQUIRED", "BLOCKED"):
+            held_memos.add(row["id"])
+            continue
         needs_refresh = bool(ver["anchor_drift"]) or health["review_due"] or health["status"] == "EXPIRED"
         if not needs_refresh:
             continue
@@ -255,6 +310,11 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
                     (workspace, row["id"])).fetchone()
                 require(current is not None and current["version"] == row["version"],
                         "Concurrent memo update during dream-pass")
+                # New feedback can arrive without changing the memo's version.
+                if assess(store, workspace, "memo", row["id"])["status"] in ("REVIEW_REQUIRED", "BLOCKED"):
+                    held_memos.add(row["id"])
+                    reanchorable.pop()
+                    continue
                 store.db.execute(
                     "UPDATE memos SET version=?,body=?,fingerprint=?,updated_at=? "
                     "WHERE workspace=? AND id=?",
@@ -365,15 +425,20 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
 
     if apply and (reanchored or theme_repairs):
         view = build_view(store)
+    excluded = held_memos | {entry["id"] for entry in broken_anchors if entry["kind"] == "memo"}
     unmapped = sorted(
         k for k, v in view["nodes"].items()
         if v["workspace"] == workspace and v["kind"] in ("solution", "memo", "claim")
         and v["status"] in ("active", "verified") and k not in covered_nodes
+        and (v["kind"] != "memo" or v["detail"]["spec"]["id"] not in excluded)
     )
     turnarounds = _collect_turnarounds(store, workspace)
+    end = parsed(now())
+    signals = recovery_candidates(store, workspace, (end - timedelta(days=7)).isoformat(), end.isoformat())
     comparisons = reflection_groups(node["detail"]["spec"] for node in view["nodes"].values()
                                     if node["workspace"] == workspace and node["kind"] == "memo"
-                                    and node["status"] == "active")
+                                    and node["status"] == "active"
+                                    and node["detail"]["spec"]["id"] not in excluded)
     if apply:
         from .investigation import sync_hook_investigation_time
         sync_hook_investigation_time(store, workspace=workspace)
@@ -385,11 +450,13 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
         "reanchorable": reanchorable[:24],
         "reanchored": reanchored[:24],
         "broken_anchors": broken_anchors[:24],
+        "held_memo_count": len(held_memos),
         "theme_repairs": theme_repairs[:16],
         "bloat_warnings": bloat_warnings[:16],
         "unmapped_verified_count": len(unmapped),
         "unmapped_verified_sample": unmapped[:12],
         "turnaround_episodes": turnarounds,
+        "recovery_candidates": signals,
         "compare_lessons": comparisons,
         "collector_runs": collector_runs,
         "model_calls": 0,
@@ -400,6 +467,8 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
         comparisons.pop()
     while len(canonical(result).encode()) > MAX_PACKET_BYTES and result["turnaround_episodes"]:
         result["turnaround_episodes"].pop()
+    while len(canonical(result).encode()) > MAX_PACKET_BYTES and signals:
+        signals.pop()
     while len(canonical(result).encode()) > MAX_PACKET_BYTES and result["broken_anchors"]:
         result["broken_anchors"].pop()
     return result

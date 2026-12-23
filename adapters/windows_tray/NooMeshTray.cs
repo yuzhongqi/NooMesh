@@ -6,6 +6,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows;
 using System.Windows.Controls;
@@ -868,6 +869,9 @@ namespace NooMeshTray
         private Dictionary<string, object> _timeReport;
         private Dictionary<string, object> _catalogData;
         private Dictionary<string, object> _detailData;
+        private bool _detailReadFailed;
+        private int _detailRequest;
+        private Task _detailQueue = Task.FromResult(0);
 
         private string _screen = "overview"; // overview | hits | time | teams | dream | workspaces | catalog | detail
         private string _previousScreen = "overview";
@@ -1193,14 +1197,28 @@ namespace NooMeshTray
             });
         }
 
-        private void OpenDetailView(string kind, string subject, string workspace)
+        private void OpenDetailView(string kind, string subject, string workspace, string rating = null, int version = 0)
         {
             if (_screen != "detail") _previousScreen = _screen;
             _screen = "detail";
             _detailData = null;
+            _detailReadFailed = false;
+            int request = ++_detailRequest;
             RenderAll();
-            RunBackground(delegate
+            // Order reads after pending feedback, even if the user reopens the same memo.
+            _detailQueue = _detailQueue.ContinueWith(delegate(Task previous)
             {
+                if (kind == "memo" && rating != null && version > 0 && !string.IsNullOrEmpty(workspace))
+                {
+                    Dictionary<string, object> receipt = _cli.ExecuteJson("memo-feedback", subject,
+                        "--workspace", workspace, "--expected-version", version.ToString(), "--rating", rating, "--approve");
+                    bool saved = JsonHelpers.Str(receipt, "status", "") == "RECORDED"
+                        && JsonHelpers.Str(receipt, "rating", "") == rating;
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        ShowToast(saved ? "反馈已保存到本机" : "反馈未保存，请核对最新版本后重试");
+                    }));
+                }
                 List<string> args = new List<string> { "menubar-item", "--kind", kind, "--subject", subject };
                 if (!string.IsNullOrEmpty(workspace))
                 {
@@ -1210,13 +1228,16 @@ namespace NooMeshTray
                 Dictionary<string, object> data = _cli.ExecuteJson(args.ToArray());
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
-                    if (_screen == "detail")
+                    if (_screen == "detail" && request == _detailRequest)
                     {
-                        _detailData = data;
+                        _detailReadFailed = data == null || JsonHelpers.Str(data, "kind", "") != kind
+                            || JsonHelpers.Str(data, "id", "") != subject
+                            || (!string.IsNullOrEmpty(workspace) && JsonHelpers.Str(data, "workspace", "") != workspace);
+                        _detailData = _detailReadFailed ? null : data;
                         RenderAll();
                     }
                 }));
-            });
+            }, TaskScheduler.Default);
         }
 
         public void RunOpenPortal()
@@ -2261,7 +2282,7 @@ namespace NooMeshTray
 
             if (_detailData == null)
             {
-                root.Children.Add(BuildEmptyState("正在读取完整知识经验…", ""));
+                root.Children.Add(BuildEmptyState(_detailReadFailed ? "读取最新详情失败，请返回列表重试" : "正在读取完整知识经验…", ""));
                 return root;
             }
 
@@ -2291,6 +2312,29 @@ namespace NooMeshTray
             if (!string.IsNullOrEmpty(note))
             {
                 ov.Children.Add(new TextBlock { Text = note, FontSize = 11, Foreground = _theme.SecondaryText, TextWrapping = TextWrapping.Wrap });
+            }
+            string feedback = JsonHelpers.Str(reading, "feedback", "");
+            if (kind == "memo" && JsonHelpers.Str(_detailData, "lifecycle", "") == "active" && !string.IsNullOrEmpty(feedback))
+            {
+                string memoId = JsonHelpers.Str(_detailData, "id", "");
+                string memoWorkspace = JsonHelpers.Str(_detailData, "workspace", "");
+                int memoVersion = JsonHelpers.Int(_detailData, "version", 0);
+                ov.Children.Add(new TextBlock { Text = "反馈仅存本机。「需修正」会暂停复用，保留原文。", FontSize = 11,
+                    Foreground = _theme.SecondaryText, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 4) });
+                WrapPanel choices = new WrapPanel();
+                string[] ratings = { "helpful", "not_applicable", "needs_correction" };
+                string[] labels = { "有帮助", "不适用", "需修正" };
+                for (int i = 0; i < ratings.Length; ++i)
+                {
+                    string rating = ratings[i];
+                    bool selected = feedback == rating;
+                    Action save = null;
+                    if (!selected)
+                        save = delegate { OpenDetailView("memo", memoId, memoWorkspace, rating, memoVersion); };
+                    choices.Children.Add(MakePillButton(labels[i], null, selected ? "\u2713" : null,
+                        _theme.AccentBrush, selected ? "当前反馈" : "保存到本机", save));
+                }
+                ov.Children.Add(choices);
             }
             sp.Children.Add(MakeCard(ov, new Thickness(11), null));
 

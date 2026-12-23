@@ -12,7 +12,7 @@ DEFAULTS = {
     "runtime": {"max_age_seconds": 7 * 86400, "review_after_seconds": 3 * 86400},
     "remote": {"max_age_seconds": 86400, "review_after_seconds": 12 * 3600},
 }
-MEMO_EVENTS = ("memo_published", "anchor_refreshed", "memo_imported")
+MEMO_EVENTS = ("memo_published", "anchor_refreshed", "memo_imported", "reader_feedback")
 OBSERVABLE = ("retrieved", "expanded", "selected", "executed", "verified_success", "failure", "rejected")
 
 
@@ -238,6 +238,11 @@ def assess(store: Store, workspace: str, kind: str, subject: str,
             (subject,)).fetchone():
         state = "BLOCKED"
         reasons.append("Conflicting or superseding observation requires reconciliation")
+    if kind == "memo" and state != "BLOCKED":
+        from .feedback import rating_for
+        if rating_for(store, workspace, subject, ref["version"]) == "needs_correction":
+            state = "REVIEW_REQUIRED"
+            reasons.append("Reader requested a correction to this memo version")
     if last_failure and state != "BLOCKED" and (verified is None or last_failure >= verified):
         state = "REVIEW_REQUIRED"
         reasons.append("A failed execution is newer than the last successful verification")

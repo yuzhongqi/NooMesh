@@ -4,8 +4,10 @@ import json
 from datetime import timedelta
 from typing import Any, Dict, Optional
 
-from .core import MAX_PACKET_BYTES, Store, canonical, now, require
+from .core import MAX_PACKET_BYTES, RuntimeErrorBase, Store, canonical, now, require
 from .lifecycle import parsed
+from .feedback import feedback_summary, rating_for
+from .outcomes import verified_reuse
 
 
 def learning_digest(store: Store, workspace: Optional[str], days: int = 1) -> Dict[str, Any]:
@@ -36,10 +38,12 @@ def learning_digest(store: Store, workspace: Optional[str], days: int = 1) -> Di
     for row in rows:
         spec = json.loads(row["body"])
         lesson = spec.get("lesson", {})
+        held = rating_for(store, row["workspace"], row["id"], row["version"]) == "needs_correction"
         items.append({"kind": "memo", "workspace": row["workspace"], "subject": row["id"], "version": row["version"],
                       "title": spec["title"], "published_at": row["occurred_at"],
                       "change": "new" if row["written_version"] == 1 else "revised",
                       "basis": lesson.get("basis", "unspecified"), "why": lesson.get("why"),
+                      "needs_correction": held,
                       "verification": spec["verification"]["summary"],
                       "takeaway": lesson.get("transfer", spec["rule"]), "when": spec["when"]})
     # Only locally attested, published milestones may contribute an observation.
@@ -69,7 +73,13 @@ def learning_digest(store: Store, workspace: Optional[str], days: int = 1) -> Di
                       "verification": "请打开验证记录，查看当时的条件和证据。",
                       "takeaway": "原因待提炼。复用前请比较当前环境和当时的条件。"})
     items.sort(key=lambda item: (item["published_at"], item["workspace"], item["subject"]), reverse=True)
-    return {"schema": "llr.learning_digest.v1", "workspace": workspace, "days": days,
+    review = {}
+    if workspace is not None:
+        from .dream import recovery_candidates
+        bounds = (store, workspace, start.isoformat(), end.isoformat())
+        review = {"feedback": feedback_summary(*bounds), "solution_runs": verified_reuse(*bounds),
+                  "recovery_candidates": recovery_candidates(*bounds)}
+    return {"schema": "llr.learning_digest.v1", "workspace": workspace, "days": days, "review": review,
             "observation_count": sum(item["kind"] == "claim" for item in items),
             "since": start.isoformat(), "until": end.isoformat(), "items": items,
             "counts": {k: sum(i["change"] == k for i in items) for k in ("new", "revised")},
@@ -88,10 +98,67 @@ def digest_page(store: Store, workspace: str, days: int, cursor: int) -> Dict[st
         page["items"].append(items[index])
         if len(canonical(page).encode()) > MAX_PACKET_BYTES - 32:
             page["items"].pop()
-            require(bool(page["items"]), "Lesson exceeds the MCP packet budget. Use the local reading list.")
+            if not page["items"]:
+                # Preserve the entire lesson before optional comparison signals.
+                page["items"].append(items[index])
+                page["review"] = {"omitted": True}
+                require(len(canonical(page).encode()) <= MAX_PACKET_BYTES - 32,
+                        "Lesson exceeds the MCP packet budget. Use the local reading list.")
+                continue
             page["next_cursor"] = index
             break
     return page
+
+
+def lesson_changes(store: Store, spec: dict, version: int) -> list:
+    """Compare against the last distinct explanation, ignoring source-only maintenance."""
+    def fields(body):
+        lesson = body.get("lesson", {})
+        return {"标题": body["title"], "适用场景": body["when"], "建议": body["rule"],
+                "陷阱": body["trap"], "原因": lesson.get("why"), "依据类型": lesson.get("basis"),
+                "迁移做法": lesson.get("transfer"), "验证说明": body["verification"]["summary"]}
+
+    current = fields(spec)
+    for row in store.db.execute(
+            "SELECT version,body FROM memo_versions WHERE workspace=? AND id=? AND version<? "
+            "ORDER BY version DESC LIMIT 32", (spec["workspace"], spec["id"], version)):
+        previous = fields(json.loads(row["body"]))
+        changed = [key for key, value in current.items() if previous[key] != value]
+        if changed:
+            return [{"label": "这条经验如何变化", "icon": "clock.arrow.circlepath",
+                     "body": f"与第 {row['version']} 版相比，修订了{'、'.join(changed)}。"}]
+    return []
+
+
+def same_source_lessons(store: Store, spec: dict) -> list:
+    """For reading only. A shared source location is a comparison, never corroboration."""
+    def anchors(body):
+        return {(a["path"], a["sha256"], symbol) for a in body["verification"]["anchors"]
+                for symbol in a.get("symbols", [])}
+
+    from .memos import verify_memo_live
+    keys = anchors(spec)
+    if not keys:
+        return []
+    titles = []
+    for row in store.db.execute(
+            "SELECT id,body FROM memos WHERE workspace=? AND lifecycle='active' AND id!=? "
+            "ORDER BY updated_at DESC,id", (spec["workspace"], spec["id"])):
+        other = json.loads(row["body"])
+        if not keys.intersection(anchors(other)):
+            continue
+        try:
+            if verify_memo_live(store, spec["workspace"], row["id"])["anchor_drift"]:
+                continue
+        except (RuntimeErrorBase, OSError, ValueError):
+            continue
+        prefix = "推断待验证 · " if other.get("lesson", {}).get("basis") == "inferred" else ""
+        titles.append(prefix + other["title"])
+        if len(titles) == 3:
+            break
+    if not titles:
+        return []
+    return [{"label": "同一源码位置的经验，仅供对照", "icon": "link", "body": "\n".join(titles)}]
 
 
 def reflection_groups(specs, limit: int = 8) -> list:

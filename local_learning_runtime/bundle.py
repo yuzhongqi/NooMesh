@@ -130,10 +130,13 @@ def export_bundle(store: Store, workspace: Optional[str] = None,
     tok_profiles = build_token_profiles(store, workspace=ws)
 
     # 1) Active Memos + lineage chain
+    from .feedback import rating_for
     memos_out: List[Dict[str, Any]] = []
     for row in store.db.execute(
         "SELECT * FROM memos WHERE workspace=? AND lifecycle='active' ORDER BY id", (ws,)
     ):
+        if rating_for(store, ws, row["id"], row["version"]) == "needs_correction":
+            continue
         spec = json.loads(row["body"])
         safe_spec, redactions = sanitize(spec, key)
         require(not redactions, f"Memo {row['id']} contains unredacted sensitive data")

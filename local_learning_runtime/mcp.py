@@ -20,6 +20,13 @@ from .structural_gates import audit_diff
 from . import __version__
 
 TOOLS = [
+    {"name": "local_learning_draft",
+     "description": "Prepare a read-only Memo draft for one attested workspace observation. "
+                    "Explain only supported conclusions. Ask the reader to review missing fields and "
+                    "uncertain causes before any separate publication.",
+     "inputSchema": {"type": "object", "properties": {
+         "workspace": {"type": "string"}, "claim": {"type": "string"}},
+         "required": ["workspace", "claim"], "additionalProperties": False}},
     {"name": "local_learning_digest",
      "description": "Review what we learned in one workspace over 24 hours or seven days. "
                     "Explain each takeaway in the reader's language, preserve uncertainty, and refer "
@@ -172,6 +179,9 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
         if params["name"] == "local_learning_search":
             result = search(store, Path(args["cwd"]), args["query"], args["session"],
                             args.get("conditions"))
+        elif params["name"] == "local_learning_draft":
+            from .drafts import draft_from_claim
+            result = draft_from_claim(store, args["workspace"], args["claim"])
         elif params["name"] == "local_learning_digest":
             result = digest_page(store, args["workspace"], args.get("days", 1), args.get("cursor", 0))
         elif params["name"] == "local_learning_maintenance":

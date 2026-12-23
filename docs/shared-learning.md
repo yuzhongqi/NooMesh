@@ -80,3 +80,59 @@ Existing v1 Memos keep their original fields. Their digest uses the rule and mar
 Dream groups distinct active Memos by shared tags and offers up to eight groups for comparison. If a group spans different sets of source paths and every entry has the same takeaway, it can suggest that wording as a candidate. Review the individual examples before generalizing. This deterministic pass neither invents a cause nor publishes a rule.
 
 Optionally add `"memo_id": "language"` to a workspace rule in a [rulepack](../schemas/rulepack.v1.schema.json). A matching diff violation can point to the current lesson from the owning workspace. Check its `source_status` separately from the diff verdict. Missing or stale knowledge leaves the finding intact. This link does not run checks on its own, change CI, or grant permission to execute a validator.
+
+## Complete the learning loop
+
+### P0 · Rate, correct and teach a lesson
+
+Open an active Memo in the macOS menu bar or Windows tray to rate the version you actually read. Each version keeps one local reaction. Repeated clicks have no effect. A later choice replaces that reaction. Feedback stays on the machine and cannot renew source evidence or count as successful execution.
+
+| Rating | Effect |
+| --- | --- |
+| 有帮助 / `helpful` | Record that this explanation helped. |
+| 不适用 / `not_applicable` | Record a mismatch without disabling a rule that may fit another situation. |
+| 需修正 / `needs_correction` | Pause automated use, homepage recommendation, Dream refresh and bundle export for this version. The original remains readable. |
+
+The same actions are available through the CLI. A version conflict means the lesson changed while open. Read the new version before rating it. To remove a correction hold, choose a different rating or publish a corrected version with `memo-revise`. Revision details identify changed fields and up to three related Memos that still match the same file, source digest and symbol in this workspace.
+
+```sh
+llr memo-feedback language --workspace example/generic --expected-version 2 --rating needs_correction --approve
+```
+
+### P1 · Draft from real work
+
+A host agent can request a draft with the read-only `local_learning_draft` MCP tool and the `workspace` and `claim` from a reading list. The CLI also accepts a locally summarized review. Both return a preview. The optional `--output` creates a new private file outside Git containing just the Memo for editing. No automatic publication or network call occurs.
+
+```sh
+llr lesson-draft --workspace example/generic --claim <claim-id> --output "$HOME/observation-draft.json"
+llr lesson-draft --workspace example/generic --review review.json --output "$HOME/review-draft.json"
+```
+
+A checked observation supplies the recorded fact and available source anchors. The runtime checks the local producer, evidence, scope and current file digests. Use the `missing` list to complete the rationale, scope and practical advice with the developer. Do not assign a cause to a passing check alone.
+
+For `--review`, supply a workspace-relative JSON path. The following synthetic example assumes that `settings.py` declares `class Settings`. Keep summaries private and exclude raw conversations, links and account data. The optional `review_id` is a short local reference. The default basis is `inferred`.
+
+```json
+{
+  "workspace": "example/generic",
+  "review_id": "PR-42",
+  "id": "account-preferences",
+  "title": "Reload preferences when switching accounts",
+  "when": "The active user changes in a running app.",
+  "decision": "Reload preferences for the selected account.",
+  "why": "A shared settings object can outlive a session.",
+  "trap": "A cold launch test misses account changes.",
+  "transfer": "Switch between accounts with different preferences and compare the result.",
+  "path": "settings.py",
+  "symbols": ["class Settings"],
+  "tags": ["preferences"]
+}
+```
+
+Read the draft before using `llr memo-propose "$HOME/review-draft.json" --expected-version 0 --approve`. This is a separate, explicit write. An outdated source requires another review.
+
+### P2 · Measure what happened
+
+In a workspace digest, `review.feedback` counts the latest rating for each version in the selected period. `review.solution_runs` separates verified local reuses, failed executions, incomplete evidence and verification trials. Reading a lesson does not imply adoption. The execution count requires matching local receipts, parameters, a versioned contract and evidence. It makes no claim that a particular Memo caused the outcome.
+
+Dream and `review.recovery_candidates` surface at most three repeated signals when the same tool reports failure and then success in at least two distinct tasks. The bounded scan covers up to 4,096 recent trace entries. It reports neither raw tool output nor task success. The seven-day portal presents these signals as questions for the reader to investigate.
