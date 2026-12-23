@@ -22,7 +22,7 @@ jobs:
           - python: "3.12"
             os: windows-latest
           - python: "3.12"
-            os: macos-15
+            os: macos-15-intel
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
