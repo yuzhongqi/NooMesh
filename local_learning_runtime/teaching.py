@@ -64,7 +64,7 @@ def _revision(store):
     """)]
     settings = [list(row) for row in store.db.execute(
         "SELECT key,value FROM state WHERE key GLOB 'teaching*:*' OR key GLOB 'episodes:*' "
-        "OR key GLOB 'host_dream:*' OR key GLOB 'tutor:*' ORDER BY key")]
+        "OR key GLOB 'host_dream:*' OR key GLOB 'tutor:*' OR key GLOB 'local_capture:*' ORDER BY key")]
     return digest(canonical([stamps, settings]).encode())[:24]
 
 
@@ -76,7 +76,10 @@ def today_summary(store: Store, workspace: Optional[str]):
         view = _home(store, workspace, 1, parsed(now()), preview=True)
     except (RuntimeErrorBase, ValueError, KeyError):
         return None
-    return dict({k: view[k] for k in ("workspace", "date", "headline", "count")}, revision=_revision(store))
+    from .readiness import dream_status, reader_headline
+    status = dream_status(store, workspace)
+    return {"workspace": workspace, "date": view["date"], "count": view["count"],
+            "pending": status["pending"], "headline": reader_headline(view, status), "revision": _revision(store)}
 
 
 def _eligible(store, view, subject=None):

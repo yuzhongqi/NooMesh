@@ -520,6 +520,7 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
                     "verdict": diff_report["verdict"],
                     "violations": diff_report["violations"][:8],
                 }
+    hints = None
     if event == "userPromptSubmitted" and isinstance(prompt, str):
         epoch, _, _ = _session_epoch(store, session, pending_prompt=prompt_text)
         if port_info["is_porting"]:
@@ -558,7 +559,10 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
                 store, workspace, port_info["reference_platforms"], epoch
             )
         elif client == "codex-hooks":
-            context = packet(store, Path(cwd), prompt_text, session, level=2, budget=2000)
+            from .growth import codex_packet_budget, prompt_hints
+            # Reserve before packet() records which memories were actually recalled.
+            hints = prompt_hints(store, workspace, client)
+            context = packet(store, Path(cwd), prompt_text, session, level=2, budget=codex_packet_budget(hints))
         else:
             context = None
     if event == "postToolUse":
@@ -727,7 +731,7 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
     if event in ("userPromptSubmitted", "postToolUse"):
         # Only explicitly configured workspaces have a job or a coaching policy.
         from .growth import turn_context
-        context = turn_context(store, workspace, session, client, event, context,
+        context = turn_context(store, workspace, session, client, event, context, hints=hints,
                                paths=touched_paths if event == "postToolUse" and tool_name in EDIT_TOOLS else (),
                                reviewing=event == "postToolUse" and is_git_or_pr_stage)
     codex_wait = None

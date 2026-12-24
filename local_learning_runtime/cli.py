@@ -882,7 +882,10 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
     if args.command == "learning-home":
         from .teaching import learning_home
         from .review import review_cards
+        from .readiness import dream_status, reader_headline
         view = learning_home(store, args.workspace, args.days)
+        view["dream_status"] = dream_status(store, args.workspace)
+        view["headline"] = reader_headline(view, view["dream_status"])
         view["review_cards"] = review_cards(store, args.workspace, view.get("review_queue", ()))
         if args.days == 7:
             from .progress import growth_report, weekly_lines
