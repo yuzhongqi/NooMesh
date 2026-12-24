@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
 
 from .activity import has_external_work, route_tool
-from .chat_scope import associate_chat, chat_turn
+from .chat_scope import associate_chat, chat_turn, link_pull_request
+from .pr_event import created_pr
 from .chat_catalog import agent_hint
 from .core import Store, RuntimeErrorBase, canonical, digest, now, require
 from .discovery import (_git_toplevel, discover, federated_workspaces, infer_platform,
@@ -393,6 +394,11 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
                or payload.get("thread-id") or payload.get("thread_id"))
     cwd = payload.get("cwd")
     require(isinstance(session, str), "Client did not supply a stable session ID")
+    if event == "postToolUse":
+        url = created_pr(payload)
+        if url:
+            link_pull_request(store, session, url)
+            return {}
     chat_event = event in ("userPromptSubmitted", "notify")
     if chat_event and (not isinstance(cwd, str) or not cwd.strip() or not Path(cwd).expanduser().is_dir()):
         cwd = ""  # A text-only chat must never inherit the Host process directory.
@@ -478,7 +484,7 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
             and not prompt.lstrip().startswith("<system_notification>")):
         topic_turn = chat_turn(session, payload, prompt)
         if topic_turn:
-            topic = associate_chat(store, session, topic_turn, prompt, primary=found.get("workspace"))
+            topic = associate_chat(store, session, topic_turn, prompt, primary=found.get("workspace"), user_event=True)
             if topic["external"] or topic["status"] == "AMBIGUOUS":
                 # Content affects just this turn. Never execute, publish or rebind the launcher by topic.
                 if not topic.get("replay"):
@@ -491,7 +497,7 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
                         "schema": "llr.chat_scope.v1", "workspace": topic["workspace"], "basis": topic["basis"],
                         "notice": "Topic for this turn only. Keep file operations scoped to actual paths."})
                 return {}
-            if event == "userPromptSubmitted" and topic["status"] == "NO_MATCH":
+            if event == "userPromptSubmitted" and topic["status"] in ("NO_MATCH", "SUGGESTED"):
                 topic_hint = agent_hint(store, session, topic_turn, found.get("workspace"))
     if not cwd:
         _record_receipt(store, client, session, event, None, payload, bool(topic_hint), "no_chat_target")

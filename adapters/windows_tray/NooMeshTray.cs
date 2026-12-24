@@ -3288,7 +3288,7 @@ namespace NooMeshTray
                 Cursor = Cursors.Hand,
                 Child = new TextBlock
                 {
-                    Text = "任意 Git 仓库开发中会自动点亮；也可将项目文件夹拖入此处或点击手动接入\nNooMesh 将自动识别项目类型并点亮本地经验库",
+                    Text = "拖入文件夹或点击添加，聊天只会关联已接入的工作区\nNooMesh 将自动识别项目类型并点亮本地经验库",
                     FontSize = 11,
                     Foreground = _theme.SecondaryText,
                     TextAlignment = TextAlignment.Center,

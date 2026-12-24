@@ -952,8 +952,8 @@ def forget_workspace(store: Store, workspace: str, approve: bool, *,
         store.db.execute("DELETE FROM context_views")
         # Keep a neutral boundary if deleting this topic would reactivate an earlier project.
         store.db.execute("UPDATE client_receipts SET workspace=NULL,body='{}' WHERE workspace=? "
-                         "AND event='chatScope' AND rowid IN (SELECT max(rowid) FROM client_receipts "
-                         "WHERE event='chatScope' GROUP BY session)", (workspace,))
+                         "AND event IN ('chatScope','chatPullRequest') AND rowid IN (SELECT max(rowid) FROM client_receipts "
+                         "WHERE event IN ('chatScope','chatPullRequest') GROUP BY session)", (workspace,))
         for table in ("evidence", "legacy_intake", "client_receipts", "discoveries", "sessions"):
             store.db.execute("DELETE FROM " + table + " WHERE workspace=?", (workspace,))
         for table, field in (("candidates", "body"), ("questions", "task")):

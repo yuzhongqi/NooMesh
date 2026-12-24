@@ -41,14 +41,14 @@ class ChatScopeTests(unittest.TestCase):
         return status(self.store, workspace=ws)["tasks"]
 
     def test_chat_only_projects_switch_without_any_file_or_tool_event(self):
-        self.notify("one", "讨论一下Cedar的设计思路")
+        self.notify("one", "讨论一下cedar/generic的设计思路")
         self.notify("two", "继续")
-        self.notify("three", {"role": "user", "content": "Design a Lighthouse dashboard"})
-        self.notify("one", "讨论一下Cedar的设计思路")
+        self.notify("three", {"role": "user", "content": "Design a lighthouse/generic dashboard"})
+        self.notify("one", "讨论一下cedar/generic的设计思路")
         self.assertEqual(self.scopes()["current"], self.b)
         self.assertEqual(self.scopes()["projects"], [{"workspace": self.b, "turns": 1},
-                                                    {"workspace": self.a, "turns": 2}])
-        self.assertEqual((len(self.tasks(self.a)), len(self.tasks(self.b))), (2, 1))
+                                                    {"workspace": self.a, "turns": 1}])
+        self.assertEqual((len(self.tasks(self.a)), len(self.tasks(self.b))), (1, 1))
         self.assertIsNone(chat_workspaces(self.store, "another")["current"])
         self.assertTrue(all(t["state"] == "AWAITING_EVIDENCE" and not t["milestones"]
                             for t in self.tasks(self.a) + self.tasks(self.b)))
@@ -77,24 +77,24 @@ class ChatScopeTests(unittest.TestCase):
         second = self.root / "RiverNotes"
         for folder in (first, second):
             folder.mkdir()
-        self.notify("one", "Discuss North Beacon layouts")
+        self.notify("one", "Discuss northbeacon/generic layouts")
         self.assertIsNone(self.scopes()["current"])
         added = menubar_add_workspaces(self.store, [first, second], approve=True)["added"]
         a, b = [item["workspace"] for item in added]
-        self.notify("two", "Discuss North Beacon layouts")
-        self.notify("two", "Discuss North Beacon layouts")
+        self.notify("two", "Discuss northbeacon/generic layouts")
+        self.notify("two", "Discuss northbeacon/generic layouts")
         self.assertEqual(self.scopes()["current"], a)
         self.assertEqual(self.badges(), {self.a: 0, self.b: 0, a: 1, b: 0})
-        self.notify("three", "聊一下RiverNotes的下一版")
+        self.notify("three", "聊一下rivernotes/generic的下一版")
         self.assertEqual(self.badges(), {self.a: 0, self.b: 0, a: 0, b: 1})
         menubar_remove_workspace(self.store, b, approve=True)
         self.assertIsNone(self.scopes()["current"])
         self.notify("four", "继续")
-        self.notify("five", "Discuss RiverNotes")
+        self.notify("five", "Discuss rivernotes/generic")
         self.assertEqual(self.badges(), {self.a: 0, self.b: 0, a: 0})
         menubar_add_workspaces(self.store, [second], approve=True)
         self.assertEqual(self.badges()[b], 0)
-        self.notify("six", "Discuss RiverNotes")
+        self.notify("six", "Discuss rivernotes/generic")
         self.assertEqual(self.badges()[b], 1)
         self.assertFalse(self.store.db.execute("SELECT 1 FROM workspace_aliases").fetchone())
         self.assertEqual(tuple(self.store.db.execute("SELECT cwd,workspace FROM live_sessions").fetchone()),
@@ -103,12 +103,12 @@ class ChatScopeTests(unittest.TestCase):
     def test_badge_uses_only_one_owner_and_the_same_heartbeat_as_the_session_card(self):
         from datetime import datetime, timedelta, timezone
         self.cwd = self.root / "cedar"
-        self.notify("one", "Discuss Lighthouse features")
+        self.notify("one", "Discuss lighthouse/generic features")
         stamp = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
         with self.store.transaction():
             self.store.db.execute("UPDATE live_sessions SET heartbeat_at=?", (stamp,))
         self.assertEqual(self.badges(), {self.a: 0, self.b: 1})
-        self.notify("two", "Discuss Cedar design")
+        self.notify("two", "Discuss cedar/generic design")
         self.assertEqual(self.badges(), {self.a: 1, self.b: 0})
         with self.store.transaction():
             self.store.db.execute("UPDATE live_sessions SET client='copilot',heartbeat_at=?", (stamp,))
@@ -117,7 +117,7 @@ class ChatScopeTests(unittest.TestCase):
     def test_registered_launcher_and_chat_activity_are_separate(self):
         self.cwd = self.root / "cedar"
         base = {"session_id": self.chat, "cwd": str(self.cwd), "turn_id": "turn"}
-        text = "How should Lighthouse handle a slow network?"
+        text = "How should lighthouse/generic handle a slow network?"
         result = hook(self.store, "codex-hooks", "userPromptSubmitted", dict(base, prompt=text))
         self.assertIn(self.b, result["hookSpecificOutput"]["additionalContext"])
         hook(self.store, "codex-hooks", "postToolUse", dict(base, tool_name="exec_command",
@@ -131,13 +131,13 @@ class ChatScopeTests(unittest.TestCase):
         self.notify("two", "Compare Cedar and Lighthouse")
         self.assertIsNone(self.scopes()["current"])
         self.assertFalse(self.tasks(self.a))
-        self.notify("three", "Review Cedar storage")
+        self.notify("three", "Review cedar/generic storage")
         self.assertEqual(self.scopes()["current"], self.a)
         self.assertEqual(len(self.tasks(self.a)), 1)
 
     def test_copilot_prompt_with_no_turn_id_scopes_and_minimizes(self):
         event = {"sessionId": self.chat, "cwd": str(self.cwd), "timestamp": 3,
-                 "prompt": "Lighthouse settings token=private_value"}
+                 "prompt": "lighthouse/generic settings token=private_value"}
         for _ in range(2):
             hook(self.store, "copilot", "userPromptSubmitted", event)
         entry, = self.tasks(self.b)
@@ -152,7 +152,7 @@ class ChatScopeTests(unittest.TestCase):
 
     def test_no_checkout_or_tools_needed_and_no_assistant_matching(self):
         event = {"thread-id": "plain-chat", "turn-id": "one", "input-messages": [{
-            "role": "user", "content": [{"type": "input_text", "text": "Compare Cedar releases"}]}]}
+            "role": "user", "content": [{"type": "input_text", "text": "Compare cedar/generic releases"}]}]}
         hook(self.store, "codex", "notify", event)
         hook(self.store, "codex", "notify", {**event, "turn-id": "two", "input-messages": [
             {"role": "assistant", "text": "Lighthouse"}]})
@@ -161,14 +161,20 @@ class ChatScopeTests(unittest.TestCase):
         self.assertFalse(self.tasks(self.b))
         self.assertFalse(self.store.db.execute("SELECT * FROM discoveries").fetchall())
 
-    def test_agent_can_use_meaning_without_a_literal_name_or_checkout(self):
+    def test_agent_needs_an_observed_work_target_to_confirm_a_topic(self):
         data = {"session": self.chat, "turn": "design", "workspace": self.b,
                 "title": "Discuss the previously proposed dashboard layout"}
         def mcp(name, args):
             result = respond(self.store, {"method": "tools/call", "params": {"name": name, "arguments": args}})
             return json.loads(result["content"][0]["text"])
         item = mcp("local_chat_activity", data)
-        self.assertEqual(item["basis"], "agent")
+        self.assertEqual(item["status"], "UNCONFIRMED")
+        self.assertFalse(self.scopes()["projects"])
+        self.assertFalse(self.tasks(self.b))
+        mcp("local_work_activity", {"session": self.chat, "turn": "design", "path": str(self.root / "lighthouse"),
+                                    "title": data["title"]})
+        item = mcp("local_chat_activity", data)
+        self.assertEqual(item["basis"], "work_target")
         self.assertEqual(mcp("local_chat_workspaces", {"session": self.chat})["current"], self.b)
         report = dispatch(self.store, parser().parse_args(["chat-workspaces", "--session", self.chat]))
         self.assertEqual(report, self.scopes())

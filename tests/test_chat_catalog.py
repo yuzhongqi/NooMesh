@@ -40,7 +40,7 @@ class ChatCatalogTests(unittest.TestCase):
         msg = {"method": "tools/call", "params": {"name": name, "arguments": kwargs}}
         return json.loads(respond(self.store, msg)["content"][0]["text"])
 
-    def test_new_chat_can_reason_about_unnamed_project_and_reuse_the_turn(self):
+    def test_agent_suggestion_without_evidence_does_not_assign_a_project(self):
         self.assertIn("local_chat_catalog", respond(self.store, {"method": "initialize"})["instructions"])
         self.assertFalse(chat_workspaces(self.store, "fresh")["projects"])
         prompt = "大船满载的话，退潮之前要预留多少时间离港？"
@@ -57,19 +57,19 @@ class ChatCatalogTests(unittest.TestCase):
         selected, = [entry for entry in options if "Sailing routes" in entry["topics"]]
         result = self.mcp("local_chat_activity", session=hint["session"], turn=hint["turn"],
                           title="满载时选择出港时间", workspace=selected["workspace"])
-        self.assertEqual(result["basis"], "agent")
+        self.assertEqual(result["status"], "UNCONFIRMED")
         hook(self.store, "codex", "notify", {"thread-id": "fresh", "turn-id": "one", "input-messages": [prompt]})
-        self.assertEqual(chat_workspaces(self.store, "fresh")["current"], self.b)
-        self.assertEqual(len(status(self.store)["tasks"]), 1)
+        self.assertIsNone(chat_workspaces(self.store, "fresh")["current"])
+        self.assertFalse(status(self.store)["tasks"])
         self.assertFalse(self.store.db.execute("SELECT 1 FROM discoveries").fetchone())
 
-    def test_notify_only_matches_project_topics_without_an_agent_or_explicit_name(self):
-        for turn, text, expected in [("one", "Does this shelf have enough inventory?", self.a),
-                                     ("two", "How strong are the currents in the harbor?", self.b),
-                                     ("three", "Translate the word 'welcome'", None)]:
+    def test_weak_topic_signals_and_mentions_never_create_tasks(self):
+        for turn, text in enumerate(("Does this shelf have enough inventory?", "Sailing routes",
+                                     "Translate the word 'welcome'", "Orchid", "Orchid versus Saffron")):
+            turn = str(turn)
             hook(self.store, "codex", "notify", {"thread-id": "chat", "turn-id": turn, "input-messages": [text]})
-            self.assertEqual(chat_workspaces(self.store, "chat")["current"], expected)
-        self.assertEqual(len(status(self.store)["tasks"]), 2)
+            self.assertIsNone(chat_workspaces(self.store, "chat")["current"])
+        self.assertFalse(status(self.store)["tasks"])
         self.assertFalse(self.store.db.execute("SELECT 1 FROM claims").fetchone())
 
     def test_registry_refresh_and_private_material_never_leaks_through_catalog(self):

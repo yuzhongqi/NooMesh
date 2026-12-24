@@ -107,6 +107,8 @@ class WorktreeDiscoveryTests(unittest.TestCase):
         self.assertEqual(discover(self.store, private, "probe")["status"], "UNKNOWN_WORKSPACE")
 
     def test_separate_git_directory_still_supports_auto_discovery(self):
+        policy = self.store.home / "automation.json"
+        policy.write_text(json.dumps(dict(json.loads(policy.read_text()), auto_discover_workspaces=True)))
         separate = self.home / "separate"
         subprocess.run(["git", "init", "--separate-git-dir", str(self.home / "storage"), str(separate)],
                        capture_output=True, check=True)

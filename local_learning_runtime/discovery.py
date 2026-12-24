@@ -319,7 +319,7 @@ def observe_active_repo(
         return None
 
     policy = _load_automation_data(store)
-    if policy.get("auto_discover_workspaces", True) is False:
+    if policy.get("auto_discover_workspaces") is not True:
         return None
     ignored = {
         str(Path(p).expanduser().resolve())

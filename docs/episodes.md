@@ -17,29 +17,20 @@ If the task count is zero, check the directory the client sends with each event.
 
 ### Classify a chat by topic
 
-The **Workspaces** list is the project catalog. Use **Add workspace** or drag in a folder, including a folder without Git. Both manually added folders and automatically discovered repositories participate once authorized and available. The next conversation turn sees changes to the list.
+The **Workspaces** list defines the scope. Add a folder to make it eligible. Chat matching never adds a folder, grants permissions or creates a directory alias. Automatic registration of active repositories is a separate opt-in preference (`auto_discover_workspaces` in the local automation policy). It defaults to off.
 
-Each folder’s session count follows the current topic of each visible session. When no topic matches, the count uses the session’s registered directory if it has one. A session counts once. Switching topics moves the count without changing directory bindings.
+When a supported tool creates a pull request, NooMesh checks the structured success result against the Git origin of each eligible folder. The host, owner or organization, project and repository must agree. A subfolder in a monorepo needs a changed file inside that folder. An unresolved or ambiguous match creates no association. Replaying a result keeps one link per conversation and PR without generating tasks, lessons or success claims.
 
-NooMesh checks each user prompt or Codex completion notification against the current set of authorized local workspaces. A design conversation can belong to a project even if the chat has no directory and the agent has opened no files. Project IDs, distinct project and repository names, named themes, aliases and distinctive source symbols in active Memos provide matching signals. No project is built into the matcher.
+If the client does not deliver tool events, the active agent can pass the actual URL returned by creation to `local_chat_pull_request`. The local check verifies the repository and scope. The reporting client supplies the creation evidence. NooMesh does not query the hosting service. A URL in chat, a suggested workspace or similar words alone cannot link a PR.
 
-A unique match associates that turn with the project. A short follow-up such as “continue” can use the last clear topic in the same conversation for 30 minutes. A different subject ends that continuity. An ambiguous comparison leaves the turn unclassified. Earlier associations stay visible in the chat history while their projects remain authorized. The session card identifies a topic that differs from the directory. The original checkout still controls file operations and validators.
-
-For example, a developer may ask “How strong are the currents near the harbor?” from a chat with no checkout. NooMesh can associate this discussion with a project whose theme describes tides and harbor currents. A second project about rail timetables stays separate. Shared clues across several projects leave the topic open.
-
-The local matcher checks for several distinctive terms together in a theme, active Memo or verified solution. For a new folder without those records it can examine the first 4 KiB of a regular top-level README locally. It skips symbolic links. This fallback uses word overlap and can miss a paraphrase.
-
-An active agent can recognize a topic from context even when no name appears in the latest message. On a new topic it can call `local_chat_catalog` to compare the discussion with all eligible projects. The catalog returns project IDs, platforms and short filtered labels from saved themes, active Memos and verified solutions. It excludes paths, README content, task history and prompts. The active client can see these labels. Supported prompt hooks provide a reminder and a turn ID when the local match is inconclusive. A client that sends only an end notification can run local matching but cannot inject a prompt into the finished turn.
-
-The agent can provide a short title through `local_chat_activity` and include the known workspace ID when confident. An unauthorized ID or conflicting project is rejected. Use `local_chat_workspaces` to read this conversation’s current and earlier projects. The equivalent CLI commands are available for clients without MCP.
+`local_chat_workspaces` returns the links for the current conversation. The active session badge follows the project while the working directory remains unchanged. Each visible session counts once. Removing a workspace removes its associations.
 
 ```sh
-llr chat-catalog
-llr chat-activity --session chat-123 --turn turn-6 --title "Discuss the Beacon release plan"
-llr chat-workspaces --session chat-123
+llr chat-pr --session "$SESSION_ID" --url "$CREATED_PR_URL" --path "$CHANGED_FILE"
+llr chat-workspaces --session "$SESSION_ID"
 ```
 
-The local matcher uses no model. It processes bounded user text from connected clients and never scans historical chat files. A matched discussion outside the active checkout saves a short, sanitized task title and the match basis. It cannot authorize execution, publish a lesson or attest success. Supplying the same session and turn ID for tool activity reuses the project’s record.
+For other work, the client can identify a project through an actual tool target or the user’s explicit workspace ID. A short follow-up can retain a confirmed topic without creating a new task. Catalog labels, folder names, similar project descriptions and source terms are discovery hints only. The active agent can read filtered labels through `local_chat_catalog`. The catalog excludes file content, raw paths, task history and prompts.
 
 ### Work across projects in one chat
 
