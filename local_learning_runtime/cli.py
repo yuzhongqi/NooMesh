@@ -364,6 +364,7 @@ def parser() -> argparse.ArgumentParser:
     incoming.add_argument("event")
     states = commands.add_parser("task-status")
     states.add_argument("--task-run")
+    states.add_argument("--workspace")
     projection = commands.add_parser("graph")
     projection.add_argument("--workspace", required=True)
     lookup = commands.add_parser("search")
@@ -781,7 +782,7 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
     if args.command == "ingest":
         return ingest(store, read_json(args.event))
     if args.command == "task-status":
-        return status(store, args.task_run)
+        return status(store, args.task_run, args.workspace)
     if args.command == "graph":
         return graph(store, args.workspace)
     if args.command == "search":

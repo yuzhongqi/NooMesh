@@ -2,6 +2,43 @@
 
 An episode is a private draft of one task. Two clients can contribute to the same task when they use the same workspace and stable task ID. Replaying a summary creates no extra evidence. A dismissed or published version stays closed.
 
+## Check an empty task history
+
+Registration starts local capture. It does not replay earlier chats. Dream can organize captured episodes and tool signals, but a search receipt, a Git commit or a completed turn alone cannot prove an outcome.
+
+```sh
+llr dream-status --workspace example/generic
+llr task-status --workspace example/generic
+```
+
+The status report separates recorded tasks, the number of those added as notes, and unverified Git commits. The workspace filter runs before the 50-row limit. Without a workspace or task ID, the client feed excludes Git history.
+
+If the task count is zero, check the directory the client sends with each event. Open the registered checkout or a linked Git worktree. NooMesh checks both Git pointers against the registered primary repository. Direct workspace registrations and aliases have priority. Validators and locally routed solutions still require the registered checkout. A Codex completion notification with a stable turn ID and a user prompt can fill in a missing prompt event in an unambiguous workspace. Redelivery reuses the same task. The task awaits evidence.
+
+A chat started elsewhere may keep its original working directory even when a tool targets another project. To keep one task from a mixed chat, give it a stable ID and a short title. This does not bind future turns or copy the conversation. The timestamp records when the note was added.
+
+```sh
+llr task-note --workspace example/generic --task source-check --title "Check source drift before publishing a lesson" --approve
+```
+
+### Recover local Git activity
+
+Preview up to five sample titles and the number of eligible commits before importing. The default scan covers the latest 100 non-merge commits reachable from the registered repository’s local HEAD. The limit can range from 1 to 500. Only commits matching the configured Git author email are eligible. A registered subdirectory cannot import its parent repository.
+
+```sh
+llr git-history preview --workspace example/generic --limit 200
+llr git-history import --workspace example/generic --limit 200 --approve
+```
+
+Each entry keeps the commit ID, original commit time and a short title. Detected sensitive titles are replaced by a commit reference. NooMesh stores these entries as `HISTORICAL_UNVERIFIED`. It does not fetch remotes, save diffs or message bodies, reconstruct chats, or publish lessons from commit titles. Repeated scans skip existing IDs. A rewritten commit with a new ID is a new entry.
+
+For an authorized workspace, `enable` imports once and repeats that bounded scan during applied Dream passes, including scheduled idle runs. A changed author setting pauses imports until you review and enable again. Status checks and Dream previews never scan Git. Disabling the scan preserves existing history. Forgetting the workspace clears history and the preference.
+
+```sh
+llr git-history enable --workspace example/generic --limit 200 --approve
+llr git-history disable --workspace example/generic --approve
+```
+
 ## Local capture reminders
 
 In **What We Learned**, select an authorized workspace with no Dream host. Choose **开启本地收尾提醒** to add a brief reminder to future supported Codex or Copilot prompts. The agent can then propose a local episode when a decision or a correction is worth keeping. The prompt hook preserves room for pending jobs and reader questions before filling the remaining context with recalled knowledge.

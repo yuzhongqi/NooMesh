@@ -5,8 +5,9 @@ import subprocess
 import sys
 
 from .core import MAX_PACKET_BYTES, RuntimeErrorBase, canonical, identifier, require
+from .history import DEFAULT_LIMIT, git_history, record_task
 
-COMMANDS = ("dream-status", "capture-hints", "episode", "dream-host", "dream-job", "study",
+COMMANDS = ("task-note", "git-history", "dream-status", "capture-hints", "episode", "dream-host", "dream-job", "study",
             "strategy", "learning-action", "growth-report")
 
 
@@ -20,6 +21,11 @@ def add_commands(commands):
         return p
 
     command("dream-status")
+    note = command("task-note")
+    note.add_argument("--task", required=True)
+    note.add_argument("--title", required=True)
+    history = command("git-history", ("preview", "import", "enable", "disable"))
+    history.add_argument("--limit", type=int, default=DEFAULT_LIMIT)
     reminder = command("capture-hints", ("enable", "disable"))
     weekly = command("growth-report")
     weekly.add_argument("--days", type=int, default=7)
@@ -248,6 +254,10 @@ def _strategy(store, args):
 def dispatch(store, args, read_json):
     ws = args.workspace
     store.workspace(ws)
+    if args.command == "task-note":
+        return record_task(store, ws, args.task, args.title, args.approve)
+    if args.command == "git-history":
+        return git_history(store, ws, args.action, args.limit, args.approve)
     if args.command == "dream-status":
         from .readiness import dream_status
         return dream_status(store, ws)

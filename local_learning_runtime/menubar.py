@@ -20,6 +20,7 @@ from .core import (RuntimeErrorBase, Store, canonical, digest, file_digest, iden
 from .inbox import load_inbox_config
 from .investigation import time_gauge_summary, time_report, time_summary
 from .knowledge import export_portal
+from .learning import HISTORY
 from .lifecycle import event_kind, parsed
 from .notifier import default_machine_name, evaluate_teams_network_gate, load_notifier_config
 from .platform_compat import (detached_popen_kwargs, is_lock_held, open_path_in_os,
@@ -539,7 +540,7 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
     session_titles: Dict[str, str] = {}
     fallback_short_titles: Dict[str, str] = {}
     for row in store.db.execute(
-        "SELECT session,title FROM task_runs ORDER BY updated_at DESC LIMIT 200"
+        "SELECT session,title FROM task_runs WHERE state<>? ORDER BY updated_at DESC LIMIT 200", (HISTORY,)
     ):
         sid = row["session"]
         cleaned = _clean_task_title(row["title"])
@@ -1548,7 +1549,7 @@ def menubar_hits_detail(store: Store, hours: int = 24) -> Dict[str, Any]:
     session_titles: Dict[str, str] = {}
     fallback_short_titles: Dict[str, str] = {}
     for row in store.db.execute(
-        "SELECT session,title FROM task_runs ORDER BY updated_at DESC LIMIT 250"
+        "SELECT session,title FROM task_runs WHERE state<>? ORDER BY updated_at DESC LIMIT 250", (HISTORY,)
     ):
         sid = row["session"]
         cleaned = _clean_task_title(row["title"])

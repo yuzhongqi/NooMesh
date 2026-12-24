@@ -143,8 +143,9 @@ TOOLS = [
          "required": ["cwd", "runner", "session", "task", "milestone"],
          "additionalProperties": False}},
     {"name": "local_learning_status",
-     "description": "Explain task capture, validation, publication and missing evidence.",
-     "inputSchema": {"type": "object", "properties": {"task_run": {"type": "string"}},
+     "description": "Explain task capture and evidence. Scope by workspace to include unverified Git activity.",
+     "inputSchema": {"type": "object", "properties": {"task_run": {"type": "string"},
+                                                    "workspace": {"type": "string"}},
                      "additionalProperties": False}},
     {"name": "local_learning_porting_plan",
      "description": "Mandatory gate before editing production code on cross-platform alignment tasks. "
@@ -274,7 +275,7 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
                                       normalized_inv, args["parameters"], args["conditions"],
                                       time_episode=args.get("time_episode"))
         elif params["name"] == "local_learning_status":
-            result = status(store, args.get("task_run"))
+            result = status(store, args.get("task_run"), args.get("workspace"))
         elif params["name"] == "local_learning_porting_plan":
             result = submit_porting_plan(
                 store,
@@ -315,6 +316,7 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
             require(found["status"] == "DISCOVERED", "Validator workspace discovery: " + found["status"])
             workspace = found["workspace"]
             if params["name"] == "local_learning_validate":
+                require(not found.get("via_worktree"), "Run validators in the registered checkout")
                 result = run_registered(store, workspace, args["runner"], args["session"],
                                         args["task"], args["milestone"])
             else:

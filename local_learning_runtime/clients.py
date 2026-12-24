@@ -15,7 +15,7 @@ from .discovery import (_git_toplevel, discover, federated_workspaces, infer_pla
 from .inbox import inbox_status, register_live_session
 from .learning import (LOW_SALIENCE_TERMS, begin_task, ingest, load_policy,
                        matching_theme_members, privacy_key, record_tool_trace,
-                       relevance_score, search, status, tokenize)
+                       relevance_score, search, tokenize)
 from .notifier import maybe_notify_turn_end, notifier_status
 from .platform_compat import safe_chmod
 from .porting import (EDIT_TOOLS, READ_TOOLS, build_porting_directive,
@@ -42,8 +42,9 @@ def _record_receipt(store: Store, client: str, session: str, event: str,
         "revision": store.revision(), "event": event,
         "host_pid": os.getpid(), "adapter_api": "0.4",
         "context_injected": context_injected,
-        "task_state": [item["state"] for item in status(store)["tasks"]
-                       if item["session"] == session],
+        "task_state": [row[0] for row in store.db.execute(
+            "SELECT state FROM task_runs WHERE session=? AND workspace=? ORDER BY updated_at DESC LIMIT 50",
+            (session, workspace))],
     }
     if gated is not None:
         safe_receipt["gated"] = gated
@@ -341,12 +342,45 @@ def _select_hook_guardrails(
     return envelope
 
 
+def _codex_turn(session: str, payload: Dict[str, Any]) -> Optional[str]:
+    # Hooks and notify spell this differently and can report different timestamps.
+    turn = payload.get("turn_id") or payload.get("turn-id")
+    if (not isinstance(turn, str) or not turn.strip() or len(turn) > 200
+            or payload.get("turn-id", turn) != turn):
+        return None
+    return "turn-codex-" + digest(canonical([session, turn]).encode())[:24]
+
+
+def _notify_run(store: Store, workspace: str, session: str, task: Optional[str], prompt: str) -> Optional[str]:
+    """Only the current turn may close a task or supply a Dream episode."""
+    latest = store.db.execute(
+        "SELECT id,workspace,task,title,state FROM task_runs WHERE session=? "
+        "ORDER BY updated_at DESC,rowid DESC LIMIT 1", (session,)).fetchone()
+    if latest and latest["task"] == task:
+        return latest["id"] if latest["workspace"] == workspace else None
+    if not task or not prompt.strip() or prompt.lstrip().startswith("<system_notification>"):
+        return None
+    if latest and store.db.execute("SELECT 1 FROM task_runs WHERE session=? AND task=?",
+                                   (session, task)).fetchone():
+        return None  # Late delivery for an earlier turn.
+    title = sanitize(prompt, privacy_key(store))[0]
+    if latest:
+        # Older prompt hooks had no turn ID. Reuse a matching run conservatively.
+        if (latest["workspace"] == workspace and re.fullmatch(r"turn-[a-f0-9]{24}", latest["task"])
+                and latest["title"] == title):
+            return latest["id"]
+        if latest["state"] == "in_progress":
+            return None
+    return begin_task(store, workspace, session, task, title[:200])
+
+
 def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
          defer_codex_wait: bool = False) -> Dict[str, Any]:
     if os.environ.get("NOOMESH_DREAM_CHILD"):
         return {}
     require(len(canonical(payload).encode()) <= 256_000, "Hook input exceeds 256000 bytes")
-    session = payload.get("sessionId") or payload.get("session_id") or payload.get("thread-id")
+    session = (payload.get("sessionId") or payload.get("session_id")
+               or payload.get("thread-id") or payload.get("thread_id"))
     cwd = payload.get("cwd")
     require(isinstance(session, str) and isinstance(cwd, str),
             "Client did not supply stable session ID/cwd; event not recorded")
@@ -362,8 +396,8 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
             last_msg = msgs[-1]
             if isinstance(last_msg, str):
                 prompt = last_msg
-            elif isinstance(last_msg, dict):
-                prompt = str(last_msg.get("content") or last_msg.get("text") or "")
+            elif isinstance(last_msg, dict) and last_msg.get("role", "user") == "user":
+                prompt = last_msg.get("content") or last_msg.get("text")
     if event == "subagentStart" and not prompt:
         agent_parts = [
             str(payload.get(k) or "")
@@ -378,12 +412,14 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
             agent_parts.append(str(parent_task["title"]))
         prompt = " ".join(p for p in agent_parts if p.strip())
     prompt_text = prompt[:2000] if isinstance(prompt, str) else ""
-    if event in ("sessionStart", "userPromptSubmitted", "postToolUse", "agentStop", "notify"):
+    turn = _codex_turn(session, payload) if client in ("codex", "codex-hooks") else None
+    notify = client == "codex" and event == "notify"
+    if event in ("sessionStart", "userPromptSubmitted", "postToolUse", "agentStop", "notify") and not notify:
         register_live_session(
             store, session, client=client, cwd=cwd,
-            title=prompt_text if event in ("userPromptSubmitted", "notify") else "",
-            state="idle" if event in ("sessionStart", "agentStop", "notify") else "active",
-            touch_activity=(event in ("userPromptSubmitted", "notify")),
+            title=prompt_text if event == "userPromptSubmitted" else "",
+            state="idle" if event in ("sessionStart", "agentStop") else "active",
+            touch_activity=(event == "userPromptSubmitted"),
         )
     if event == "userPromptSubmitted" and client in ("codex", "codex-hooks"):
         set_codex_remote_turn(store, session, False)
@@ -416,7 +452,7 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
         ) else None)
     )
     found = discover(store, Path(cwd), session, inferred)
-    if found["status"] != "DISCOVERED" and sticky_plat is not None:
+    if found["status"] != "DISCOVERED" and sticky_plat is not None and not notify:
         # Active sessions keep their bound target workspace across cross-platform porting prompts,
         # short follow-ups ("1，2都改"), subagents, and tool/stop events.
         if event != "sessionStart" and (inferred is None or port_info["is_porting"]):
@@ -436,13 +472,15 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
                     auto_ws = observe_active_repo(store, Path(cwd), signal="edit", session=session)
         if auto_ws is not None:
             found = discover(store, Path(cwd), session, inferred)
-            if found["status"] == "DISCOVERED":
+            if found["status"] == "DISCOVERED" and not notify:
                 register_live_session(
                     store, session, client=client, cwd=cwd,
                     title=prompt_text if event == "userPromptSubmitted" else "",
                     state="active", touch_activity=False,
                 )
     if found["status"] != "DISCOVERED":
+        if notify and not previous_ws_row:
+            register_live_session(store, session, client=client, cwd=cwd, title=prompt_text, touch_activity=True)
         if found["status"] == "AMBIGUOUS" and event in ("sessionStart", "userPromptSubmitted"):
             candidates = found.get("candidates", [])
             if not any(is_workspace_relevant(store, item["workspace"], item["platform"], prompt_text)
@@ -457,7 +495,8 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
             codex_wait = (maybe_start_codex_relay(store, session, None, payload)
                           if client == "codex-hooks" and event == "agentStop" else None)
             maybe_notify_turn_end(store, client, session, None)
-            _record_receipt(store, client, session, event, None, payload, False)
+            _record_receipt(store, client, session, event, None, payload, False,
+                            found["status"].lower() if notify else None)
             if codex_wait and codex_wait.get("run_id"):
                 if defer_codex_wait:
                     return {"_await_relay": codex_wait}
@@ -476,12 +515,18 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
         return {"additionalContext": canonical(found)} if event == "sessionStart" else {}
     workspace = found["workspace"]
     load_policy(store, workspace)
-    if (event in ("sessionStart", "userPromptSubmitted") and found.get("via_alias")
-            and sticky_ws is None and not port_info["is_porting"]
+    if ((event in ("sessionStart", "userPromptSubmitted") or notify) and found.get("via_alias")
+            and (notify or sticky_ws is None) and not port_info["is_porting"]
             and not is_workspace_relevant(store, workspace, found["platform"], prompt_text)):
         _record_receipt(store, client, session, event, workspace, payload, False,
-                        "alias_irrelevant", prompt_text)
+                        "alias_irrelevant", "" if notify else prompt_text)
         return {}
+    if notify:
+        run_id = _notify_run(store, workspace, session, turn, prompt_text)
+        if run_id is None and (turn or previous_ws_row):
+            _record_receipt(store, client, session, event, workspace, payload, False, "unmatched_turn")
+            return {}
+        register_live_session(store, session, client=client, cwd=cwd, title=prompt_text, touch_activity=True)
     if event == "sessionStart":
         if payload.get("source") in ("new", "startup"):
             _session_epoch(store, session, reset_epoch=True)
@@ -527,12 +572,12 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
             cur_ep, cur_pstate, _ = get_porting_state(store, session)
             if cur_pstate != "PLANNED":
                 set_porting_state(store, session, "NEEDS_PLAN", port_info["reference_platforms"])
-        title, _ = sanitize(prompt[:2000], privacy_key(store))
-        task = "turn-" + digest(canonical([session, payload.get("turn_id"),
-                                           payload.get("timestamp"), prompt]).encode())[:24]
-        begin_task(store, workspace, session, task, title)
+        task = turn or "turn-" + digest(canonical([session, payload.get("turn_id"),
+                                                   payload.get("timestamp"), prompt]).encode())[:24]
+        begin_task(store, workspace, session, task, prompt_text)
         policy = load_policy(store, workspace)
-        if client == "codex-hooks" and policy.get("local_first_readonly") is True:
+        if (client == "codex-hooks" and not found.get("via_worktree")
+                and policy.get("local_first_readonly") is True):
             from .solutions import route, execute_solution, get_solution, all_steps
             decision = route(store, Path(cwd), prompt.strip(), session)
             if decision["status"] == "LOCAL_READY":
@@ -743,8 +788,12 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
             queue_turn(store, workspace)
         # End-of-turn is not proof of task success. Preserve completed milestones separately.
         with store.transaction():
-            store.db.execute("UPDATE task_runs SET state='AWAITING_EVIDENCE',updated_at=? "
-                             "WHERE workspace=? AND session=? AND state='in_progress'", (now(), workspace, session))
+            if notify:
+                store.db.execute("UPDATE task_runs SET state='AWAITING_EVIDENCE',updated_at=? "
+                                 "WHERE id=? AND state='in_progress'", (now(), run_id))
+            else:
+                store.db.execute("UPDATE task_runs SET state='AWAITING_EVIDENCE',updated_at=? "
+                                 "WHERE workspace=? AND session=? AND state='in_progress'", (now(), workspace, session))
         if client == "codex-hooks" and event == "agentStop":
             codex_wait = maybe_start_codex_relay(store, session, workspace, payload)
         if event in ("agentStop", "notify"):

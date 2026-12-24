@@ -357,6 +357,8 @@ flowchart TD
 
 ### Everyday CLI Commands
 
+If a new workspace has no tasks, [check client capture and preview local Git activity](docs/episodes.md#check-an-empty-task-history).
+
 ```sh
 # Workspace & client lifecycle (vscode-copilot / copilot for VS Code Copilot & Copilot CLI)
 llr workspace-candidates --cwd <path>
@@ -382,6 +384,8 @@ llr anchor <workspace> <relative_file_path> --symbol "<symbol_declaration>"
 llr memo-propose /private/path/memo.json --expected-version 0 --approve
 llr learning-digest --workspace <workspace> --days 7
 llr dream-status --workspace <workspace>
+llr task-status --workspace <workspace>
+llr git-history preview --workspace <workspace>
 llr capture-hints enable --workspace <workspace> --approve
 llr learning-home --workspace <workspace> --days 1
 llr learning-open --workspace <workspace> --days 7

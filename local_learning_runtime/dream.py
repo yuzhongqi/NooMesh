@@ -11,7 +11,8 @@ from typing import Any, Dict, List, Optional
 from .context import DERIVED_THEME_IDS, _theme_anchor_bytes, build_view
 from .core import (MAX_PACKET_BYTES, RuntimeErrorBase, Store, canonical, digest,
                    file_digest, identifier, now, require, require_private_location, workspace_file)
-from .learning import load_policy, privacy_key
+from .history import dream_history
+from .learning import HISTORY, load_policy, privacy_key
 from .lifecycle import SOURCE_PROVENANCE_KINDS, assess, parsed, record as record_usage
 from .memos import verify_memo_spec
 from .reflection import reflection_groups
@@ -207,8 +208,8 @@ def _tool_recoveries(rows):
 def _collect_turnarounds(store: Store, workspace: str, limit: int = 8) -> List[Dict[str, Any]]:
     episodes: List[Dict[str, Any]] = []
     tasks = store.db.execute(
-        "SELECT id,title FROM task_runs WHERE workspace=? ORDER BY updated_at DESC,id LIMIT 64",
-        (workspace,))
+        "SELECT id,title FROM task_runs WHERE workspace=? AND state<>? ORDER BY updated_at DESC,id LIMIT 64",
+        (workspace, HISTORY))
     for task in tasks:
         traces = store.db.execute(
             "SELECT task_run,tool,result_type,detail FROM tool_traces WHERE task_run=? "
@@ -263,6 +264,7 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
             "Explicit approval required to apply offline dream consolidation")
     scope = store.workspace(workspace)
     root = Path(scope["root"])
+    history = dream_history(store, workspace, apply)
     collector_runs = _run_dream_collectors(store, workspace, root, apply=apply)
     reanchorable: List[Dict[str, Any]] = []
     reanchored: List[Dict[str, Any]] = []
@@ -446,6 +448,7 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
     groups = patterns(store, workspace)
     result: Dict[str, Any] = {
         "schema": "llr.dream.v1",
+        "task_history": history,
         "episode_patterns": groups,
         "workspace": workspace,
         "mode": "APPLIED" if apply else "DRY_RUN",
@@ -523,6 +526,7 @@ def run_idle_dreams(store: Store) -> List[Dict[str, Any]]:
             "workspace": workspace,
             "event": "autoDreamPass",
             "host_pid": os.getpid(),
+            "task_history": report["task_history"],
             "reanchored": len(report["reanchored"]),
             "theme_repairs": len(report["theme_repairs"]),
             "broken_anchors": len(report["broken_anchors"]),

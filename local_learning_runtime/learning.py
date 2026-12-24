@@ -19,6 +19,8 @@ from .platform_compat import safe_chmod
 from .privacy import sanitize
 
 MAX_EVENT_BYTES = 128_000
+HISTORY = "HISTORICAL_UNVERIFIED"
+
 RELATIONS = {"supports", "contradicts", "supersedes", "depends_on"}
 EN_STOPWORDS = {
     "a", "i", "an", "and", "are", "as", "at", "be", "been", "being", "by", "can",
@@ -127,6 +129,10 @@ def authorize(store: Store, workspaces: List[str], approve: bool,
     return {"status": "AUTHORIZED_LOCAL_ONLY", "workspaces": policy["workspaces"],
             "auto_dream_source": auto_dream, "dream_interval_seconds": interval,
             "model_calls": 0, "app_actions_authorized": False}
+
+
+def note_session(workspace: str) -> str:
+    return "task-note-" + digest(workspace.encode())[:24]
 
 
 def task_key(workspace: str, session: str, task: str) -> str:
@@ -327,9 +333,21 @@ def ingest(store: Store, event: Dict[str, Any], trusted: bool = False,
     return result
 
 
-def status(store: Store, run_id: Optional[str] = None) -> Dict[str, Any]:
-    rows = store.db.execute("SELECT * FROM task_runs" + (" WHERE id=?" if run_id else "")
-                           + " ORDER BY updated_at DESC LIMIT 50", (run_id,) if run_id else ()).fetchall()
+def status(store: Store, run_id: Optional[str] = None, workspace: Optional[str] = None) -> Dict[str, Any]:
+    filters, params = [], []
+    if workspace is not None:
+        store.workspace(workspace)
+        filters.append("workspace=?")
+        params.append(workspace)
+    if run_id:
+        filters.append("id=?")
+        params.append(run_id)
+    if not filters:
+        # Preserve the existing client task feed even after a large import.
+        filters.append("state<>?")
+        params.append(HISTORY)
+    rows = store.db.execute("SELECT * FROM task_runs WHERE " + " AND ".join(filters)
+                            + " ORDER BY updated_at DESC,rowid DESC LIMIT 50", params).fetchall()
     tasks = []
     for row in rows:
         milestones = [dict(item) for item in store.db.execute(
@@ -342,7 +360,11 @@ def status(store: Store, run_id: Optional[str] = None) -> Dict[str, Any]:
                           invocations=[dict(item) for item in store.db.execute(
                               "SELECT id,state,updated_at FROM validator_invocations WHERE task_run=?",
                               (row["id"],))],
-                          task_end_detected=row["state"] != "in_progress"))
+                          task_end_detected=row["state"] not in ("in_progress", HISTORY)))
+        if row["state"] == HISTORY:
+            tasks[-1].update(source="git", commit=row["task"][4:])
+        elif row["session"] == note_session(row["workspace"]):
+            tasks[-1].update(source="task_note", task_end_detected=False)
     return {"schema": "llr.status.v1", "tasks": tasks,
             "model_calls": 0, "meaning": "Task outcomes derive from milestones, not assistant prose."}
 
@@ -908,8 +930,8 @@ def forget_workspace(store: Store, workspace: str, approve: bool, *,
         store.db.execute("DELETE FROM memos WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM rulepack_versions WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM rulepacks WHERE workspace=?", (workspace,))
-        for prefix in ("local_capture:", "tutor:", "host_dream:", "last_dream:", "teaching_model:", "teaching:1:", "teaching:7:",
-                       "teaching_host:1:", "teaching_host:7:"):
+        for prefix in ("git_history:", "local_capture:", "tutor:", "host_dream:", "last_dream:", "teaching_model:",
+                       "teaching:1:", "teaching:7:", "teaching_host:1:", "teaching_host:7:"):
             store.db.execute("DELETE FROM state WHERE key=?", (prefix + workspace,))
         store.db.execute("DELETE FROM themes WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM preferences WHERE workspace=?", (workspace,))
