@@ -2,6 +2,30 @@
 
 Use the same private queue with either Codex or GitHub Copilot. Each workspace has one explicitly chosen host. Dispatch starts disabled. The active session and unattended execution are separate capabilities. Both return review drafts. NooMesh does not grant a host permission to publish a rule or run a validator.
 
+## When Dream runs
+
+The moon in the desktop app shows whether **idle consolidation** is on. Host selection and permission to run a background CLI are separate workspace settings. Check all three with `llr dream-status --workspace example/generic`.
+
+```mermaid
+flowchart TD
+    inspect["dream-pass without --apply<br/>or local_learning_dream"] --> report["Preview findings only"]
+    manual["dream-pass --apply --approve<br/>or the desktop action"] --> maintain["Run approved collectors, refresh eligible<br/>anchors, repair links and sync time records"]
+    idle["Local service idle for 10 minutes<br/>by default"] --> ready{"Auto-Dream enabled and<br/>workspace eligible?"}
+    ready -->|No| skip["Skip this workspace"]
+    ready -->|Yes| maintain
+    report --> findings["Report drift, broken links<br/>and patterns to compare"]
+    maintain --> findings
+    maintain -->|Idle pass only| route{"Selected teaching provider?"}
+    route -->|Codex or Copilot| queue["Queue eligible episodes<br/>for the selected host"]
+    route -->|Local model only| local["Try local synthesis at most<br/>once per local day"]
+    route -->|None| offline["Keep local reading<br/>and practice available"]
+```
+
+- **Preview and manual apply.** Run `llr dream-pass --workspace example/generic` for a preview. The MCP report is read-only. Use `llr dream-pass --workspace example/generic --apply --approve` to apply local maintenance. Neither manual path starts teaching. A refreshed anchor records a new file digest after checking the declared symbols. Verify the behavior separately.
+- **Idle pass.** The workspace must be authorized, available and free of running missions and Solution runs. The default **12-hour cooldown** is a minimum interval between automatic passes for that workspace. It does not schedule two runs per day.
+- **Patterns.** Dream compares [episodes](episodes.md#compare-and-review) from distinct tasks by module and mechanism, groups related Memos and flags repeated tool failures followed by success. A matching tool name alone cannot establish a common cause or a fix.
+- **Teaching.** A selected host takes priority over an [optional local model](what-we-learned.md#optional-local-model-for-dream). If the host is unavailable, NooMesh keeps the work local and does not switch providers. A separately scheduled [wake](#a-scheduled-wake-outside-the-ide) can process a background job without waiting for an idle pass.
+
 ## Active session
 
 Use a registered, authorized workspace. Replace `example/generic` with its ID. Start with the [episode capture guide](episodes.md). A source needs a current anchor, a rationale, a pitfall and a practical next step. Incomplete or unverified tool traces alone cannot populate a teaching brief.
@@ -94,6 +118,30 @@ These examples are optional and run under your own login. Replace the executable
 
 Select “Run task as soon as possible after a scheduled start is missed” for sleep recovery and “Do not start a new instance” for overlap. Run the task on demand once with the IDE closed. Review the queue with `llr dream-job --workspace example/generic status`. Disable the task to stop scheduled wakes. NooMesh does not install either scheduler as part of enabling a host.
 
+## How a job reaches review
+
+Capture, editing or an explicit enqueue can prepare a job before the next idle pass. New briefs include up to eight eligible pending episodes from one workspace. NooMesh checks the source, screens the text and keeps the mapping from numbered excerpts to local records on this machine.
+
+```mermaid
+flowchart TD
+    queued["QUEUED<br/>Pinned episode versions"] -->|Active host claims| lease["LEASED<br/>Five-minute claim"]
+    queued -->|Approved background run| send["SENDING<br/>One CLI invocation"]
+    lease -->|Lease expires| queued
+    send -->|Outcome unclear| uncertain["UNCERTAIN<br/>Check usage before retrying"]
+    uncertain -->|Explicit retry| queued
+    uncertain -->|Cancel| cancelled["CANCELLED"]
+    lease -->|Submit| check{"Sources still current?"}
+    send -->|Submit| check
+    check -->|No| stale["STALE<br/>Recheck the changed sources"]
+    check -->|Yes, valid report| draft["DRAFT<br/>Review the proposed explanation"]
+    draft -->|Discard| cancelled
+    draft -->|Approve with published sources| saved["REVIEWED<br/>Save to study history"]
+```
+
+The reader can publish an unchanged episode while a job is in flight. To save the resulting explanation, every cited episode must have been published at the cited revision and its Memo must still be current. Editing a cited source calls for a fresh draft. Saving the explanation does not publish a rule or verify a task outcome.
+
+Use [study history](study.md) for follow-up questions and delayed practice. [Strategy trials](strategies.md) require separate approval before a Memo can drive a new reminder policy.
+
 ## Recovery and limits
 
 | State | Behavior |
@@ -107,6 +155,8 @@ Select “Run task as soon as possible after a scheduled start is missed” for 
 | `UNCERTAIN` | A response was missing, invalid or interrupted. Check provider usage before explicitly retrying or cancelling. |
 | `STALE` | The source revision changed. Generate an updated brief. |
 | `DRAFT` | Awaiting human review. Other drafts remain available by job ID. |
+| `REVIEWED` | The reader accepted the explanation and its source versions are recorded in study history. |
+| `CANCELLED` | The job cannot run again without an explicit retry under the same grant and with unchanged sources. |
 | `REVIEW_REQUIRED` | Review or cancel accumulated drafts. The local queue retains up to 24 records. |
 
 ```sh
