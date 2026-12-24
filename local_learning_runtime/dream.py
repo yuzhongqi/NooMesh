@@ -505,6 +505,10 @@ def run_idle_dreams(store: Store) -> List[Dict[str, Any]]:
         if last_ts and clock and (clock - last_ts).total_seconds() < interval:
             continue
         report = dream_pass(store, workspace, apply=True, approve=True)
+        # Only idle Dream consults explicit, per-workspace local teaching consent.
+        # A dry run or an ordinary source refresh never initiates inference.
+        from .teaching import idle_teaching
+        teaching = idle_teaching(store, workspace)
         ts = now()
         receipt_body = {
             "state_home": str(store.home),
@@ -515,7 +519,9 @@ def run_idle_dreams(store: Store) -> List[Dict[str, Any]]:
             "theme_repairs": len(report["theme_repairs"]),
             "broken_anchors": len(report["broken_anchors"]),
             "collector_runs": len(report.get("collector_runs", [])),
-            "model_calls": 0,
+            "teaching": teaching,
+            "model_calls": (1 if teaching["status"] == "GENERATED" else
+                            None if teaching["attempts"] else 0),
         }
         receipt_id = digest(canonical(["host-idle", workspace, ts, receipt_body]).encode())
         with store.transaction():

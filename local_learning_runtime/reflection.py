@@ -1,7 +1,7 @@
 """Read-only local learning views. Suggestions never modify or corroborate a memo."""
 
 import json
-from datetime import timedelta
+from datetime import datetime, time, timedelta, timezone
 from typing import Any, Dict, Optional
 
 from .core import MAX_PACKET_BYTES, RuntimeErrorBase, Store, canonical, now, require
@@ -10,13 +10,20 @@ from .feedback import feedback_summary, rating_for
 from .outcomes import verified_reuse
 
 
-def learning_digest(store: Store, workspace: Optional[str], days: int = 1) -> Dict[str, Any]:
+def learning_digest(store: Store, workspace: Optional[str], days: int = 1, *,
+                    calendar_end: Optional[datetime] = None, include_review: bool = True) -> Dict[str, Any]:
     """Local lessons and scoped observations, ordered by publication, independent of Dream."""
     require(type(days) is int and days in (1, 7), "Choose a one-day or seven-day digest")
     if workspace is not None:
         store.workspace(workspace)
-    end = parsed(now())
-    start = end - timedelta(days=days)
+    if calendar_end is None:
+        end = parsed(now())
+        start = end - timedelta(days=days)
+    else:
+        # Interpret midnight on the target date using that day's local offset (including DST).
+        end = calendar_end.astimezone(timezone.utc)
+        first = end.astimezone().date() - timedelta(days=days - 1)
+        start = datetime.combine(first, time.min).astimezone(timezone.utc)
     args = [start.isoformat(), end.isoformat()]
     scope = ""
     if workspace is not None:
@@ -44,6 +51,7 @@ def learning_digest(store: Store, workspace: Optional[str], days: int = 1) -> Di
                       "change": "new" if row["written_version"] == 1 else "revised",
                       "basis": lesson.get("basis", "unspecified"), "why": lesson.get("why"),
                       "needs_correction": held,
+                      **({"tags": spec.get("tags", [])} if calendar_end is not None else {}),
                       "verification": spec["verification"]["summary"],
                       "takeaway": lesson.get("transfer", spec["rule"]), "when": spec["when"]})
     # Only locally attested, published milestones may contribute an observation.
@@ -74,7 +82,7 @@ def learning_digest(store: Store, workspace: Optional[str], days: int = 1) -> Di
                       "takeaway": "原因待提炼。复用前请比较当前环境和当时的条件。"})
     items.sort(key=lambda item: (item["published_at"], item["workspace"], item["subject"]), reverse=True)
     review = {}
-    if workspace is not None:
+    if workspace is not None and include_review:
         from .dream import recovery_candidates
         bounds = (store, workspace, start.isoformat(), end.isoformat())
         review = {"feedback": feedback_summary(*bounds), "solution_runs": verified_reuse(*bounds),

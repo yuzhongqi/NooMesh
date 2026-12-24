@@ -904,7 +904,9 @@ def forget_workspace(store: Store, workspace: str, approve: bool, *,
         store.db.execute("DELETE FROM memos WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM rulepack_versions WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM rulepacks WHERE workspace=?", (workspace,))
-        store.db.execute("DELETE FROM state WHERE key=?", ("last_dream:" + workspace,))
+        for prefix in ("last_dream:", "teaching_model:", "teaching:1:", "teaching:7:",
+                       "teaching_host:1:", "teaching_host:7:"):
+            store.db.execute("DELETE FROM state WHERE key=?", (prefix + workspace,))
         store.db.execute("DELETE FROM themes WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM preferences WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM memory_events WHERE workspace=?", (workspace,))
@@ -950,6 +952,9 @@ def forget_workspace(store: Store, workspace: str, approve: bool, *,
             path = store.blobs / fingerprint
             if path.is_file():
                 path.unlink()
+    folder = store.home / "learning-home"
+    if folder.is_dir() and not folder.is_symlink():
+        (folder / (digest(workspace.encode()) + ".html")).unlink(missing_ok=True)
     from .dream import purge_workspace_dream_collectors
     purge_workspace_dream_collectors(store, workspace)
     if vacuum:

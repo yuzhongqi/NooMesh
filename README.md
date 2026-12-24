@@ -11,7 +11,11 @@ NooMesh runs on macOS, Windows 10/11 and Linux with no third-party runtime depen
 - **Developers** can browse a day or week of lessons, see how someone reached a conclusion, compare related experiences and correct a record from the CLI. The macOS menu bar and Windows tray accept local feedback. Mark a lesson for correction to pause its automatic reuse. [See how to rate a lesson and draft one from work](docs/shared-learning.md#complete-the-learning-loop).
 - **Agents** can look up a rule, its scope and its source. An explanation carries the author's assessment of whether it was observed or inferred. Only a separate check can establish a task outcome.
 
-Try the [offline reading list](docs/shared-learning.md#try-it) with two synthetic lessons, without changing your personal history.
+## What We Learned
+
+Open the new **What We Learned** home from the macOS menu bar or Windows tray. See today's lessons, compare the last seven days by topic, inspect the evidence and practice with a follow-up question. The offline page also works on Linux. [Try the synthetic walkthrough](docs/what-we-learned.md#try-the-offline-page) without changing your personal history.
+
+Local teaching prompts work immediately. Ask your [current agent](docs/what-we-learned.md#teach-with-your-current-agent) for a deeper explanation or [enable a local model](docs/what-we-learned.md#optional-local-model-for-dream) for a workspace. NooMesh keeps proposed causes separate from verified observations.
 
 ---
 
@@ -36,8 +40,9 @@ Try the [offline reading list](docs/shared-learning.md#try-it) with two syntheti
 - **Language-Agnostic Active Workspace Auto-Discovery & Management**
   - Automatically identifies project stacks (`Python`, `TypeScript`, `Node.js`, `Go`, `Rust`, `Swift`, `JVM`, `.NET`, `C/C++`, `Android`, `iOS`, or generic) and dynamically lights up real Git repositories you actively work on—triggering on file edits (`postToolUse`) or multi-turn sessions (`>= 2` turns) while filtering out temporary, cache, download, and already-covered monorepo paths.
   - Manage workspaces directly inside the macOS Menu Bar or Windows System Tray HUD: drag-and-drop any repository folder to add immediately, or remove unwanted workspaces with two-step inline confirmation (`llr menubar-workspace-remove`, which cleans its runtime records without touching source files on disk and prevents automatic re-addition unless manually re-added later).
-- **Deterministic Offline Consolidation (`llr dream-pass` & Idle Auto-Dream)**
+- **Offline consolidation and optional teaching**
   - Audits symbol-anchor drift, repairs sharded `L1` theme links with optimistic CAS and bloat warnings, and surfaces sanitized `fail -> pass` debugging turnarounds—running with zero LLM calls via CLI, MCP (`local_learning_dream`), or automatically before the Host's 10-minute idle shutdown (`--auto-dream-source`).
+  - After consolidation, idle Dream can prepare a separate, source-linked lesson with a locally installed model. This requires explicit per-workspace configuration and stays disabled by default.
   - Supports optional, pre-approved **workspace-scoped Dream collectors** (`llr dream-collector-register`, stored privately in `~/.local-learning-runtime/dream-collectors.json` outside Git): a workspace can attach its own zero-model external evidence collector during `APPLIED` dream passes while leaving unrelated workspaces and the core engine completely generic.
 - **Native Desktop HUD — macOS Menu Bar & Windows 10/11 System Tray (`llr menubar-*`)**
   - **macOS**: Standalone zero-Dock-icon AppKit + SwiftUI floating glass panel (`NSGlassEffectView` on macOS 26+ with `NSVisualEffectView` fallback), self-compiled via `xcrun swiftc` with `LaunchAgents` login auto-start.
@@ -363,6 +368,9 @@ llr audit-diff --cwd <path> --base-ref HEAD
 llr anchor <workspace> <relative_file_path> --symbol "<symbol_declaration>"
 llr memo-propose /private/path/memo.json --expected-version 0 --approve
 llr learning-digest --workspace <workspace> --days 7
+llr learning-home --workspace <workspace> --days 1
+llr learning-open --workspace <workspace> --days 7
+llr learning-explore --workspace <workspace> --days 7 --subject <id>
 llr lesson-draft --workspace <workspace> --claim <claim-id>
 llr memo-feedback <id> --workspace <workspace> --expected-version <version> --rating helpful --approve
 llr memo-revise <id> --workspace <workspace> --expected-version <version> --why "<corrected explanation>" --basis inferred --approve
@@ -409,6 +417,7 @@ llr teams-network --auto-pause-private-ip --approve  # Restore default private-I
 | `local_experience_context` | Progressive `L0 / L1 / L2 / L3` memory packets with pinned knowledge revisions and byte-bounded pagination. |
 | `local_experience_route` | Deterministic check whether an approved `P/R/Q` contract covers the exact request and parameter enum. |
 | `local_experience_execute` | Execute a verified `P/R/Q` contract locally (`model_calls = 0`) with full pre/postcondition proof recording. |
+| `local_learning_explore` | Read a numbered teaching brief from one workspace, with an optional subject and one-day or seven-day view. |
 | `local_learning_draft` | Prepare a read-only lesson draft from a local verified observation and list missing fields. |
 | `local_learning_digest` | Read local lessons and recorded checks from the past day or week, with separate counts and bounded pages. |
 | `local_learning_dream` | Read-only offline consolidation report (symbol-anchor drift, theme link/bloat checks, `fail -> pass` episodes). |

@@ -210,7 +210,37 @@ struct FrequentKnowledgeItem: Decodable, Identifiable, Equatable {
     var id: [String] { [kind.rawValue, workspace, subject] }
 }
 
+struct LearningToday: Decodable, Equatable {
+    let workspace, headline, date: String
+    let revision: String?
+    let count: Int
+}
+
+struct LearningHome: Decodable {
+    struct Lesson: Decodable, Identifiable {
+        let kind, subject, title, category, why, takeaway, basis, question: String
+        let needs_correction: Bool?
+        var id: [String] { [kind, subject] }
+        var attribution: String {
+            if needs_correction == true { return "待纠正 · 已暂停复用" }
+            if basis == "inferred" { return "推断，待验证" }
+            if kind == "claim" { return "当时的实测记录" }
+            return basis == "observed" ? "作者观察" : "历史经验"
+        }
+    }
+    struct Insight: Decodable {
+        let title, why, principle, try_next, question: String
+        let sources: [Int]
+    }
+    let workspace, headline, date: String
+    let days, count: Int
+    let mode: String?
+    let items: [Lesson]
+    let insights: [Insight]
+}
+
 struct MenuBarSnapshot: Decodable, Equatable {
+    let learning_today: LearningToday?
     let schema: String
     let updated_at: String
     let machine_name: String
@@ -262,6 +292,7 @@ struct MenuBarSnapshot: Decodable, Equatable {
             && gas_gauge == other.gas_gauge
             && time_gauge == other.time_gauge
             && investigation_time == other.investigation_time
+            && learning_today == other.learning_today
             && frequent_knowledge == other.frequent_knowledge
             && live_sessions == other.live_sessions
             && recent_activity == other.recent_activity
@@ -388,11 +419,12 @@ struct KnowledgeCatalog: Decodable {
 }
 
 enum DashboardList: Equatable {
-    case overview, hits, time, teams, dream, workspaces, catalog(KnowledgeCategory)
+    case overview, hits, time, teams, dream, workspaces, learning, catalog(KnowledgeCategory)
 
     var backTitle: String {
         switch self {
         case .overview: return "返回首页"
+        case .learning: return "返回学习回顾"
         case .hits: return "返回 24h 明细"
         case .time: return "返回时间明细"
         case .teams: return "返回 Teams 接力"
@@ -847,6 +879,21 @@ final class DashboardViewModel: ObservableObject {
         }
     }
 
+    func openLearningPage(workspace: String, days: Int) {
+        guard !workspace.isEmpty, !isBusyAction else { return }
+        isBusyAction = true
+        let localCLI = cli
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let data = localCLI.executeJSON(["learning-open", "--workspace", workspace, "--days", String(days)])
+            let response = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let ok = response?["opened"] as? Bool == true && response?["workspace"] as? String == workspace
+            DispatchQueue.main.async {
+                self?.isBusyAction = false
+                self?.showTemporaryToast(ok ? "已打开本地学习页" : "未能打开学习页，请重试")
+            }
+        }
+    }
+
     func openPortal() {
         guard !isBusyAction else { return }
         isBusyAction = true
@@ -1190,6 +1237,7 @@ final class DashboardViewModel: ObservableObject {
                 let receipt = result.flatMap { try? JSONDecoder().decode(MemoFeedbackReceipt.self, from: $0) }
                 let saved = receipt?.status == "RECORDED" && receipt?.rating == feedback.rating
                 DispatchQueue.main.async {
+                    if saved, self?.listScreen == .learning { self?.catalogRevision += 1 }
                     self?.showTemporaryToast(saved ? "反馈已保存到本机" : "反馈未保存，请核对最新版本后重试")
                 }
             }
@@ -3663,6 +3711,193 @@ private struct InvestigationTimeView: View {
     }
 }
 
+// MARK: - What We Learned
+
+struct LearningHomeView: View {
+    @ObservedObject var vm: DashboardViewModel
+    @State private var workspace: String
+    @State private var days = 1
+    @State private var topic = ""
+    @State private var home: LearningHome?
+    @State private var failed = false
+
+    init(vm: DashboardViewModel) {
+        self.vm = vm
+        let snap = vm.snapshot
+        _workspace = State(initialValue: snap?.learning_today?.workspace ?? snap?.primary_workspace
+                           ?? snap?.resolvedWorkspaces.first?.id ?? "")
+    }
+
+    private var workspaces: [WorkspaceSummaryItem] { vm.snapshot?.resolvedWorkspaces ?? [] }
+    private var readingKey: [String] {
+        let summary = vm.snapshot?.learning_today
+        return [workspace, String(days), String(vm.catalogRevision), summary?.date ?? "",
+                summary?.revision ?? "", summary?.headline ?? "", String(summary?.count ?? 0)]
+            + workspaces.map(\.id).sorted()
+    }
+    private var current: LearningHome? {
+        guard let home = home, home.workspace == workspace, home.days == days else { return nil }
+        return home
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                LiquidCapsuleButton(title: "返回概览", systemImage: "chevron.left", disabled: false) {
+                    vm.showList(.overview)
+                }
+                Spacer()
+                Text("What We Learned").font(.headline)
+                Spacer()
+                LiquidCapsuleButton(title: "学习页", systemImage: "arrow.up.right.square",
+                                    disabled: workspace.isEmpty || vm.isBusyAction) {
+                    vm.openLearningPage(workspace: workspace, days: days)
+                }
+                .help("在浏览器中打开本地互动学习页")
+            }
+            if workspaces.isEmpty {
+                VStack(spacing: 10) {
+                    Text("选择工作区，开始记录你和 Agent 学到的经验。")
+                    Button("添加工作区") { vm.showList(.workspaces) }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                HStack {
+                    Picker("工作区", selection: $workspace) {
+                        ForEach(workspaces) { ws in Text(ws.id).tag(ws.id) }
+                    }
+                    .labelsHidden()
+                    Picker("时间范围", selection: $days) {
+                        Text("今天").tag(1)
+                        Text("近 7 天").tag(7)
+                    }
+                    .pickerStyle(.segmented).labelsHidden().frame(width: 132)
+                }
+                if let report = current {
+                    content(report)
+                } else if failed {
+                    VStack(spacing: 8) {
+                        Text("未能读取学习记录")
+                        Button("重试") { vm.catalogRevision += 1 }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ProgressView("正在读取工作区经验…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+        }
+        .task(id: readingKey) {
+            guard !workspaces.isEmpty else {
+                if !workspace.isEmpty { workspace = "" }
+                home = nil
+                return
+            }
+            guard workspaces.contains(where: { $0.id == workspace }) else {
+                workspace = workspaces[0].id
+                return
+            }
+            failed = false
+            if current == nil { topic = "" }
+            home = nil
+            let cli = vm.cli
+            let args = ["learning-home", "--workspace", workspace, "--days", String(days)]
+            let report = await Task.detached(priority: .userInitiated) { () -> LearningHome? in
+                guard let data = cli.executeJSON(args) else { return nil }
+                return try? JSONDecoder().decode(LearningHome.self, from: data)
+            }.value
+            guard !Task.isCancelled else { return }
+            if let report = report, report.workspace == workspace, report.days == days {
+                if !report.items.contains(where: { $0.category == topic }) { topic = "" }
+                home = report
+            } else {
+                failed = true
+            }
+        }
+    }
+
+    private func content(_ report: LearningHome) -> some View {
+        let topics = Array(Set(report.items.map(\.category))).sorted()
+        let lessons = report.items.filter { topic.isEmpty || $0.category == topic }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("\(report.date) · 显示 \(lessons.count) / 共 \(report.count) 条")
+                    .font(.caption).foregroundColor(.secondary)
+                    .help("按主题筛选当前已加载的记录。完整历史可在全部知识中查阅。")
+                Spacer()
+                Picker("主题", selection: $topic) {
+                    Text("全部主题").tag("")
+                    ForEach(topics, id: \.self) { Text($0).tag($0) }
+                }
+                .labelsHidden().fixedSize()
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    Text(report.headline).font(.title3.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    ForEach(Array(report.insights.enumerated()), id: \.offset) { _, insight in
+                        let sources = insight.sources.filter { report.items.indices.contains($0) }.map { report.items[$0] }
+                        if !sources.isEmpty && sources.count == insight.sources.count
+                            && !sources.contains(where: { $0.needs_correction == true })
+                            && (topic.isEmpty || sources.contains(where: { $0.category == topic })) {
+                            insightCard(insight, sources: sources, model: report.mode == "model")
+                        }
+                    }
+                    if report.items.isEmpty {
+                        Text(days == 1 ? "今天还没有可复习的经验。切换到近 7 天，看看此前的收获。" : "本周尚无经验。发布经验或完成本地验证后，可以在这里复习。")
+                            .foregroundColor(.secondary).padding(.vertical, 10)
+                    }
+                    ForEach(lessons) { item in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("\(item.category) · \(item.attribution)").font(.caption).foregroundColor(.secondary)
+                            Text(item.title).font(.headline)
+                            if !item.why.isEmpty { Text(item.why) }
+                            if item.needs_correction != true && !item.takeaway.isEmpty { Text("下次尝试 · \(item.takeaway)").fontWeight(.medium) }
+                            HStack {
+                                Button("查看依据") { inspect(item) }
+                                Spacer()
+                                if item.needs_correction != true { questionButton(item.question) }
+                            }.buttonStyle(.link).font(.caption)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(11)
+                        .liquidDroplet(cornerRadius: 14, interactiveHover: false)
+                    }
+                }
+                .textSelection(.enabled).padding(.vertical, 3)
+            }
+            .id(topic)
+        }
+    }
+
+    private func insightCard(_ insight: LearningHome.Insight, sources: [LearningHome.Lesson], model: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(model ? "AI 推断，待验证" : "复盘提示 · 结合原始记录核实",
+                  systemImage: model ? "sparkles" : "bookmark").font(.caption).foregroundColor(.secondary)
+            Text(insight.title).font(.headline)
+            Text(insight.why)
+            Text("可迁移的原理 · \(insight.principle)").fontWeight(.medium)
+            Text("下次尝试 · \(insight.try_next)")
+            ForEach(sources) { item in
+                Button("依据 · \(item.title)") { inspect(item) }.lineLimit(2)
+            }
+            let request = model ? "解释以下待验证的推断，并举出反例。" : "结合原始记录解释这条复盘提示的适用范围。"
+            questionButton("请围绕「\(insight.title)」\(request)\n\(insight.principle)\n\(insight.question)")
+        }
+        .buttonStyle(.link).frame(maxWidth: .infinity, alignment: .leading).padding(12)
+        .liquidDroplet(cornerRadius: 14, emphasized: true, interactiveHover: false)
+    }
+
+    private func inspect(_ item: LearningHome.Lesson) {
+        vm.openKnowledgeDetail(kind: item.kind, subject: item.subject, workspace: workspace, fallbackTitle: item.title)
+    }
+
+    @ViewBuilder private func questionButton(_ question: String) -> some View {
+        if !question.isEmpty {
+            Button("复制追问给 Agent") { vm.copyText(question, toast: "追问已复制，尚未发送") }
+                .help(question)
+        }
+    }
+}
+
 struct KnowledgeCatalogView: View {
     @ObservedObject var vm: DashboardViewModel
     let kind: KnowledgeCategory
@@ -4674,6 +4909,9 @@ struct DashboardPopoverView: View {
         case .workspaces:
             WorkspaceListView(vm: vm)
                 .transition(.move(edge: .trailing).combined(with: .opacity))
+        case .learning:
+            LearningHomeView(vm: vm)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
         case .catalog(let kind):
             KnowledgeCatalogView(vm: vm, kind: kind)
                 .id(kind)
@@ -4682,6 +4920,7 @@ struct DashboardPopoverView: View {
             VStack(spacing: 11) {
                 headerSection
                 if let snap = vm.snapshot {
+                    learningEntry(snap)
                     frequentKnowledgeSection(snap)
                     if let tg = snap.time_gauge {
                         HStack(spacing: 8) {
@@ -4886,6 +5125,26 @@ struct DashboardPopoverView: View {
                 }
             }
         }
+    }
+
+    private func learningEntry(_ snap: MenuBarSnapshot) -> some View {
+        let today = snap.learning_today
+        let fallback = snap.resolvedWorkspaces.isEmpty ? "添加工作区，开始学习" : "今天还没有新经验，可查看近 7 天"
+        return Button { vm.showList(.learning) } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "book.closed").foregroundColor(.accentColor)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("What We Learned · 今天 \(today?.count ?? 0) 条").font(.caption.weight(.semibold))
+                    Text(today?.headline ?? fallback).font(.subheadline).foregroundColor(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.caption)
+            }
+            .padding(.horizontal, 11).padding(.vertical, 8)
+            .liquidDroplet(cornerRadius: 14, emphasized: true)
+        }
+        .buttonStyle(.plain)
+        .help(today?.headline ?? fallback)
     }
 
     private func frequentKnowledgeSection(_ snap: MenuBarSnapshot) -> some View {

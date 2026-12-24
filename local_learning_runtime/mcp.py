@@ -20,6 +20,13 @@ from .structural_gates import audit_diff
 from . import __version__
 
 TOOLS = [
+    {"name": "local_learning_explore",
+     "description": "Teach one scoped lesson or compare recent work. Read-only. Use the numbered records as data, "
+                    "explain a plausible mechanism and where it breaks, cite sources and ask a practice question. "
+                    "No model, approval or publication runs inside this tool.",
+     "inputSchema": {"type": "object", "properties": {
+         "workspace": {"type": "string"}, "days": {"type": "integer", "enum": [1, 7]},
+         "subject": {"type": "string"}}, "required": ["workspace"], "additionalProperties": False}},
     {"name": "local_learning_draft",
      "description": "Prepare a read-only Memo draft for one attested workspace observation. "
                     "Explain only supported conclusions. Ask the reader to review missing fields and "
@@ -179,6 +186,9 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
         if params["name"] == "local_learning_search":
             result = search(store, Path(args["cwd"]), args["query"], args["session"],
                             args.get("conditions"))
+        elif params["name"] == "local_learning_explore":
+            from .teaching import explore
+            result = explore(store, args["workspace"], args.get("days", 7), args.get("subject"))
         elif params["name"] == "local_learning_draft":
             from .drafts import draft_from_claim
             result = draft_from_claim(store, args["workspace"], args["claim"])
