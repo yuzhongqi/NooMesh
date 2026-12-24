@@ -134,7 +134,7 @@ def verify_memo_live(store: Store, workspace: str, memo_id: str) -> Dict[str, An
 
 def propose_memo(store: Store, spec: Dict[str, Any], expected_version: int,
                  approve: bool, session: str = "author",
-                 acquisition_tokens: Optional[int] = None) -> Dict[str, Any]:
+                 acquisition_tokens: Optional[int] = None, *, on_publish=None) -> Dict[str, Any]:
     require(approve, "Explicit approval required to publish a rule or trap memo")
     require(type(expected_version) is int and expected_version >= 0, "Invalid expected version")
     identifier(session, "Session")
@@ -151,7 +151,11 @@ def propose_memo(store: Store, spec: Dict[str, Any], expected_version: int,
         old = store.db.execute("SELECT version,lifecycle,fingerprint FROM memos WHERE workspace=? AND id=?",
                                (safe["workspace"], safe["id"])).fetchone()
         require((old["version"] if old else 0) == expected_version, "Memo version conflict")
-        if old and old["lifecycle"] == "active" and old["fingerprint"] == fingerprint:
+        unchanged = old and old["lifecycle"] == "active" and old["fingerprint"] == fingerprint
+        # Commit the source draft's compare-and-swap with its published Memo.
+        if on_publish is not None:
+            on_publish(store, safe, expected_version if unchanged else expected_version + 1)
+        if unchanged:
             return {"status": "NOOP", "workspace": safe["workspace"], "id": safe["id"],
                     "version": expected_version, "fingerprint": fingerprint}
         version = expected_version + 1

@@ -232,6 +232,21 @@ struct LearningHome: Decodable {
         let title, why, principle, try_next, question: String
         let sources: [Int]
     }
+    struct ReviewAction: Decodable, Equatable {
+        let label, action: String
+        let value: String?
+        let input: Bool
+    }
+    struct ReviewCard: Decodable, Equatable {
+        let kind, id, title, body: String
+        let version: Int
+        let actions: [ReviewAction]
+        var rowID: [String] { [kind, id, String(version)] }
+    }
+    struct Receipt: Decodable { let status, message: String }
+    let review_cards: [ReviewCard]?
+    let highlights: [Int]?
+    let weekly_changes: [String]?
     let workspace, headline, date: String
     let days, count: Int
     let mode: String?
@@ -721,7 +736,7 @@ struct RuntimeCLI {
         return RuntimeCLI(homePath: home, pythonBin: py, llrScript: llr)
     }
 
-    func executeJSON(_ subargs: [String]) -> Data? {
+    func executeJSON(_ subargs: [String], input: String? = nil) -> Data? {
         guard !llrScript.isEmpty else { return nil }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: pythonBin)
@@ -729,8 +744,15 @@ struct RuntimeCLI {
         let outPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = FileHandle.nullDevice
+        let stdin = input.map { _ in Pipe() }
+        if let stdin = stdin { proc.standardInput = stdin }
         do {
             try proc.run()
+            if let stdin = stdin, let input = input {
+                let writer = stdin.fileHandleForWriting
+                defer { try? writer.close() }
+                try writer.write(contentsOf: Data(input.utf8))
+            }
         } catch {
             return nil
         }
@@ -3719,6 +3741,10 @@ struct LearningHomeView: View {
     @State private var days = 1
     @State private var topic = ""
     @State private var home: LearningHome?
+    @State private var expandedReview: [String] = []
+    @State private var reviewAction: LearningHome.ReviewAction?
+    @State private var reviewInput = ""
+    @State private var reviewReply: (key: [String], message: String)?
     @State private var failed = false
 
     init(vm: DashboardViewModel) {
@@ -3797,7 +3823,13 @@ struct LearningHomeView: View {
                 return
             }
             failed = false
-            if current == nil { topic = "" }
+            if current == nil {
+                topic = ""
+                expandedReview = []
+                reviewReply = nil
+                reviewAction = nil
+                reviewInput = ""
+            }
             home = nil
             let cli = vm.cli
             let args = ["learning-home", "--workspace", workspace, "--days", String(days)]
@@ -3808,9 +3840,153 @@ struct LearningHomeView: View {
             guard !Task.isCancelled else { return }
             if let report = report, report.workspace == workspace, report.days == days {
                 if !report.items.contains(where: { $0.category == topic }) { topic = "" }
+                if !expandedReview.isEmpty {
+                    let updated = report.review_cards?.first { reviewKey($0).dropLast() == expandedReview.dropLast() }
+                    let newKey = updated.map(reviewKey) ?? []
+                    if newKey != expandedReview {
+                        // Never apply an unsubmitted draft or confirmation to a newer revision.
+                        reviewAction = nil
+                        reviewInput = ""
+                        if reviewReply?.key == expandedReview, !newKey.isEmpty {
+                            reviewReply = (newKey, "已刷新，请核对最新内容。")
+                        }
+                        expandedReview = newKey
+                    }
+                }
                 home = report
             } else {
                 failed = true
+            }
+        }
+    }
+
+    private func reviewKey(_ card: LearningHome.ReviewCard) -> [String] {
+        [workspace, String(days), card.kind, card.id, String(card.version)]
+    }
+
+    private func submit(_ action: LearningHome.ReviewAction, for card: LearningHome.ReviewCard) {
+        let key = reviewKey(card)
+        guard !vm.isBusyAction, workspaces.contains(where: { $0.id == workspace }),
+              current?.review_cards?.contains(card) == true, card.version > 0,
+              card.actions.contains(action), !card.id.isEmpty else { return }
+        let input = action.input ? reviewInput.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+        if let input = input, input.isEmpty || input.utf8.count > 12000 { return }
+        vm.isBusyAction = true
+        let cli = vm.cli
+        let args = ["learning-action", "--workspace", workspace, "--kind", card.kind, "--id", card.id,
+                    "--version", String(card.version), "--action", action.action, "--approve"]
+                    + (action.input ? ["--value-stdin"] : [])
+        Task {
+            let result = await Task.detached(priority: .userInitiated) { () -> LearningHome.Receipt? in
+                guard let data = cli.executeJSON(args, input: input) else { return nil }
+                return try? JSONDecoder().decode(LearningHome.Receipt.self, from: data)
+            }.value
+            vm.isBusyAction = false
+            vm.catalogRevision += 1
+            guard workspace == key[0], String(days) == key[1] else { return }
+            if let result = result, result.status == "DONE" {
+                reviewReply = (key, result.message)
+                expandedReview = key
+                reviewAction = nil
+                reviewInput = ""
+            } else {
+                reviewReply = (key, "操作未完成。请核对最新版本、输入和权限。")
+            }
+        }
+    }
+
+    @ViewBuilder private func reviewControls(_ card: LearningHome.ReviewCard) -> some View {
+        if let action = reviewAction, card.actions.contains(action) {
+            if action.input {
+                if action.action == "anchor" {
+                    Text("工作区相对路径 # 精确源码声明，例如 core.py # class Core").font(.caption)
+                } else if ["module", "mechanism"].contains(action.action) {
+                    Text("使用简短标签，可包含文字、数字、点、下划线和连字符。").font(.caption)
+                } else if action.action == "ask_host" {
+                    Text("提交后会交给已授权的宿主处理。请勿填写敏感内容。").font(.caption)
+                }
+                TextField("请输入内容 · \(action.label)", text: $reviewInput, axis: .vertical)
+                    .lineLimit(1...6).textFieldStyle(.roundedBorder)
+                if reviewInput.utf8.count > 12000 {
+                    Text("内容过长，请缩短后再提交。").font(.caption).foregroundColor(.orange)
+                }
+            } else {
+                Text(action.action == "publish" ? "请核对上方原文。确认后，Agent 可在相关任务中使用这条长期经验。"
+                     : action.action == "review" ? "请核对来源和原文。保存的讲解仍属于待验证推断。"
+                     : action.action == "keep_reply" ? "确认将这条回答保留到本地学习记录？"
+                     : action.action == "drop_reply" ? "确认丢弃这条回答？" : "确认忽略当前版本？")
+                    .font(.callout)
+            }
+            HStack {
+                Button("取消") { reviewAction = nil; reviewInput = "" }
+                Button(action.input ? "提交 · \(action.label)" : "确认 · \(action.label)") { submit(action, for: card) }
+                    .disabled(action.input && (reviewInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                               || reviewInput.utf8.count > 12000))
+            }
+            .buttonStyle(.bordered)
+        } else {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 100))], alignment: .leading, spacing: 6) {
+                ForEach(card.actions, id: \.action) { action in
+                    Button(action.label) {
+                        if action.input || ["publish", "review", "ignore", "keep_reply", "drop_reply"].contains(action.action) {
+                            reviewAction = action
+                            reviewInput = action.value ?? ""
+                        } else { submit(action, for: card) }
+                    }.buttonStyle(.bordered).controlSize(.small)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func reviewArea(_ report: LearningHome) -> some View {
+        let highlights = (report.highlights ?? []).filter {
+            report.items.indices.contains($0) && report.items[$0].needs_correction != true
+        }.prefix(3)
+        if !highlights.isEmpty {
+            Label("值得复习", systemImage: "star").font(.caption).foregroundColor(.secondary)
+            ForEach(Array(highlights), id: \.self) { index in
+                let item = report.items[index]
+                Button(item.title) { inspect(item) }.buttonStyle(.link).multilineTextAlignment(.leading)
+            }
+        }
+        if days == 7, let changes = report.weekly_changes, !changes.isEmpty {
+            DisclosureGroup("本周的变化 · \(changes.count)") {
+                ForEach(Array(changes.enumerated()), id: \.offset) { _, text in
+                    Text(verbatim: text).font(.callout).frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        let cards = report.review_cards ?? []
+        if let reply = reviewReply, reply.key[0] == workspace, reply.key[1] == String(days),
+           !cards.contains(where: { reviewKey($0) == reply.key }) {
+            Text(verbatim: reply.message).font(.callout)
+        }
+        if !cards.isEmpty {
+            Label("复核与练习 · \(cards.count)", systemImage: "book").font(.caption).foregroundColor(.secondary)
+            ForEach(cards, id: \.rowID) { card in
+                let key = reviewKey(card)
+                DisclosureGroup(isExpanded: Binding(get: { expandedReview == key }, set: { open in
+                    expandedReview = open ? key : []
+                    reviewAction = nil
+                    reviewInput = ""
+                })) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(verbatim: card.body).font(.callout).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                        if let reply = reviewReply, reply.key == key {
+                            Text(verbatim: reply.message).font(.callout).foregroundColor(.secondary)
+                            Button("复制结果") { vm.copyText(reply.message, toast: "已复制，尚未发送") }.buttonStyle(.link)
+                        }
+                        reviewControls(card)
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.top, 6)
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(card.kind == "episode" ? "待复核经验" : card.kind == "dream" ? "待复核讲解" : "学习与练习")
+                            .font(.caption).foregroundColor(.secondary)
+                        Text(verbatim: card.title).font(.headline).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(10).liquidDroplet(cornerRadius: 14, interactiveHover: false)
+                .disabled(vm.isBusyAction)
             }
         }
     }
@@ -3834,6 +4010,7 @@ struct LearningHomeView: View {
                 LazyVStack(alignment: .leading, spacing: 10) {
                     Text(report.headline).font(.title3.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                    if topic.isEmpty { reviewArea(report) }
                     ForEach(Array(report.insights.enumerated()), id: \.offset) { _, insight in
                         let sources = insight.sources.filter { report.items.indices.contains($0) }.map { report.items[$0] }
                         if !sources.isEmpty && sources.count == insight.sources.count
@@ -3842,7 +4019,7 @@ struct LearningHomeView: View {
                             insightCard(insight, sources: sources, model: report.mode == "model")
                         }
                     }
-                    if report.items.isEmpty {
+                    if report.items.isEmpty && (report.review_cards ?? []).isEmpty {
                         Text(days == 1 ? "今天还没有可复习的经验。切换到近 7 天，看看此前的收获。" : "本周尚无经验。发布经验或完成本地验证后，可以在这里复习。")
                             .foregroundColor(.secondary).padding(.vertical, 10)
                     }

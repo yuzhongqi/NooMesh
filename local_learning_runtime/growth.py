@@ -1,0 +1,263 @@
+"""Command, host and approval boundaries for the personal learning loop."""
+
+import os
+import subprocess
+import sys
+
+from .core import MAX_PACKET_BYTES, RuntimeErrorBase, canonical, identifier, require
+
+COMMANDS = ("episode", "dream-host", "dream-job", "study", "strategy", "learning-action", "growth-report")
+
+
+def add_commands(commands):
+    def command(name, actions=()):
+        p = commands.add_parser(name)
+        p.add_argument("--workspace", required=True)
+        p.add_argument("--approve", action="store_true")
+        if actions:
+            p.add_argument("action", choices=actions)
+        return p
+
+    weekly = command("growth-report")
+    weekly.add_argument("--days", type=int, default=7)
+    episode = command("episode", ("capture", "list", "show", "patterns", "edit", "ignore", "publish"))
+    episode.add_argument("--spec")
+    episode.add_argument("--expected-version", type=int, default=0)
+    episode.add_argument("--id")
+    host = command("dream-host")
+    choice = host.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--host", choices=("codex", "copilot"))
+    choice.add_argument("--disable", action="store_true")
+    host.add_argument("--model", default="auto")
+    host.add_argument("--background", action="store_true")
+    host.add_argument("--profile")
+    job = command("dream-job", ("status", "preview", "enqueue", "claim", "submit", "run", "wake",
+                                "cancel", "retry", "review", "show"))
+    job.add_argument("--host", choices=("codex", "copilot"))
+    job.add_argument("--job")
+    job.add_argument("--lease")
+    job.add_argument("--report")
+    study = command("study", ("history", "detail", "ask", "record", "migrate"))
+    for key in ("id", "event", "value", "request-id", "subject", "since", "until"):
+        study.add_argument("--" + key)
+    study.add_argument("--intent", choices=("why", "counterexample", "quiz"))
+    study.add_argument("--query", default="")
+    study.add_argument("--category", default="")
+    for p in (study, episode):
+        p.add_argument("--cursor", type=int, default=0)
+        p.add_argument("--limit", type=int, default=20)
+    strategy = command("strategy", ("configure", "report", "consider", "respond", "measure"))
+    for name in ("memo", "mode", "task", "rule", "model", "task-type", "complexity", "suggestion", "response"):
+        strategy.add_argument("--" + name)
+    strategy.add_argument("--stage", choices=("plan", "edit", "review"), action="append")
+    strategy.add_argument("--prompt", default="")
+    strategy.add_argument("--path", action="append", default=[])
+    strategy.add_argument("--version", type=int)
+    strategy.add_argument("--expected-revision", type=int, default=0)
+    strategy.add_argument("--restore", type=int)
+    review = command("learning-action")
+    review.add_argument("--kind", choices=("episode", "dream", "study"), required=True)
+    review.add_argument("--id", required=True)
+    review.add_argument("--version", type=int, required=True)
+    review.add_argument("--action", required=True)
+    review.add_argument("--value-stdin", action="store_true")
+
+
+def stage(store, workspace, summary, expected=0):
+    from .episodes import capture_episode
+    result = capture_episode(store, workspace, summary, expected)
+    if result["status"] == "CAPTURED":
+        result["dream"] = queue_turn(store, workspace)
+    return result
+
+
+def queue_turn(store, workspace):
+    from .host_dream import enqueue
+    try:
+        return enqueue(store, workspace)["status"]
+    except (RuntimeErrorBase, OSError, ValueError, KeyError):
+        # The local draft remains reviewable even when the outbound brief is rejected.
+        return "HELD"
+
+
+def turn_context(store, workspace, session, client, event, context, *, paths=(), reviewing=False):
+    from . import host_dream, strategies
+    extra = {}
+    if event == "userPromptSubmitted":
+        job = host_dream.status(store, workspace)
+        host = "codex" if client in ("codex", "codex-hooks") else "copilot"
+        if job["host"] == host:
+            extra["learning"] = {
+                "workspace": workspace, "host": host,
+                "capture": "At completion, use local_episode_capture only for a concrete decision, review, "
+                           "correction or checked change. Keep causes tentative. Never publish from the hook."}
+            from .tutor import has_pending
+            if has_pending(store, workspace, host):
+                extra["learning"]["question"] = ("A reader requested a follow-up. Use local_study_pending "
+                                                  "and return a tentative draft with local_study_reply.")
+            if any(item["status"] == "QUEUED" for item in job["jobs"]):
+                extra["learning"]["pending"] = "After the task, local_dream_claim can supply a bounded brief. " \
+                                               "Return only a draft via local_dream_submit."
+    budget = 2000 if client == "codex-hooks" else 6000
+    if len(canonical(dict(context or {}, **extra)).encode()) > budget:
+        extra.clear()
+    stage = "plan" if event == "userPromptSubmitted" else "review" if reviewing else "edit"
+    row = store.db.execute("SELECT id,title FROM task_runs WHERE workspace=? AND session=? AND state='in_progress' "
+                           "ORDER BY rowid DESC LIMIT 1", (workspace, session)).fetchone()
+    if row and (stage != "edit" or paths):
+        try:
+            remaining = budget - len(canonical(dict(context or {}, **extra)).encode()) - 24
+            tip = strategies.consider(store, workspace, row["id"], stage, row["title"], paths, remaining)
+            if tip:
+                extra["strategy_tip"] = tip
+        except (OSError, ValueError, RuntimeErrorBase):
+            pass  # A concurrent source or policy change cancels this optional hint.
+    return dict(context or {}, **extra) if extra else context
+
+
+def idle_host(store, workspace):
+    from . import host_dream
+    from .platform_compat import detached_popen_kwargs, reap_detached_process
+    job = host_dream.status(store, workspace)
+    if job["status"] == "DISABLED":
+        return "DISABLED"
+    status = queue_turn(store, workspace)
+    if not job.get("background") or (status != "QUEUED" and not any(
+            j["status"] == "QUEUED" for j in job["jobs"])):
+        return status
+    try:
+        from pathlib import Path
+        # Keep the existing Host idle window independent from provider latency.
+        worker = subprocess.Popen([sys.executable, "-m", "local_learning_runtime", "--home", str(store.home),
+                                   "dream-job", "wake", "--workspace", workspace, "--approve"],
+                                  cwd=str(Path(__file__).resolve().parents[1]), stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **detached_popen_kwargs())
+        reap_detached_process(worker)
+        return "SCHEDULED"
+    except OSError:
+        return "PENDING"
+
+
+def accept_job(store, workspace, job_id, approve):
+    from . import host_dream, study
+    require(approve is True, "Review the original sources and explicitly approve the teaching draft")
+    with store.transaction():
+        draft = host_dream.reviewable(store, workspace, job_id)
+        result = study.save_from_memos(store, workspace, draft["report"], draft["references"], True, origin=job_id)
+        host_dream.mark_reviewed(store, workspace, job_id)
+    return result
+
+
+def _job(store, args, read_json):
+    from . import host_dream as jobs
+    ws, action = args.workspace, args.action
+    if action in ("preview", "status", "enqueue"):
+        return getattr(jobs, action)(store, ws)
+    if action == "claim":
+        require(args.host, "Specify a host")
+        return jobs.claim(store, ws, args.host)
+    if action in ("run", "wake"):
+        require(args.approve and not os.environ.get("NOOMESH_DREAM_CHILD"), "Explicit local invocation required")
+        if action == "wake":
+            return wake(store, ws)
+        return jobs.run_background(store, ws)
+    identifier(args.job, "Job ID")
+    if action == "submit":
+        require(args.host and args.lease and args.report, "Supply the host, lease and reviewed output file")
+        return jobs.submit(store, ws, args.host, args.job, args.lease, read_json(args.report))
+    if action == "review":
+        return accept_job(store, ws, args.job, args.approve)
+    if action == "show":
+        return jobs.reviewable(store, ws, args.job)
+    return getattr(jobs, action)(store, ws, args.job, args.approve)
+
+
+def wake(store, ws):
+    """A single external scheduler tick. No long-lived agent or chat window required."""
+    from . import host_dream as jobs
+    if not jobs.status(store, ws).get("background"):
+        return {"status": "DISABLED"}
+    if any(store.db.execute(f"SELECT 1 FROM {table} WHERE workspace=? AND state='RUNNING' LIMIT 1",
+                            (ws,)).fetchone() for table in ("missions", "solution_runs")):
+        return {"status": "BUSY"}
+    queued = jobs.enqueue(store, ws)
+    if any(job["status"] == "QUEUED" for job in jobs.status(store, ws)["jobs"]):
+        # Scheduled output contains no source material or generated text.
+        queued = jobs.run_background(store, ws)
+    return {k: queued[k] for k in ("status", "job_id", "source_count") if k in queued}
+
+
+def _study(store, args):
+    from . import study, teaching
+    ws = args.workspace
+    if args.action == "migrate":
+        return teaching.migrate_legacy(store, ws, args.approve)
+    if args.action == "history":
+        return study.history(store, ws, query=args.query, category=args.category, subject=args.subject or "",
+                             since=args.since, until=args.until, cursor=args.cursor, limit=args.limit)
+    identifier(args.id, "Explanation ID")
+    if args.action == "detail":
+        return study.detail(store, ws, args.id)
+    if args.action == "ask":
+        return study.follow_up(store, ws, args.id, args.intent)
+    require(args.request_id and args.value and args.event, "Include event, value and request ID")
+    return study.record(store, ws, args.id, args.event, args.value, args.request_id, args.approve)
+
+
+def _strategy(store, args):
+    from . import strategies as st
+    ws = args.workspace
+    if args.action == "report":
+        return st.report(store, ws)
+    if args.action == "respond":
+        return st.respond(store, ws, args.suggestion, args.response, args.approve)
+    if args.action == "consider":
+        require(not args.stage or len(args.stage) == 1, "Select one stage")
+        return {"suggestion": st.consider(store, ws, args.task, (args.stage or ["plan"])[0], args.prompt, args.path)}
+    if args.action == "measure":
+        return st.measure(store, ws, args.memo, args.version, args.task, args.rule, args.approve,
+                          model=args.model, task_type=args.task_type, complexity=args.complexity)
+    return st.configure(store, ws, args.memo, args.version, args.mode, args.expected_revision,
+                        args.approve, args.stage or st.STAGES, args.restore)
+
+
+def dispatch(store, args, read_json):
+    ws = args.workspace
+    store.workspace(ws)
+    if args.command == "growth-report":
+        from .progress import growth_report
+        return growth_report(store, ws, args.days)
+    if args.command == "dream-host":
+        from .host_dream import configure
+        return configure(store, ws, args.host, args.model, args.approve,
+                         background=args.background, profile=args.profile)
+    if args.command == "dream-job":
+        return _job(store, args, read_json)
+    if args.command == "study":
+        return _study(store, args)
+    if args.command == "strategy":
+        return _strategy(store, args)
+    if args.command == "learning-action":
+        from .review import review_action
+        value = None
+        if args.value_stdin:
+            raw = sys.stdin.buffer.read(12001)
+            require(len(raw) <= MAX_PACKET_BYTES, "Shorten reader input")
+            value = raw.decode("utf-8-sig").strip()
+        return review_action(store, ws, args.kind, args.id, args.version, args.action, value, args.approve)
+    from . import episodes
+    if args.action == "capture":
+        require(args.spec, "Provide a private episode summary file")
+        return stage(store, ws, read_json(args.spec), args.expected_version)
+    if args.action == "list":
+        return episodes.episode_list(store, ws, args.limit, args.cursor)
+    if args.action == "patterns":
+        return {"patterns": episodes.patterns(store, ws)}
+    identifier(args.id, "Episode ID")
+    if args.action == "show":
+        return episodes.get_episode(store, ws, args.id)
+    result = episodes.review_episode(store, ws, args.id, args.expected_version, args.action, args.approve,
+                                     read_json(args.spec) if args.spec else None)
+    if args.action == "edit":
+        result["dream"] = queue_turn(store, ws)
+    return result

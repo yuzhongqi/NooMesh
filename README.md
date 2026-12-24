@@ -11,6 +11,19 @@ NooMesh runs on macOS, Windows 10/11 and Linux with no third-party runtime depen
 - **Developers** can browse a day or week of lessons, see how someone reached a conclusion, compare related experiences and correct a record from the CLI. The macOS menu bar and Windows tray accept local feedback. Mark a lesson for correction to pause its automatic reuse. [See how to rate a lesson and draft one from work](docs/shared-learning.md#complete-the-learning-loop).
 - **Agents** can look up a rule, its scope and its source. An explanation carries the author's assessment of whether it was observed or inferred. Only a separate check can establish a task outcome.
 
+## From a work session to better decisions
+
+NooMesh can stage a short account of a design decision or a correction. Compare two related cases, ask your chosen host agent for a teaching draft and review its sources before keeping the lesson. A reader can reopen the original evidence, ask a question and attempt an exercise before revealing the reference. Try a later reminder in shadow mode before showing it during development.
+
+| Capability | Start here |
+| --- | --- |
+| L3 · Capture a decision, find repeated mechanisms and review exceptions | [Local episode drafts](docs/episodes.md) |
+| L4 · Hand a bounded brief to Codex or Copilot and recover interrupted work | [Host Dream](docs/host-dream.md) |
+| L5 · Keep explanations, practice and review what changed | [Study history](docs/study.md) |
+| L6 · Compare a reminder with actual checks, adjust it or roll back | [Local strategy trials](docs/strategies.md) |
+
+A workspace starts with host dispatch and coaching disabled. Configuring a Dream host authorizes that provider to receive eligible excerpts. Always check the provider and account before enabling unattended execution. Host drafts and ratings do not count as evidence. Ordinary use, local checks and existing Ollama settings continue to work without configuring a cloud host.
+
 ## What We Learned
 
 Open the new **What We Learned** home from the macOS menu bar or Windows tray. See today's lessons, compare the last seven days by topic, inspect the evidence and practice with a follow-up question. The offline page also works on Linux. [Try the synthetic walkthrough](docs/what-we-learned.md#try-the-offline-page) without changing your personal history.
@@ -417,6 +430,10 @@ llr teams-network --auto-pause-private-ip --approve  # Restore default private-I
 | `local_experience_context` | Progressive `L0 / L1 / L2 / L3` memory packets with pinned knowledge revisions and byte-bounded pagination. |
 | `local_experience_route` | Deterministic check whether an approved `P/R/Q` contract covers the exact request and parameter enum. |
 | `local_experience_execute` | Execute a verified `P/R/Q` contract locally (`model_calls = 0`) with full pre/postcondition proof recording. |
+| `local_episode_capture` | Stage a private task summary for review in one authorized workspace. |
+| `local_dream_claim` / `local_dream_submit` | Claim one minimized brief on the authorized host and return a proposed explanation. |
+| `local_study_ask` | Request a focused explanation, counterexample or quiz from one reviewed lesson. |
+| `local_study_pending` / `local_study_reply` | Read an explicit reader question on the selected host and propose an answer. |
 | `local_learning_explore` | Read a numbered teaching brief from one workspace, with an optional subject and one-day or seven-day view. |
 | `local_learning_draft` | Prepare a read-only lesson draft from a local verified observation and list missing fields. |
 | `local_learning_digest` | Read local lessons and recorded checks from the past day or week, with separate counts and bounded pages. |

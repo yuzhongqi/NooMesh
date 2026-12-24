@@ -7,7 +7,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Optional
 
-from . import semantic
+from . import semantic, study
 from .core import MAX_PACKET_BYTES, RuntimeErrorBase, Store, canonical, digest, now, object_fields, require
 from .lifecycle import parsed
 from .memos import verify_memo_live
@@ -59,9 +59,12 @@ def _revision(store):
         UNION ALL SELECT count(*),max(updated_at) FROM claims
         UNION ALL SELECT count(*),max(occurred_at) FROM memory_events WHERE event='reader_feedback'
         UNION ALL SELECT count(*),max(updated_at) FROM memory_policies
+        UNION ALL SELECT count(*),max(created_at) FROM explanations
+        UNION ALL SELECT count(*),max(created_at) FROM study_events
     """)]
     settings = [list(row) for row in store.db.execute(
-        "SELECT key,value FROM state WHERE key GLOB 'teaching*:*' ORDER BY key")]
+        "SELECT key,value FROM state WHERE key GLOB 'teaching*:*' OR key GLOB 'episodes:*' "
+        "OR key GLOB 'host_dream:*' OR key GLOB 'tutor:*' ORDER BY key")]
     return digest(canonical([stamps, settings]).encode())[:24]
 
 
@@ -132,8 +135,12 @@ def _decorate(view, chosen, cached):
 def learning_home(store: Store, workspace: str, days: int = 1, *, at=None) -> dict:
     view = _home(store, workspace, days, at or parsed(now()))
     chosen = _eligible(store, view)
+    if study.enrich_home(store, view, chosen):
+        return view
+    # Once the archive is in use, a held explanation must never fall through
+    # to the old, unversioned host slot. The migration command retains its history.
     saved = _read(store, f"teaching_host:{days}:{workspace}")
-    if saved:
+    if saved and not store.db.execute("SELECT 1 FROM explanations WHERE workspace=? LIMIT 1", (workspace,)).fetchone():
         candidates = _eligible(store, view, saved.get("subject")) if saved.get("subject") else chosen
         if candidates and saved.get("fingerprint") == _fingerprint(view, candidates, "host"):
             return _decorate(view, candidates, saved)
@@ -258,10 +265,35 @@ def save_explanation(store: Store, workspace: str, payload: dict, approve: bool)
                     and all(type(n) is int and 1 <= n <= len(sources) for n in refs), "Unknown source number")
             positions = [index[(sources[n-1]["kind"], sources[n-1]["subject"])] for n in refs]
             report["insights"].append(dict(insight, sources=positions))
-        semantic.validate_explanation(report, [view["items"][i] for i in chosen])
-        _write(store, f"teaching_host:{days}:{workspace}", {"fingerprint": brief["revision"],
-               "subject": subject, "provider": "host", "result": report})
-    return {"status": "SAVED", "workspace": workspace, "days": days, "model_calls": 0}
+        result = study.archive(store, workspace, report, [view["items"][i] for i in chosen])
+    return dict(result, days=days)
+
+
+def migrate_legacy(store: Store, workspace: str, approve: bool) -> dict:
+    """Move prior host slots only on request. Never guess a citation from similar words."""
+    require(approve is True, "Confirm legacy teaching migration")
+    imported, held = 0, 0
+    with store.transaction():
+        store.workspace(workspace)
+        for days in (1, 7):
+            key = f"teaching_host:{days}:{workspace}"
+            old = _read(store, key)
+            if not old:
+                continue
+            view = _home(store, workspace, days, parsed(now()), preview=True)
+            indices = _eligible(store, view, old.get("subject"))
+            report = old["result"]
+            if indices and old.get("fingerprint") == _fingerprint(view, indices, "host"):
+                result = study.archive(store, workspace, report, [view["items"][i] for i in indices])
+                imported += len(result["explanation_ids"])
+            else:
+                for insight in report["insights"]:
+                    study._save(store, workspace, {"origin": "legacy", "locations": [], "citations": [],
+                                "headline": report["headline"],
+                                "insight": {k: v for k, v in insight.items() if k != "sources"}})
+                    held += 1
+            store.db.execute("DELETE FROM state WHERE key=?", (key,))
+    return {"status": "MIGRATED", "workspace": workspace, "imported": imported, "needs_review": held}
 
 
 def open_learning(store: Store, workspace: str, days: int, open_browser: bool) -> dict:

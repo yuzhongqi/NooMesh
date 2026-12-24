@@ -424,6 +424,11 @@ namespace NooMeshTray
 
         public Dictionary<string, object> ExecuteJson(params string[] subargs)
         {
+            return ExecuteWithInput(null, subargs);
+        }
+
+        public Dictionary<string, object> ExecuteWithInput(string input, params string[] subargs)
+        {
             if (string.IsNullOrEmpty(LlrScript)) return null;
             List<string> fullArgs = new List<string>();
             fullArgs.Add(LlrScript);
@@ -437,6 +442,7 @@ namespace NooMeshTray
                 Arguments = JoinArgs(fullArgs),
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
+                RedirectStandardInput = input != null,
                 RedirectStandardError = true,
                 CreateNoWindow = true,
                 StandardOutputEncoding = Encoding.UTF8,
@@ -449,6 +455,11 @@ namespace NooMeshTray
                 using (Process proc = Process.Start(psi))
                 {
                     if (proc == null) return null;
+                    if (input != null)
+                    {
+                        byte[] bytes = Encoding.UTF8.GetBytes(input);
+                        using (Stream stream = proc.StandardInput.BaseStream) stream.Write(bytes, 0, bytes.Length);
+                    }
                     string stdout = proc.StandardOutput.ReadToEnd();
                     proc.StandardError.ReadToEnd();
                     if (!proc.WaitForExit(180000))
@@ -875,6 +886,12 @@ namespace NooMeshTray
         private int _learningRequest;
         private bool _learningFailed;
         private bool _learningDirty;
+        private string _expandedReview = "";
+        private string _reviewReplyKey = "";
+        private string _reviewReply = "";
+        private string _editReviewKey = "";
+        private string _editReviewAction = "";
+        private string _editReviewText = "";
         private Dictionary<string, object> _detailData;
         private bool _detailReadFailed;
         private int _detailRequest;
@@ -2622,7 +2639,11 @@ namespace NooMeshTray
             var available = JsonHelpers.DictList(_snapshot, "workspaces");
             if (!available.Exists(delegate(Dictionary<string, object> row) { return JsonHelpers.Str(row, "id", "") == workspace; }))
                 workspace = available.Count > 0 ? JsonHelpers.Str(available[0], "id", "") : "";
-            if (_screen != "learning" || _learningWorkspace != workspace || _learningDays != days) _learningTopic = "";
+            if (_screen != "learning" || _learningWorkspace != workspace || _learningDays != days)
+            {
+                _learningTopic = _expandedReview = _reviewReplyKey = _reviewReply = "";
+                _editReviewKey = _editReviewAction = _editReviewText = "";
+            }
             _learningDirty = false;
             _screen = "learning";
             _learningWorkspace = workspace;
@@ -2746,6 +2767,190 @@ namespace NooMeshTray
             list.Children.Add(MakeCard(body, new Thickness(11), null));
         }
 
+        private void SubmitReview(Dictionary<string, object> report, Dictionary<string, object> card,
+                                  string action, string input, string key)
+        {
+            if (_screen != "learning" || _isBusy || report != _learningReport) return;
+            string workspace = JsonHelpers.Str(report, "workspace", "");
+            int days = JsonHelpers.Int(report, "days", 0);
+            string subject = JsonHelpers.Str(card, "id", "");
+            string kind = JsonHelpers.Str(card, "kind", "");
+            int version = JsonHelpers.Int(card, "version", 0);
+            if (workspace != _learningWorkspace || days != _learningDays || subject.Length == 0 || version < 1) return;
+            if (input != null && (string.IsNullOrWhiteSpace(input) || Encoding.UTF8.GetByteCount(input) > 12000))
+            {
+                ShowToast("请输入简短内容后再提交");
+                return;
+            }
+            _isBusy = true;
+            var args = new List<string> { "learning-action", "--workspace", workspace, "--kind", kind,
+                "--id", subject, "--version", version.ToString(), "--action", action, "--approve" };
+            if (input != null) args.Add("--value-stdin");
+            RunBackground(delegate
+            {
+                var result = _cli.ExecuteWithInput(input, args.ToArray());
+                bool ok = JsonHelpers.Str(result, "status", "") == "DONE";
+                string message = ok ? JsonHelpers.Str(result, "message", "已保存") : "操作未完成。请核对最新版本、输入和权限。";
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    _isBusy = false;
+                    if (_screen != "learning" || workspace != _learningWorkspace || days != _learningDays) return;
+                    _reviewReplyKey = key;
+                    _reviewReply = message;
+                    _expandedReview = key.Substring(0, key.LastIndexOf('|'));
+                    if (ok) _editReviewKey = _editReviewAction = _editReviewText = "";
+                    ShowToast(ok ? "已完成，正在更新学习记录" : message);
+                    OpenLearningHome(workspace, days);
+                }));
+            });
+        }
+
+        private static Button ReviewButton(string caption, Action action)
+        {
+            Button button = new Button { Content = caption, FontSize = 11, Padding = new Thickness(7, 3, 7, 3),
+                Margin = new Thickness(0, 0, 5, 5), MinHeight = 24 };
+            button.Click += delegate { action(); };
+            return button;
+        }
+
+        private void AddReviewCard(StackPanel list, Dictionary<string, object> report,
+                                   Dictionary<string, object> card, string key)
+        {
+            string kind = JsonHelpers.Str(card, "kind", "");
+            string identity = key.Substring(0, key.LastIndexOf('|'));
+            string tag = kind == "episode" ? "待复核经验" : kind == "dream" ? "待复核讲解" : "学习与练习";
+            StackPanel header = new StackPanel { MaxWidth = 340 };
+            header.Children.Add(LearningText(tag, 10.5, _theme.SecondaryText));
+            header.Children.Add(LearningText(JsonHelpers.Str(card, "title", ""), 12, _theme.PrimaryText, true));
+            StackPanel body = new StackPanel { Margin = new Thickness(4, 4, 4, 0) };
+            body.Children.Add(LearningText(JsonHelpers.Str(card, "body", ""), 11.5, _theme.PrimaryText));
+            if (_reviewReplyKey == key && _reviewReply.Length > 0)
+            {
+                body.Children.Add(LearningText(_reviewReply, 11.5, _theme.AccentBrush));
+                string reply = _reviewReply;
+                body.Children.Add(ReviewButton("复制结果", delegate
+                {
+                    try { Clipboard.SetText(reply); ShowToast("已复制，尚未发送"); }
+                    catch { ShowToast("复制失败，请重试"); }
+                }));
+            }
+            WrapPanel actions = new WrapPanel();
+            StackPanel editor = new StackPanel();
+            body.Children.Add(actions);
+            body.Children.Add(editor);
+            foreach (var option in JsonHelpers.DictList(card, "actions"))
+            {
+                string action = JsonHelpers.Str(option, "action", "");
+                string label = JsonHelpers.Str(option, "label", "");
+                bool needsInput = JsonHelpers.Bool(option, "input", false);
+                string initial = JsonHelpers.Str(option, "value", "");
+                Action start = delegate
+                {
+                    if (_isBusy || _learningReport != report) return;
+                    if (!needsInput && action != "publish" && action != "review" && action != "ignore"
+                        && action != "keep_reply" && action != "drop_reply")
+                    {
+                        SubmitReview(report, card, action, null, key);
+                        return;
+                    }
+                    actions.Visibility = Visibility.Collapsed;
+                    editor.Children.Clear();
+                    TextBox field = null;
+                    if (needsInput)
+                    {
+                        if (_editReviewKey != key || _editReviewAction != action) _editReviewText = initial;
+                        _editReviewKey = key;
+                        _editReviewAction = action;
+                        editor.Children.Add(LearningText(label, 11, _theme.PrimaryText));
+                        string hint = action == "anchor" ? "工作区相对路径 # 精确源码声明，例如 core.py # class Core"
+                            : (action == "module" || action == "mechanism") ? "使用简短标签，可包含文字、数字、点、下划线和连字符。"
+                            : action == "ask_host" ? "提交后会交给已授权的宿主处理。请勿填写敏感内容。" : "";
+                        if (hint.Length != 0) editor.Children.Add(LearningText(hint, 11, _theme.SecondaryText));
+                        field = new TextBox { TextWrapping = TextWrapping.Wrap, AcceptsReturn = false,
+                            MinLines = 2, MaxLines = 6, MaxLength = 12000, Padding = new Thickness(5),
+                            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 0, 0, 6) };
+                        field.Text = _editReviewText;
+                        field.TextChanged += delegate
+                        {
+                            if (_learningReport == report && _editReviewKey == key && _editReviewAction == action)
+                                _editReviewText = field.Text;
+                        };
+                        System.Windows.Automation.AutomationProperties.SetName(field, label);
+                        editor.Children.Add(field);
+                        field.Focus();
+                    }
+                    else
+                    {
+                        string prompt = action == "publish" ? "请核对上方原文。确认后，Agent 可在相关任务中使用这条长期经验。"
+                            : action == "review" ? "请核对来源和原文。保存的讲解仍属于待验证推断。"
+                            : action == "keep_reply" ? "确认将这条回答保留到本地学习记录？"
+                            : action == "drop_reply" ? "确认丢弃这条回答？" : "确认忽略当前版本？";
+                        editor.Children.Add(LearningText(prompt, 11.5, _theme.SecondaryText));
+                    }
+                    WrapPanel confirm = new WrapPanel();
+                    confirm.Children.Add(ReviewButton("取消", delegate
+                    {
+                        if (_editReviewKey == key) _editReviewKey = _editReviewAction = _editReviewText = "";
+                        editor.Children.Clear();
+                        actions.Visibility = Visibility.Visible;
+                    }));
+                    confirm.Children.Add(ReviewButton((needsInput ? "提交 · " : "确认 · ") + label,
+                        delegate { SubmitReview(report, card, action, field == null ? null : field.Text.Trim(), key); }));
+                    editor.Children.Add(confirm);
+                };
+                actions.Children.Add(ReviewButton(label, start));
+                // Restore only an unsent text edit for this exact revision. Never replay an action.
+                if (needsInput && _editReviewKey == key && _editReviewAction == action) start();
+            }
+            Expander review = new Expander { Header = header, Content = body, IsExpanded = _expandedReview == identity,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch, Foreground = _theme.PrimaryText };
+            review.Expanded += delegate { _expandedReview = identity; };
+            review.Collapsed += delegate { if (_expandedReview == identity) _expandedReview = ""; };
+            list.Children.Add(MakeCard(review, new Thickness(9), null));
+        }
+
+        private void AddReviewArea(StackPanel list, List<Dictionary<string, object>> items)
+        {
+            var report = _learningReport;
+            WrapPanel highlightLinks = new WrapPanel();
+            foreach (string value in JsonHelpers.StrList(report, "highlights"))
+            {
+                int index;
+                if (!int.TryParse(value, out index) || index < 0 || index >= items.Count) continue;
+                var item = items[index];
+                if (JsonHelpers.Bool(item, "needs_correction", false)) continue;
+                string kind = JsonHelpers.Str(item, "kind", "");
+                string subject = JsonHelpers.Str(item, "subject", "");
+                string title = JsonHelpers.Str(item, "title", "");
+                var button = ReviewButton(title, delegate { OpenDetailView(kind, subject, _learningWorkspace); });
+                button.Content = new TextBlock { Text = title, TextWrapping = TextWrapping.Wrap, MaxWidth = 340 };
+                highlightLinks.Children.Add(button);
+                if (highlightLinks.Children.Count == 3) break;
+            }
+            if (highlightLinks.Children.Count > 0)
+            {
+                list.Children.Add(LearningText("值得复习", 11, _theme.SecondaryText, true));
+                list.Children.Add(highlightLinks);
+            }
+            if (_learningDays == 7)
+            {
+                var changes = JsonHelpers.StrList(report, "weekly_changes");
+                if (changes.Count > 0) list.Children.Add(LearningText("本周的变化", 11, _theme.SecondaryText, true));
+                foreach (string change in changes) list.Children.Add(LearningText(change, 11.5, _theme.PrimaryText));
+            }
+            var cards = JsonHelpers.DictList(report, "review_cards");
+            if (cards.Count > 0) list.Children.Add(LearningText("复核与练习 · " + cards.Count, 11, _theme.SecondaryText, true));
+            bool shown = false;
+            foreach (var card in cards)
+            {
+                string key = JsonHelpers.Str(card, "kind", "") + "|" + JsonHelpers.Str(card, "id", "")
+                             + "|" + JsonHelpers.Int(card, "version", 0);
+                if (_reviewReplyKey == key) shown = true;
+                AddReviewCard(list, report, card, key);
+            }
+            if (!shown && _reviewReply.Length > 0) list.Children.Add(LearningText(_reviewReply, 11.5, _theme.SecondaryText));
+        }
+
         private UIElement BuildLearningHome()
         {
             DockPanel root = new DockPanel { LastChildFill = true };
@@ -2803,6 +3008,7 @@ namespace NooMeshTray
                 { return JsonHelpers.Str(item, "category", "") == _learningTopic; });
             list.Children.Add(LearningText(date + " · 显示 " + matches.Count + " / 共 " + total + " 条", 10.5, _theme.SecondaryText));
             list.Children.Add(LearningText(JsonHelpers.Str(_learningReport, "headline", ""), 14, _theme.PrimaryText, true));
+            if (_learningTopic.Length == 0) AddReviewArea(list, items);
             foreach (var insight in JsonHelpers.DictList(_learningReport, "insights"))
             {
                 var sources = new List<Dictionary<string, object>>();
@@ -2818,7 +3024,7 @@ namespace NooMeshTray
                         { return JsonHelpers.Str(item, "category", "") == _learningTopic; }))
                     AddLearningCard(list, insight, true, sources);
             }
-            if (items.Count == 0)
+            if (items.Count == 0 && JsonHelpers.DictList(_learningReport, "review_cards").Count == 0)
             {
                 string empty = _learningDays == 1 ? "今天还没有可复习的经验。切换到近 7 天，看看此前的收获。"
                     : "本周尚无经验。发布经验或完成本地验证后，可以在这里复习。";
