@@ -343,6 +343,8 @@ def _select_hook_guardrails(
 
 def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
          defer_codex_wait: bool = False) -> Dict[str, Any]:
+    if os.environ.get("NOOMESH_DREAM_CHILD"):
+        return {}
     require(len(canonical(payload).encode()) <= 256_000, "Hook input exceeds 256000 bytes")
     session = payload.get("sessionId") or payload.get("session_id") or payload.get("thread-id")
     cwd = payload.get("cwd")
@@ -574,9 +576,9 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
                 raw_args = json.loads(raw_args)
             except ValueError:
                 raw_args = {}
-        cmd_str = str(raw_args.get("command", "")) if isinstance(raw_args, dict) else ""
+        cmd_str = str(raw_args.get("command") or raw_args.get("cmd") or "") if isinstance(raw_args, dict) else ""
         is_git_or_pr_stage = bool(
-            (tool_name in ("bash", "run_in_terminal") and _GIT_GATE_CMD_RE.search(cmd_str))
+            (tool_name in ("bash", "run_in_terminal", "exec_command") and _GIT_GATE_CMD_RE.search(cmd_str))
             or any(k in str(tool_name) for k in ("pull_request_write", "create_pull_request"))
         )
         epoch, pending_turn_prompt, cur_seq = _session_epoch(
@@ -722,12 +724,23 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
                 record_tool_trace(store, workspace, task_row["id"], str(tool_name),
                                   str(result_type), payload.get("timestamp"),
                                   detail=failure_detail)
+    if event in ("userPromptSubmitted", "postToolUse"):
+        # Only explicitly configured workspaces have a job or a coaching policy.
+        from .growth import turn_context
+        context = turn_context(store, workspace, session, client, event, context,
+                               paths=touched_paths if event == "postToolUse" and tool_name in EDIT_TOOLS else (),
+                               reviewing=event == "postToolUse" and is_git_or_pr_stage)
     codex_wait = None
     if event in ("agentStop", "sessionEnd", "notify"):
+        from .episodes import capture_turn
+        from .growth import queue_turn
+        captured = capture_turn(store, workspace, session, payload)
+        if captured and captured["status"] == "CAPTURED":
+            queue_turn(store, workspace)
         # End-of-turn is not proof of task success. Preserve completed milestones separately.
         with store.transaction():
             store.db.execute("UPDATE task_runs SET state='AWAITING_EVIDENCE',updated_at=? "
-                             "WHERE session=? AND state='in_progress'", (now(), session))
+                             "WHERE workspace=? AND session=? AND state='in_progress'", (now(), workspace, session))
         if client == "codex-hooks" and event == "agentStop":
             codex_wait = maybe_start_codex_relay(store, session, workspace, payload)
         if event in ("agentStop", "notify"):
@@ -740,7 +753,7 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
         sync_hook_investigation_time(store, session=session, workspace=workspace)
     if client == "codex-hooks" and context is not None:
         return {"hookSpecificOutput": {"hookEventName":
-                "SessionStart" if event == "sessionStart" else "UserPromptSubmit",
+                {"sessionStart": "SessionStart", "postToolUse": "PostToolUse"}.get(event, "UserPromptSubmit"),
                 "additionalContext": canonical(context)}}
     if client == "codex-hooks" and event == "agentStop":
         base_stop = {"systemMessage": "Local learning task status: " + canonical(safe_receipt["task_state"])}

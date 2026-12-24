@@ -442,8 +442,11 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
     if apply:
         from .investigation import sync_hook_investigation_time
         sync_hook_investigation_time(store, workspace=workspace)
+    from .episodes import patterns
+    groups = patterns(store, workspace)
     result: Dict[str, Any] = {
         "schema": "llr.dream.v1",
+        "episode_patterns": groups,
         "workspace": workspace,
         "mode": "APPLIED" if apply else "DRY_RUN",
         "revision": view["revision"],
@@ -463,6 +466,8 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
         "notice": "Deterministic offline consolidation only; runtime claims without symbol anchors "
                   "still require approved App revalidation.",
     }
+    while len(canonical(result).encode()) > MAX_PACKET_BYTES and groups:
+        groups.pop()
     while len(canonical(result).encode()) > MAX_PACKET_BYTES and comparisons:
         comparisons.pop()
     while len(canonical(result).encode()) > MAX_PACKET_BYTES and result["turnaround_episodes"]:
@@ -508,7 +513,10 @@ def run_idle_dreams(store: Store) -> List[Dict[str, Any]]:
         # Only idle Dream consults explicit, per-workspace local teaching consent.
         # A dry run or an ordinary source refresh never initiates inference.
         from .teaching import idle_teaching
-        teaching = idle_teaching(store, workspace)
+        from .growth import idle_host
+        host_job = idle_host(store, workspace)
+        teaching = (idle_teaching(store, workspace) if host_job == "DISABLED"
+                    else {"status": "HOST_SELECTED", "attempts": 0})
         ts = now()
         receipt_body = {
             "state_home": str(store.home),
@@ -520,6 +528,7 @@ def run_idle_dreams(store: Store) -> List[Dict[str, Any]]:
             "broken_anchors": len(report["broken_anchors"]),
             "collector_runs": len(report.get("collector_runs", [])),
             "teaching": teaching,
+            "host_job": host_job,
             "model_calls": (1 if teaching["status"] == "GENERATED" else
                             None if teaching["attempts"] else 0),
         }

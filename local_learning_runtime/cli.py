@@ -28,6 +28,7 @@ from .clients import (CLIENT_DISPLAY_NAMES, hook, install_copilot, install_codex
                       install_codex_hooks, codex_notify, normalize_installer_client,
                       setup_client, doctor, prompt_workspace_selections)
 from .mcp import serve
+from . import growth
 from .inbox import (claim_proactive_message, configure_inbox, inbox_status,
                     poll_proactive_inbox, register_live_session, set_session_display_title)
 from .menubar import (menubar_add_workspaces, menubar_hits_detail, menubar_item_detail,
@@ -66,6 +67,7 @@ def parser() -> argparse.ArgumentParser:
                         default=Path(os.environ.get("LLR_HOME", "~/.local-learning-runtime")).expanduser())
     commands = result.add_subparsers(dest="command", required=True)
     commands.add_parser("init")
+    growth.add_commands(commands)
     memory_policy = commands.add_parser("memory-policy")
     memory_policy.add_argument("spec")
     memory_policy.add_argument("--workspace", required=True)
@@ -583,6 +585,8 @@ def parser() -> argparse.ArgumentParser:
 
 
 def dispatch(store: Store, args: argparse.Namespace) -> Any:
+    if args.command in growth.COMMANDS:
+        return growth.dispatch(store, args, read_json)
     if args.command == "init":
         return {"status": "ok", "home": str(store.home), "model_calls": 0}
     if args.command == "memory-policy":
@@ -877,7 +881,13 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
         return configure(store, args.workspace, args.model, args.port, args.approve)
     if args.command == "learning-home":
         from .teaching import learning_home
-        return learning_home(store, args.workspace, args.days)
+        from .review import review_cards
+        view = learning_home(store, args.workspace, args.days)
+        view["review_cards"] = review_cards(store, args.workspace, view.get("review_queue", ()))
+        if args.days == 7:
+            from .progress import growth_report, weekly_lines
+            view["weekly_changes"].extend(weekly_lines(growth_report(store, args.workspace)))
+        return view
     if args.command == "learning-open":
         from .teaching import open_learning
         return open_learning(store, args.workspace, args.days, not args.no_open)
@@ -1001,6 +1011,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 pass
     arguments = list(argv) if argv is not None else sys.argv[1:]
     args = parser().parse_args(arguments)
+    if os.environ.get("NOOMESH_DREAM_CHILD"):
+        if args.command in ("hook", "notify"):
+            print("{}")
+            return 0
+        return 1  # Teaching children have no runtime control plane.
     try:
         from .host import call, serve_host, ensure_host, stop_host
         if args.command == "host-serve":
@@ -1094,7 +1109,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     output = dispatch(store, args)
                 finally:
                     store.close()
-        elif args.command in ("workspace-candidates", "teams-network",
+        elif args.command in growth.COMMANDS or args.command in ("workspace-candidates", "teams-network",
                               "menubar-snapshot", "menubar-hits", "menubar-list", "menubar-item", "menubar-status",
                               "learning-digest", "memo-feedback", "lesson-draft", "learning-home",
                               "learning-open", "learning-explore", "learning-generate", "learning-model", "learning-save",
