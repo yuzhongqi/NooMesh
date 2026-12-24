@@ -25,9 +25,16 @@ NooMesh checks each user prompt or Codex completion notification against the cur
 
 A unique match associates that turn with the project. A short follow-up such as “continue” can use the last clear topic in the same conversation for 30 minutes. A different subject ends that continuity. An ambiguous comparison leaves the turn unclassified. Earlier associations stay visible in the chat history while their projects remain authorized. The session card identifies a topic that differs from the directory. The original checkout still controls file operations and validators.
 
-An active agent can recognize a topic from context even when no name appears in the latest message. It can provide a short title through `local_chat_activity` and include the known workspace ID when confident. An unauthorized ID or conflicting project is rejected. Use `local_chat_workspaces` to read this conversation’s current and earlier projects. The equivalent CLI commands are available for clients without MCP.
+For example, a developer may ask “How strong are the currents near the harbor?” from a chat with no checkout. NooMesh can associate this discussion with a project whose theme describes tides and harbor currents. A second project about rail timetables stays separate. Shared clues across several projects leave the topic open.
+
+The local matcher checks for several distinctive terms together in a theme, active Memo or verified solution. For a new folder without those records it can examine the first 4 KiB of a regular top-level README locally. It skips symbolic links. This fallback uses word overlap and can miss a paraphrase.
+
+An active agent can recognize a topic from context even when no name appears in the latest message. On a new topic it can call `local_chat_catalog` to compare the discussion with all eligible projects. The catalog returns project IDs, platforms and short filtered labels from saved themes, active Memos and verified solutions. It excludes paths, README content, task history and prompts. The active client can see these labels. Supported prompt hooks provide a reminder and a turn ID when the local match is inconclusive. A client that sends only an end notification can run local matching but cannot inject a prompt into the finished turn.
+
+The agent can provide a short title through `local_chat_activity` and include the known workspace ID when confident. An unauthorized ID or conflicting project is rejected. Use `local_chat_workspaces` to read this conversation’s current and earlier projects. The equivalent CLI commands are available for clients without MCP.
 
 ```sh
+llr chat-catalog
 llr chat-activity --session chat-123 --turn turn-6 --title "Discuss the Beacon release plan"
 llr chat-workspaces --session chat-123
 ```

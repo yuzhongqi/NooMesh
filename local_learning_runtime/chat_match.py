@@ -7,6 +7,7 @@ import unicodedata
 
 from .discovery import _load_automation_data, infer_platform
 from .learning import EN_STOPWORDS, LOW_SALIENCE_TERMS
+from .topic_signals import match_signals
 
 
 _GENERIC = EN_STOPWORDS | LOW_SALIENCE_TERMS | set(
@@ -116,6 +117,8 @@ def match_chat(store, text):
         hits = explicit or {ws: basis for ws, basis in hits.items() if catalog[ws]["platform"] == platform} or hits
     if not hits:
         hits = _knowledge_matches(store, catalog, text)
+    if not hits:
+        hits = match_signals(store, catalog, text)
     if len(hits) > 1:
         return {"status": "AMBIGUOUS", "workspace": None, "basis": "ambiguous"}
     if not hits:

@@ -7,7 +7,7 @@ import sys
 from .core import MAX_PACKET_BYTES, RuntimeErrorBase, canonical, identifier, require
 from .history import DEFAULT_LIMIT, git_history, record_task
 
-COMMANDS = ("chat-activity", "chat-workspaces", "work-activity", "task-note", "git-history",
+COMMANDS = ("chat-catalog", "chat-activity", "chat-workspaces", "work-activity", "task-note", "git-history",
             "dream-status", "capture-hints", "episode", "dream-host", "dream-job", "study", "strategy", "learning-action", "growth-report")
 
 
@@ -20,6 +20,8 @@ def add_commands(commands):
             p.add_argument("action", choices=actions)
         return p
 
+    catalog = commands.add_parser("chat-catalog", help="List eligible projects and short topic labels")
+    catalog.add_argument("--cursor", type=int, default=0)
     topics = commands.add_parser("chat-workspaces", help="Show this chat's active and earlier topics")
     topics.add_argument("--session", required=True)
     chat = commands.add_parser("chat-activity", help="Associate a project topic without a file path")
@@ -261,6 +263,9 @@ def _strategy(store, args):
 
 
 def dispatch(store, args, read_json):
+    if args.command == "chat-catalog":
+        from .chat_catalog import chat_catalog
+        return chat_catalog(store, args.cursor)
     if args.command == "chat-workspaces":
         from .chat_scope import chat_workspaces
         return chat_workspaces(store, args.session)

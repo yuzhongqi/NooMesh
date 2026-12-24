@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
 
 from .activity import has_external_work, route_tool
 from .chat_scope import associate_chat, chat_turn
+from .chat_catalog import agent_hint
 from .core import Store, RuntimeErrorBase, canonical, digest, now, require
 from .discovery import (_git_toplevel, discover, federated_workspaces, infer_platform,
                         infer_repo_platform, observe_active_repo, suggest_workspace_id)
@@ -376,6 +377,13 @@ def _notify_run(store: Store, workspace: str, session: str, task: Optional[str],
     return begin_task(store, workspace, session, task, title[:200])
 
 
+def _prompt_output(client, context):
+    extra = {"additionalContext": canonical(context)}
+    if client == "codex-hooks":
+        return {"hookSpecificOutput": dict(extra, hookEventName="UserPromptSubmit")}
+    return extra
+
+
 def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
          defer_codex_wait: bool = False) -> Dict[str, Any]:
     if os.environ.get("NOOMESH_DREAM_CHILD"):
@@ -465,6 +473,7 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
         # short follow-ups ("1，2都改"), subagents, and tool/stop events.
         if event != "sessionStart" and (inferred is None or port_info["is_porting"]):
             found = discover(store, Path(cwd), session, sticky_plat)
+    topic_hint = {}
     if (chat_event and isinstance(prompt, str) and prompt.strip()
             and not prompt.lstrip().startswith("<system_notification>")):
         topic_turn = chat_turn(session, payload, prompt)
@@ -478,16 +487,15 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
                 _record_receipt(store, client, session, event, None, payload, False,
                                 "chat_topic" if topic["external"] else "ambiguous_topic")
                 if event == "userPromptSubmitted" and topic["external"]:
-                    extra = {"additionalContext": canonical({"schema": "llr.chat_scope.v1",
-                             "workspace": topic["workspace"], "basis": topic["basis"],
-                             "notice": "Topic for this turn only. Keep file operations scoped to actual paths."})}
-                    if client == "codex-hooks":
-                        return {"hookSpecificOutput": dict(extra, hookEventName="UserPromptSubmit")}
-                    return extra
+                    return _prompt_output(client, {
+                        "schema": "llr.chat_scope.v1", "workspace": topic["workspace"], "basis": topic["basis"],
+                        "notice": "Topic for this turn only. Keep file operations scoped to actual paths."})
                 return {}
+            if event == "userPromptSubmitted" and topic["status"] == "NO_MATCH":
+                topic_hint = agent_hint(store, session, topic_turn, found.get("workspace"))
     if not cwd:
-        _record_receipt(store, client, session, event, None, payload, False, "no_chat_target")
-        return {}
+        _record_receipt(store, client, session, event, None, payload, bool(topic_hint), "no_chat_target")
+        return _prompt_output(client, topic_hint) if topic_hint else {}
     if event == "userPromptSubmitted":
         register_live_session(store, session, client=client, cwd=cwd, title=prompt_text,
                               state="active", touch_activity=True)
@@ -523,8 +531,10 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
                                 "alias_irrelevant", prompt_text)
                 return {}
         if event == "userPromptSubmitted":
-            _record_receipt(store, client, session, event, None, payload, False,
+            _record_receipt(store, client, session, event, None, payload, bool(topic_hint),
                             found["status"].lower(), prompt_text)
+            if topic_hint:
+                return _prompt_output(client, topic_hint)
         if event in ("agentStop", "notify"):
             codex_wait = (maybe_start_codex_relay(store, session, None, payload)
                           if client == "codex-hooks" and event == "agentStop" else None)
@@ -643,6 +653,8 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
             from .growth import codex_packet_budget, prompt_hints
             # Reserve before packet() records which memories were actually recalled.
             hints = prompt_hints(store, workspace, client)
+            if codex_packet_budget(dict(hints, **topic_hint)) >= 1000:
+                hints.update(topic_hint)
             context = packet(store, Path(cwd), prompt_text, session, level=2, budget=codex_packet_budget(hints))
         else:
             context = None
@@ -809,6 +821,8 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
     if event in ("userPromptSubmitted", "postToolUse"):
         # Only explicitly configured workspaces have a job or a coaching policy.
         from .growth import turn_context
+        if topic_hint and client != "codex-hooks" and not port_info["is_porting"]:
+            context = dict(context or {}, **topic_hint)
         context = turn_context(store, workspace, session, client, event, context, hints=hints,
                                paths=touched_paths if event == "postToolUse" and tool_name in EDIT_TOOLS else (),
                                reviewing=event == "postToolUse" and is_git_or_pr_stage)
