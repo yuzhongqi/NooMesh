@@ -23,7 +23,7 @@ Existing host saves remain accessible through the prior slot until the archive i
 
 ## Ask and practice
 
-The read-only question brief supports `why`, `counterexample` and `quiz`. The quiz omits the reference explanation. An active host can use `local_study_ask` with the workspace, explanation ID and intent. A developer can also ask the authorized agent from the review screen and review its draft before keeping it.
+The read-only question brief supports `why`, `counterexample` and `quiz`. The quiz omits the reference explanation. In the desktop learning home the counterexample and transfer exercise buttons prepare prompts for you to use. They do not send a question. After you have submitted an answer and revealed the reference, the explanation button shows the stored hypothesis, principle and cited records. An active host can use `local_study_ask` with the workspace, explanation ID and intent. A developer can also ask the authorized agent from the review screen and review its draft before keeping it.
 
 ```sh
 llr study ask --workspace example/generic --id EXPLANATION_ID --intent quiz

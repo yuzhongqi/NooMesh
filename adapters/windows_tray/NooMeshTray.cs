@@ -2667,6 +2667,25 @@ namespace NooMeshTray
             });
         }
 
+        private void SetCaptureHints(string workspace, bool enabled)
+        {
+            if (_isBusy || workspace != _learningWorkspace) return;
+            _isBusy = true;
+            RunBackground(delegate
+            {
+                var result = _cli.ExecuteJson("capture-hints", enabled ? "enable" : "disable",
+                    "--workspace", workspace, "--approve");
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    _isBusy = false;
+                    bool saved = JsonHelpers.Str(result, "workspace", "") == workspace &&
+                        JsonHelpers.Str(result, "status", "") == (enabled ? "ENABLED" : "DISABLED");
+                    ShowToast(saved ? (enabled ? "已开启本地收尾提醒" : "已关闭本地收尾提醒") : "请核对工作区授权后重试");
+                    if (_screen == "learning" && workspace == _learningWorkspace) OpenLearningHome(workspace, _learningDays);
+                }));
+            });
+        }
+
         private void OpenLearningPage()
         {
             if (_isBusy || string.IsNullOrEmpty(_learningWorkspace)) return;
@@ -2700,7 +2719,9 @@ namespace NooMeshTray
             string fallback = string.IsNullOrEmpty(workspace) ? "添加工作区，开始学习" : "今天还没有新经验，可查看近 7 天";
             string headline = JsonHelpers.Str(today, "headline", fallback);
             StackPanel body = new StackPanel();
-            body.Children.Add(LearningText("What We Learned · 今天 " + JsonHelpers.Int(today, "count", 0) + " 条  ›",
+            int pending = JsonHelpers.Int(today, "pending", 0);
+            string notice = pending > 0 ? " · 待审 " + pending : "";
+            body.Children.Add(LearningText("What We Learned · 今天 " + JsonHelpers.Int(today, "count", 0) + " 条" + notice + "  ›",
                 11, _theme.AccentBrush, true));
             body.Children.Add(new TextBlock { Text = headline, ToolTip = headline, FontSize = 11.5,
                 Foreground = _theme.PrimaryText, TextTrimming = TextTrimming.CharacterEllipsis });
@@ -3008,7 +3029,25 @@ namespace NooMeshTray
                 { return JsonHelpers.Str(item, "category", "") == _learningTopic; });
             list.Children.Add(LearningText(date + " · 显示 " + matches.Count + " / 共 " + total + " 条", 10.5, _theme.SecondaryText));
             list.Children.Add(LearningText(JsonHelpers.Str(_learningReport, "headline", ""), 14, _theme.PrimaryText, true));
-            if (_learningTopic.Length == 0) AddReviewArea(list, items);
+            if (_learningTopic.Length == 0)
+            {
+                var dream = JsonHelpers.Dict(_learningReport, "dream_status");
+                if (dream != null)
+                {
+                    StackPanel summary = new StackPanel();
+                    summary.Children.Add(LearningText(JsonHelpers.Str(dream, "detail", ""), 11, _theme.PrimaryText, true));
+                    summary.Children.Add(LearningText(JsonHelpers.Str(dream, "next_step", ""), 10.5, _theme.SecondaryText));
+                    if (JsonHelpers.Bool(dream, "authorized", false) && JsonHelpers.Str(dream, "host", "") == "none")
+                    {
+                        bool enabled = JsonHelpers.Bool(dream, "local_hints", false);
+                        string selected = _learningWorkspace;
+                        summary.Children.Add(ReviewButton(enabled ? "关闭本地收尾提醒" : "开启本地收尾提醒",
+                            delegate { SetCaptureHints(selected, !enabled); }));
+                    }
+                    list.Children.Add(MakeCard(summary, new Thickness(9), null));
+                }
+                AddReviewArea(list, items);
+            }
             foreach (var insight in JsonHelpers.DictList(_learningReport, "insights"))
             {
                 var sources = new List<Dictionary<string, object>>();

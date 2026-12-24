@@ -65,10 +65,11 @@ def _study(store, ws, row):
     phase = row["practice"]["phase"]
     insight = row["insight"]
     lines = ["先独立作答，再对照原理。", insight["question"]]
-    actions = [_action("why", "为什么"), _action("counterexample", "看反例"), _action("quiz", "换个场景考我"),
+    actions = [_action("counterexample", "准备反例提问"), _action("quiz", "准备迁移练习"),
                _action("follow_up", "记录追问", True), _action("response", "保留已核对的回答", True)]
     if phase in ("REVEALED", "SCORED"):
         lines.extend([insight["why"], insight["principle"], insight["try_next"]])
+        actions.insert(0, _action("why", "查看原理与出处"))
     if phase == "ANSWERED":
         actions.insert(0, _action("reveal", "对照参考答案"))
     elif phase == "REVEALED":
@@ -112,8 +113,16 @@ def review_cards(store, ws, due=()):
     ids = []
     _, questions = tutor._queue(store, ws)
     for key in questions:
-        if study.detail(store, ws, key)["status"] == "READY":
+        row = study.detail(store, ws, key)
+        if row["status"] == "READY":
             ids.append(key)
+        else:
+            # Preserve a way to dismiss the request without displaying a stale explanation or reply.
+            handoff = tutor.state(store, ws, key)
+            cards.append({"kind": "study", "id": key, "version": _version(row, handoff),
+                          "title": "追问已暂停 · " + row["title"],
+                          "body": "讲解或引用的经验已变化，请复核来源或取消本次追问。",
+                          "actions": [_action("drop_reply", "取消追问或丢弃草稿")]})
     ids.extend(item["id"] for item in due if item["id"] not in ids)
     history = study.history(store, ws, limit=10)["items"]
     for row in history:
@@ -166,9 +175,15 @@ def _act_on_study(store, ws, subject, version, action, value):
     require(version == _version(row, handoff), "Study record changed. Refresh and try again.")
     if action in ("why", "counterexample", "quiz"):
         brief = study.follow_up(store, ws, subject, action)
-        message = brief["prompt"] + "\n" + brief["question"]
-        if action != "quiz":
-            message += "\n" + brief["principle"]
+        if action == "why":
+            require(row["practice"]["phase"] in ("REVEALED", "SCORED"), "Answer and reveal before reviewing")
+            citations = "、".join(ref["title"] for ref in row["citations"])
+            message = ("原因推断，待验证 · " + brief["hypothesis"] + "\n可迁移的原理 · " + brief["principle"]
+                       + "\n原始记录 · " + citations)
+        elif action == "counterexample":
+            message = f"请针对「{row['title']}」举一个不适用的反例，说明哪个前提发生了变化。"
+        else:
+            message = f"请根据「{row['title']}」换一个场景考我，等我回答后再解释原理。原题是「{brief['question']}」"
     elif action == "ask_host":
         from .tutor import ask
         ask(store, ws, subject, value, True)

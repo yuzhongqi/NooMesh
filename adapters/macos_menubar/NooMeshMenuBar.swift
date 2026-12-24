@@ -212,11 +212,17 @@ struct FrequentKnowledgeItem: Decodable, Identifiable, Equatable {
 
 struct LearningToday: Decodable, Equatable {
     let workspace, headline, date: String
+    let pending: Int?
     let revision: String?
     let count: Int
 }
 
 struct LearningHome: Decodable {
+    struct DreamStatus: Decodable {
+        let detail, next_step, host: String
+        let authorized, local_hints: Bool
+    }
+    let dream_status: DreamStatus?
     struct Lesson: Decodable, Identifiable {
         let kind, subject, title, category, why, takeaway, basis, question: String
         let needs_correction: Bool?
@@ -898,6 +904,23 @@ final class DashboardViewModel: ObservableObject {
                     self.hitsReport = refreshedHits
                 }
             }
+        }
+    }
+
+    func toggleCaptureHints(workspace: String, enable: Bool) {
+        guard !isBusyAction, !workspace.isEmpty else { return }
+        isBusyAction = true
+        let localCLI = cli
+        Task {
+            let ok = await Task.detached(priority: .userInitiated) {
+                let args = ["capture-hints", enable ? "enable" : "disable", "--workspace", workspace, "--approve"]
+                guard let data = localCLI.executeJSON(args),
+                      let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+                return result["workspace"] as? String == workspace && result["status"] as? String == (enable ? "ENABLED" : "DISABLED")
+            }.value
+            isBusyAction = false
+            catalogRevision += 1
+            showTemporaryToast(ok ? (enable ? "已开启本地收尾提醒" : "已关闭本地收尾提醒") : "请核对工作区授权后重试")
         }
     }
 
@@ -4010,6 +4033,22 @@ struct LearningHomeView: View {
                 LazyVStack(alignment: .leading, spacing: 10) {
                     Text(report.headline).font(.title3.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                    if let status = report.dream_status, topic.isEmpty {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(status.detail).font(.caption.weight(.semibold))
+                            Text(status.next_step).font(.caption).foregroundColor(.secondary)
+                            if status.authorized, status.host == "none" {
+                                Button(status.local_hints ? "关闭本地收尾提醒" : "开启本地收尾提醒") {
+                                    vm.toggleCaptureHints(workspace: report.workspace, enable: !status.local_hints)
+                                }
+                                .buttonStyle(.link).font(.caption).disabled(vm.isBusyAction)
+                                .help("仅提醒当前 Agent 提交本地候选，不会授权后台云端调用。")
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(10).liquidDroplet(cornerRadius: 12, interactiveHover: false)
+                    }
                     if topic.isEmpty { reviewArea(report) }
                     ForEach(Array(report.insights.enumerated()), id: \.offset) { _, insight in
                         let sources = insight.sources.filter { report.items.indices.contains($0) }.map { report.items[$0] }
@@ -5311,7 +5350,9 @@ struct DashboardPopoverView: View {
             HStack(spacing: 8) {
                 Image(systemName: "book.closed").foregroundColor(.accentColor)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("What We Learned · 今天 \(today?.count ?? 0) 条").font(.caption.weight(.semibold))
+                    let pending = today?.pending ?? 0
+                    Text("What We Learned · 今天 \(today?.count ?? 0) 条" + (pending > 0 ? " · 待审 \(pending)" : ""))
+                        .font(.caption.weight(.semibold))
                     Text(today?.headline ?? fallback).font(.subheadline).foregroundColor(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 0)

@@ -2,6 +2,20 @@
 
 An episode is a private draft of one task. Two clients can contribute to the same task when they use the same workspace and stable task ID. Replaying a summary creates no extra evidence. A dismissed or published version stays closed.
 
+## Local capture reminders
+
+In **What We Learned**, select an authorized workspace with no Dream host. Choose **开启本地收尾提醒** to add a brief reminder to future supported Codex or Copilot prompts. The agent can then propose a local episode when a decision or a correction is worth keeping. The prompt hook preserves room for pending jobs and reader questions before filling the remaining context with recalled knowledge.
+
+```sh
+llr dream-status --workspace example/generic
+llr capture-hints enable --workspace example/generic --approve
+llr capture-hints disable --workspace example/generic --approve
+```
+
+The local reminder creates no separate model request and grants no background access. Your active chat still uses its configured provider. An agent may decide there is no useful episode. Changing this preference does not disable existing capture tools. Selecting a [Dream host](host-dream.md) gives its own settings precedence. A previously enabled local preference becomes active again if the selected host is later disabled.
+
+The overview counts new or revised records separately from all pending episode drafts, teaching drafts and replies for the selected workspace. The queue can contain earlier work. The status view also distinguishes questions awaiting a response, submitted jobs and uncertain results. It reads local state without sending the draft text. Use the review cards to check the material before keeping it.
+
 ## Capture
 
 An active agent can use `local_episode_capture` with `workspace` and `summary`. On supported completion hooks it can also supply a structured `noomesh_episode` object or a final fenced `noomesh-episode` JSON block. The hook can infer the latest recorded task in that session when the task field is missing. Use the same explicit task ID across clients for reliable deduplication.

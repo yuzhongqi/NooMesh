@@ -22,7 +22,7 @@ NooMesh can stage a short account of a design decision or a correction. Compare 
 | L5 · Keep explanations, practice and review what changed | [Study history](docs/study.md) |
 | L6 · Compare a reminder with actual checks, adjust it or roll back | [Local strategy trials](docs/strategies.md) |
 
-A workspace starts with host dispatch and coaching disabled. Configuring a Dream host authorizes that provider to receive eligible excerpts. Always check the provider and account before enabling unattended execution. Host drafts and ratings do not count as evidence. Ordinary use, local checks and existing Ollama settings continue to work without configuring a cloud host.
+A workspace starts with host dispatch and coaching disabled. For a first session, [turn on local capture reminders](docs/episodes.md#local-capture-reminders) without selecting a provider. The dashboard counts pending reviews separately from published work and shows whether offline consolidation, a host and background dispatch are enabled. Configuring a Dream host authorizes that provider to receive eligible excerpts. Always check the provider and account before enabling unattended execution. Host drafts and ratings do not count as evidence. Ordinary use, local checks and existing Ollama settings continue to work without configuring a cloud host.
 
 ## What We Learned
 
@@ -381,6 +381,8 @@ llr audit-diff --cwd <path> --base-ref HEAD
 llr anchor <workspace> <relative_file_path> --symbol "<symbol_declaration>"
 llr memo-propose /private/path/memo.json --expected-version 0 --approve
 llr learning-digest --workspace <workspace> --days 7
+llr dream-status --workspace <workspace>
+llr capture-hints enable --workspace <workspace> --approve
 llr learning-home --workspace <workspace> --days 1
 llr learning-open --workspace <workspace> --days 7
 llr learning-explore --workspace <workspace> --days 7 --subject <id>

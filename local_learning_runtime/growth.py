@@ -6,7 +6,8 @@ import sys
 
 from .core import MAX_PACKET_BYTES, RuntimeErrorBase, canonical, identifier, require
 
-COMMANDS = ("episode", "dream-host", "dream-job", "study", "strategy", "learning-action", "growth-report")
+COMMANDS = ("dream-status", "capture-hints", "episode", "dream-host", "dream-job", "study",
+            "strategy", "learning-action", "growth-report")
 
 
 def add_commands(commands):
@@ -18,6 +19,8 @@ def add_commands(commands):
             p.add_argument("action", choices=actions)
         return p
 
+    command("dream-status")
+    reminder = command("capture-hints", ("enable", "disable"))
     weekly = command("growth-report")
     weekly.add_argument("--days", type=int, default=7)
     episode = command("episode", ("capture", "list", "show", "patterns", "edit", "ignore", "publish"))
@@ -80,26 +83,47 @@ def queue_turn(store, workspace):
         return "HELD"
 
 
-def turn_context(store, workspace, session, client, event, context, *, paths=(), reviewing=False):
-    from . import host_dream, strategies
+CODEX_CONTEXT_BYTES = 2000
+
+
+def prompt_hints(store, workspace, client):
+    """Return only routing and complete tool instructions, never lesson or question text."""
+    from . import host_dream
+    job = host_dream.status(store, workspace)
+    if job["host"] is None:
+        from .readiness import local_hint_enabled
+        if local_hint_enabled(store, workspace):
+            return {"learning": {"workspace": workspace, "capture": (
+                "Use local_episode_capture only for a concrete decision or correction. Local review only.")}}
+        return {}
+    host = "codex" if client in ("codex", "codex-hooks") else "copilot"
+    if job["host"] != host:
+        return {}
+    from . import tutor
+    learning = {"workspace": workspace, "host": host,
+                "capture": "At completion, use local_episode_capture only for decisions, reviews, corrections "
+                           "or checked changes. Keep causes tentative. Never publish."}
+    if tutor.has_pending(store, workspace, host):
+        learning["question"] = "Read local_study_pending and draft a reply via local_study_reply."
+    if any(item["status"] == "QUEUED" for item in job["jobs"]):
+        learning["pending"] = "After the task, use local_dream_claim and return a draft via local_dream_submit."
+    return {"learning": learning}
+
+
+def codex_packet_budget(hints):
+    # Merging into a nonempty packet replaces the hint object's braces with one comma.
+    reserved = len(canonical(hints).encode()) - 1 if hints else 0
+    return CODEX_CONTEXT_BYTES - reserved
+
+
+def turn_context(store, workspace, session, client, event, context, *, paths=(), reviewing=False, hints=None):
+    from . import strategies
     extra = {}
     if event == "userPromptSubmitted":
-        job = host_dream.status(store, workspace)
-        host = "codex" if client in ("codex", "codex-hooks") else "copilot"
-        if job["host"] == host:
-            extra["learning"] = {
-                "workspace": workspace, "host": host,
-                "capture": "At completion, use local_episode_capture only for a concrete decision, review, "
-                           "correction or checked change. Keep causes tentative. Never publish from the hook."}
-            from .tutor import has_pending
-            if has_pending(store, workspace, host):
-                extra["learning"]["question"] = ("A reader requested a follow-up. Use local_study_pending "
-                                                  "and return a tentative draft with local_study_reply.")
-            if any(item["status"] == "QUEUED" for item in job["jobs"]):
-                extra["learning"]["pending"] = "After the task, local_dream_claim can supply a bounded brief. " \
-                                               "Return only a draft via local_dream_submit."
-    budget = 2000 if client == "codex-hooks" else 6000
+        extra = prompt_hints(store, workspace, client) if hints is None else dict(hints)
+    budget = CODEX_CONTEXT_BYTES if client == "codex-hooks" else 6000
     if len(canonical(dict(context or {}, **extra)).encode()) > budget:
+        # A fixed directive (e.g. porting) takes precedence over optional hints.
         extra.clear()
     stage = "plan" if event == "userPromptSubmitted" else "review" if reviewing else "edit"
     row = store.db.execute("SELECT id,title FROM task_runs WHERE workspace=? AND session=? AND state='in_progress' "
@@ -224,6 +248,12 @@ def _strategy(store, args):
 def dispatch(store, args, read_json):
     ws = args.workspace
     store.workspace(ws)
+    if args.command == "dream-status":
+        from .readiness import dream_status
+        return dream_status(store, ws)
+    if args.command == "capture-hints":
+        from .readiness import set_local_hint
+        return set_local_hint(store, ws, args.action == "enable", args.approve)
     if args.command == "growth-report":
         from .progress import growth_report
         return growth_report(store, ws, args.days)
