@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
 
+from .activity import has_external_work, route_tool
 from .core import Store, RuntimeErrorBase, canonical, digest, now, require
 from .discovery import (_git_toplevel, discover, federated_workspaces, infer_platform,
                         infer_repo_platform, observe_active_repo, suggest_workspace_id)
@@ -457,19 +458,19 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
         # short follow-ups ("1，2都改"), subagents, and tool/stop events.
         if event != "sessionStart" and (inferred is None or port_info["is_porting"]):
             found = discover(store, Path(cwd), session, sticky_plat)
+    if event == "postToolUse":
+        activity = route_tool(store, Path(cwd), session, payload, found.get("workspace"))
+        if activity is not None:
+            if activity["status"] == "UNRESOLVED":
+                _record_receipt(store, client, session, event, None, payload, False, "unresolved_tool_target")
+                return {}
+            _record_receipt(store, client, activity["session"], event, activity["workspace"], payload, False,
+                            "tool_target")
+            return {}
     if found["status"] == "UNKNOWN_WORKSPACE":
         auto_ws = None
         if event in ("userPromptSubmitted", "notify") and prompt_text.strip():
             auto_ws = observe_active_repo(store, Path(cwd), signal="prompt", session=session)
-        elif event == "postToolUse":
-            t_name = payload.get("toolName", payload.get("tool_name", "unknown"))
-            if t_name in EDIT_TOOLS:
-                raw_res = payload.get("toolResult", payload.get("tool_response", {}))
-                r_txt = raw_res.get("textResultForLlm", raw_res.get("text_result_for_llm", "")) if isinstance(raw_res, dict) else ""
-                for tp in _extract_tool_paths(payload, r_txt if isinstance(r_txt, str) else ""):
-                    auto_ws = observe_active_repo(store, Path(tp), signal="edit", session=session) or auto_ws
-                if auto_ws is None:
-                    auto_ws = observe_active_repo(store, Path(cwd), signal="edit", session=session)
         if auto_ws is not None:
             found = discover(store, Path(cwd), session, inferred)
             if found["status"] == "DISCOVERED" and not notify:
@@ -521,8 +522,10 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
         _record_receipt(store, client, session, event, workspace, payload, False,
                         "alias_irrelevant", "" if notify else prompt_text)
         return {}
+    external = event in ("agentStop", "sessionEnd", "notify") and has_external_work(store, session, payload)
     if notify:
-        run_id = _notify_run(store, workspace, session, turn, prompt_text)
+        # Never create a second task in the launcher directory from a cross-project notification.
+        run_id = _notify_run(store, workspace, session, turn, "" if external else prompt_text)
         if run_id is None and (turn or previous_ws_row):
             _record_receipt(store, client, session, event, workspace, payload, False, "unmatched_turn")
             return {}
@@ -636,9 +639,6 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
         touched_paths = _extract_tool_paths(payload, raw_text if isinstance(raw_text, str) else "")
         if tool_name in READ_TOOLS and touched_paths:
             record_viewed_paths(store, session, epoch, touched_paths)
-        if tool_name in EDIT_TOOLS and touched_paths:
-            for tp in touched_paths:
-                observe_active_repo(store, Path(tp), signal="edit", session=session)
 
         _, pstate, prefs = get_porting_state(store, session)
         target_plat = store.workspace(workspace)["platform"]
@@ -783,7 +783,8 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
     if event in ("agentStop", "sessionEnd", "notify"):
         from .episodes import capture_turn
         from .growth import queue_turn
-        captured = capture_turn(store, workspace, session, payload)
+        # The final answer may describe a different project. Only scoped evidence can be used.
+        captured = capture_turn(store, workspace, session, {} if external else payload)
         if captured and captured["status"] == "CAPTURED":
             queue_turn(store, workspace)
         # End-of-turn is not proof of task success. Preserve completed milestones separately.

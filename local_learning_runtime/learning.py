@@ -365,6 +365,8 @@ def status(store: Store, run_id: Optional[str] = None, workspace: Optional[str] 
             tasks[-1].update(source="git", commit=row["task"][4:])
         elif row["session"] == note_session(row["workspace"]):
             tasks[-1].update(source="task_note", task_end_detected=False)
+        elif row["session"].startswith("activity-") and row["task"].startswith("activity-"):
+            tasks[-1].update(source="workspace_activity", task_end_detected=False)
     return {"schema": "llr.status.v1", "tasks": tasks,
             "model_calls": 0, "meaning": "Task outcomes derive from milestones, not assistant prose."}
 

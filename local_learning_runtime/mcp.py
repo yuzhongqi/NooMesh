@@ -32,6 +32,13 @@ def _growth_tool(name, description, fields):
 
 
 TOOLS = [
+    {"name": "local_work_activity",
+     "description": "Record a task in the authorized workspace owning the absolute path you actually used. "
+                    "Use when the chat starts elsewhere. Give a stable session and turn ID and a short title "
+                    "specific to this project. Omit conversation text, commands and results.",
+     "inputSchema": {"type": "object", "properties": {
+         "path": {"type": "string", "maxLength": 4096}, "session": _TEXT, "turn": _TEXT, "title": _TEXT},
+         "required": ["path", "session", "turn", "title"], "additionalProperties": False}},
     _growth_tool("local_episode_capture", "Stage one high-signal work summary for local human review. "
                  "Choose a stable task ID, a lesson title, when it applies and the decision. Include why, trap, "
                  "transfer, module, mechanism, workspace-relative path and exact symbols if supported. "
@@ -211,6 +218,8 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
     method = message.get("method")
     if method == "initialize":
         return {"protocolVersion": message.get("params", {}).get("protocolVersion", "2024-11-05"),
+                "instructions": "When working outside the chat directory, use local_work_activity once per "
+                                "project and turn with the actual work path and a project-specific title.",
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "local-learning-runtime", "version": __version__}}
     if method == "ping":
@@ -220,7 +229,10 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
     if method == "tools/call":
         params = message["params"]
         args = params.get("arguments", {})
-        if params["name"] == "local_episode_capture":
+        if params["name"] == "local_work_activity":
+            from .activity import work_activity
+            result = work_activity(store, args["path"], args["session"], args["turn"], args["title"])
+        elif params["name"] == "local_episode_capture":
             from .growth import stage
             result = stage(store, args["workspace"], args["summary"])
         elif params["name"] == "local_dream_claim":

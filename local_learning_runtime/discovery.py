@@ -541,11 +541,8 @@ def register_alias(store: Store, workspace: str, root: Path, require_platform: b
             "source_anchor_root": str(primary), "requires_platform": require_platform}
 
 
-def discover(store: Store, cwd: Path, session: str, platform: Optional[str] = None) -> Dict[str, Any]:
-    identifier(session, "Session")
-    require(platform in (None, "android", "ios", "generic"), "Unknown platform")
-    cwd = cwd.expanduser().resolve()
-    require(cwd.is_dir(), "Current working directory must exist")
+def match_workspace(store: Store, cwd: Path, platform: Optional[str] = None):
+    """Match a resolved directory without binding a client session or writing a discovery."""
     roots = [dict(row, requires_platform=0, is_alias=0) for row in store.db.execute(
         "SELECT * FROM workspaces ORDER BY id")]
     roots.extend(dict(row, is_alias=1) for row in store.db.execute(
@@ -572,6 +569,15 @@ def discover(store: Store, cwd: Path, session: str, platform: Optional[str] = No
     status = "DISCOVERED" if len(matches) == 1 else "AMBIGUOUS" if matches else "UNKNOWN_WORKSPACE"
     if any(item["requires_platform"] for item in matches) and platform is None:
         status = "AMBIGUOUS"
+    return status, matches, via_worktree
+
+
+def discover(store: Store, cwd: Path, session: str, platform: Optional[str] = None) -> Dict[str, Any]:
+    identifier(session, "Session")
+    require(platform in (None, "android", "ios", "generic"), "Unknown platform")
+    cwd = cwd.expanduser().resolve()
+    require(cwd.is_dir(), "Current working directory must exist")
+    status, matches, via_worktree = match_workspace(store, cwd, platform)
     result: Dict[str, Any] = {
         "schema": "llr.discovery.v1", "status": status, "cwd": str(cwd),
         "session": session, "state_home": str(store.home), "model_calls": 0,

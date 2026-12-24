@@ -113,8 +113,9 @@ def register_live_session(store: Store, session: str, client: str = "copilot",
             (session,),
         ).fetchone()
         final_cwd = safe_cwd or (old["cwd"] if old else "")
-        final_ws = ws or (old["workspace"] if old else None)
-        final_title = safe_title or (old["title"] if old else "")
+        # A fresh unmatched cwd must not inherit a project from an earlier turn.
+        final_ws = ws if safe_cwd else (old["workspace"] if old else None)
+        final_title = safe_title or (old["title"] if old and old["workspace"] == final_ws else "")
         final_display = safe_display or (old["display_title"] if old else "")
         if old is None:
             final_updated = ts

@@ -10,7 +10,7 @@ from local_learning_runtime.core import RuntimeErrorBase, Store
 from local_learning_runtime.mcp import respond
 from local_learning_runtime.solutions import route
 from local_learning_runtime.discovery import discover, observe_active_repo
-from local_learning_runtime.learning import authorize
+from local_learning_runtime.learning import authorize, status
 
 
 class WorktreeDiscoveryTests(unittest.TestCase):
@@ -61,6 +61,16 @@ class WorktreeDiscoveryTests(unittest.TestCase):
                                  "runner": "check", "milestone": "test"}}}
         with self.assertRaisesRegex(RuntimeErrorBase, "registered checkout"):
             respond(self.store, request)
+
+    def test_tool_workdir_inside_a_linked_tree_does_not_rebind_the_launcher(self):
+        hook(self.store, "codex-hooks", "postToolUse", {
+            "session_id": "unrelated", "turn_id": "one", "cwd": str(self.home),
+            "tool_name": "exec_command", "tool_input": {"workdir": str(self.link)}})
+        entry, = status(self.store, workspace="sample/generic")["tasks"]
+        self.assertEqual(entry["source"], "workspace_activity")
+        self.assertEqual(entry["tool_trace_count"], 1)
+        self.assertIsNone(self.store.db.execute("SELECT workspace FROM discoveries WHERE session='unrelated'")
+                          .fetchone()[0])
 
     def test_direct_registration_takes_priority_and_platform_is_preserved(self):
         self.store.register("sample/android", self.main, "android")

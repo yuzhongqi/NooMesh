@@ -15,7 +15,21 @@ The status report separates recorded tasks, the number of those added as notes, 
 
 If the task count is zero, check the directory the client sends with each event. Open the registered checkout or a linked Git worktree. NooMesh checks both Git pointers against the registered primary repository. Direct workspace registrations and aliases have priority. Validators and locally routed solutions still require the registered checkout. A Codex completion notification with a stable turn ID and a user prompt can fill in a missing prompt event in an unambiguous workspace. Redelivery reuses the same task. The task awaits evidence.
 
-A chat started elsewhere may keep its original working directory even when a tool targets another project. To keep one task from a mixed chat, give it a stable ID and a short title. This does not bind future turns or copy the conversation. The timestamp records when the note was added.
+### Work across projects in one chat
+
+A terminal can start in project A while a tool works in project B. NooMesh uses the tool’s declared working directory, file arguments or patch headers to identify B. A verified linked worktree can resolve to its primary checkout. Existing porting checks still apply to related modules in the same repository.
+
+When the target resolves to one authorized project, NooMesh records a separate activity for that project and turn. A single tool call spanning several projects is skipped. Separate calls to different projects can create independent activities in the same turn. The launcher keeps its original directory. This creates no workspace alias or session-wide preference.
+
+The activity keeps a short action title, tool type and result category. Commands, output, full paths and prompts from A stay out of B’s record. Tool success alone leaves the activity awaiting evidence. NooMesh never chooses a project by searching a conversation for its name.
+
+Completion-only clients may supply no tool locations. In that case the agent can call `local_work_activity` or the equivalent CLI with a path it actually used. Use a stable turn ID and a short title describing this project’s work. The agent can use the returned session ID for scoped recall. Repeating the same session and turn for a project reuses its record and can replace a generic tool title.
+
+```sh
+llr work-activity --path /projects/example/src/core.py --session chat-123 --turn turn-7 --title "Check source drift before publishing a lesson"
+```
+
+For earlier work without tool events, an explicit note records its own creation time.
 
 ```sh
 llr task-note --workspace example/generic --task source-check --title "Check source drift before publishing a lesson" --approve

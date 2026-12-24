@@ -7,8 +7,8 @@ import sys
 from .core import MAX_PACKET_BYTES, RuntimeErrorBase, canonical, identifier, require
 from .history import DEFAULT_LIMIT, git_history, record_task
 
-COMMANDS = ("task-note", "git-history", "dream-status", "capture-hints", "episode", "dream-host", "dream-job", "study",
-            "strategy", "learning-action", "growth-report")
+COMMANDS = ("work-activity", "task-note", "git-history", "dream-status", "capture-hints", "episode", "dream-host",
+            "dream-job", "study", "strategy", "learning-action", "growth-report")
 
 
 def add_commands(commands):
@@ -20,6 +20,9 @@ def add_commands(commands):
             p.add_argument("action", choices=actions)
         return p
 
+    activity = commands.add_parser("work-activity", help="Record work in the checkout that owns the supplied path")
+    for field in ("path", "session", "turn", "title"):
+        activity.add_argument("--" + field, required=True)
     command("dream-status")
     note = command("task-note")
     note.add_argument("--task", required=True)
@@ -252,6 +255,9 @@ def _strategy(store, args):
 
 
 def dispatch(store, args, read_json):
+    if args.command == "work-activity":
+        from .activity import work_activity
+        return work_activity(store, args.path, args.session, args.turn, args.title)
     ws = args.workspace
     store.workspace(ws)
     if args.command == "task-note":
