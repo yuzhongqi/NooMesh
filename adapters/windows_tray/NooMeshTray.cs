@@ -868,12 +868,19 @@ namespace NooMeshTray
         private Dictionary<string, object> _hitsReport;
         private Dictionary<string, object> _timeReport;
         private Dictionary<string, object> _catalogData;
+        private Dictionary<string, object> _learningReport;
+        private string _learningWorkspace = "";
+        private int _learningDays = 1;
+        private string _learningTopic = "";
+        private int _learningRequest;
+        private bool _learningFailed;
+        private bool _learningDirty;
         private Dictionary<string, object> _detailData;
         private bool _detailReadFailed;
         private int _detailRequest;
         private Task _detailQueue = Task.FromResult(0);
 
-        private string _screen = "overview"; // overview | hits | time | teams | dream | workspaces | catalog | detail
+        private string _screen = "overview"; // overview | hits | time | teams | dream | workspaces | learning | catalog | detail
         private string _previousScreen = "overview";
         private string _catalogKind = "memo";
         private int _catalogDays;
@@ -1042,8 +1049,7 @@ namespace NooMeshTray
                 }
                 else if (_screen == "detail")
                 {
-                    _screen = _previousScreen;
-                    RenderAll();
+                    BackFromDetail();
                 }
                 else if (_screen != "overview")
                 {
@@ -1131,7 +1137,17 @@ namespace NooMeshTray
                 {
                     if (snap != null)
                     {
+                        var previous = JsonHelpers.Dict(_snapshot, "learning_today");
+                        var today = JsonHelpers.Dict(snap, "learning_today");
                         _snapshot = snap;
+                        if (JsonHelpers.Str(previous, "revision", "") != JsonHelpers.Str(today, "revision", "")
+                            || JsonHelpers.Str(previous, "date", "") != JsonHelpers.Str(today, "date", "")
+                            || JsonHelpers.Str(previous, "headline", "") != JsonHelpers.Str(today, "headline", "")
+                            || JsonHelpers.Int(previous, "count", 0) != JsonHelpers.Int(today, "count", 0))
+                        {
+                            _learningDirty = true;
+                            if (_screen == "learning") OpenLearningHome(_learningWorkspace, _learningDays);
+                        }
                         if (_onSnapshotUpdated != null) _onSnapshotUpdated(snap);
                         if (_screen == "overview" || _screen == "workspaces" || _screen == "teams" || _screen == "dream")
                         {
@@ -1216,6 +1232,11 @@ namespace NooMeshTray
                         && JsonHelpers.Str(receipt, "rating", "") == rating;
                     Dispatcher.BeginInvoke(new Action(delegate
                     {
+                        if (saved && workspace == _learningWorkspace)
+                        {
+                            _learningDirty = true;
+                            if (_screen == "learning") OpenLearningHome(workspace, _learningDays);
+                        }
                         ShowToast(saved ? "反馈已保存到本机" : "反馈未保存，请核对最新版本后重试");
                     }));
                 }
@@ -1577,6 +1598,7 @@ namespace NooMeshTray
             else if (_screen == "teams") _bodyHost.Content = BuildTeamsView();
             else if (_screen == "dream") _bodyHost.Content = BuildDreamView();
             else if (_screen == "workspaces") _bodyHost.Content = BuildWorkspacesView();
+            else if (_screen == "learning") _bodyHost.Content = BuildLearningHome();
             else if (_screen == "catalog") _bodyHost.Content = BuildCatalogView();
             else _bodyHost.Content = BuildOverviewView();
             RenderFooter();
@@ -1925,6 +1947,7 @@ namespace NooMeshTray
             DockPanel.SetDock(hitsBtn, Dock.Right);
             quickBar.Children.Add(allBtn);
             quickBar.Children.Add(hitsBtn);
+            top.Children.Add(LearningEntry(primaryWs, workspaces));
             top.Children.Add(quickBar);
 
             // Frequent shortcuts
@@ -2276,7 +2299,7 @@ namespace NooMeshTray
                     });
                 }
             }
-            UIElement header = BuildSubHeader("知识详情", "返回", delegate { _screen = _previousScreen; RenderAll(); }, copyBtn);
+            UIElement header = BuildSubHeader("知识详情", "返回", BackFromDetail, copyBtn);
             DockPanel.SetDock(header, Dock.Top);
             root.Children.Add(header);
 
@@ -2582,6 +2605,229 @@ namespace NooMeshTray
             }
             scroll.Content = list;
             root.Children.Add(scroll);
+            return root;
+        }
+
+        // What We Learned. Reading never runs a model or opens a page in the background.
+        private void BackFromDetail()
+        {
+            _screen = _previousScreen;
+            if (_screen == "learning" && _learningDirty) OpenLearningHome(_learningWorkspace, _learningDays);
+            else RenderAll();
+        }
+
+        private void OpenLearningHome(string workspace, int days)
+        {
+            int request = ++_learningRequest;
+            var available = JsonHelpers.DictList(_snapshot, "workspaces");
+            if (!available.Exists(delegate(Dictionary<string, object> row) { return JsonHelpers.Str(row, "id", "") == workspace; }))
+                workspace = available.Count > 0 ? JsonHelpers.Str(available[0], "id", "") : "";
+            if (_screen != "learning" || _learningWorkspace != workspace || _learningDays != days) _learningTopic = "";
+            _learningDirty = false;
+            _screen = "learning";
+            _learningWorkspace = workspace;
+            _learningDays = days;
+            _learningReport = null;
+            _learningFailed = false;
+            RenderAll();
+            if (string.IsNullOrEmpty(workspace)) return;
+            RunBackground(delegate
+            {
+                Dictionary<string, object> report = _cli.ExecuteJson("learning-home", "--workspace", workspace,
+                    "--days", days.ToString());
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (_screen != "learning" || request != _learningRequest) return;
+                    _learningFailed = JsonHelpers.Str(report, "workspace", "") != workspace
+                        || JsonHelpers.Int(report, "days", 0) != days || !report.ContainsKey("items");
+                    _learningReport = _learningFailed ? null : report;
+                    RenderAll();
+                }));
+            });
+        }
+
+        private void OpenLearningPage()
+        {
+            if (_isBusy || string.IsNullOrEmpty(_learningWorkspace)) return;
+            _isBusy = true;
+            string workspace = _learningWorkspace;
+            string days = _learningDays.ToString();
+            RunBackground(delegate
+            {
+                Dictionary<string, object> result = _cli.ExecuteJson("learning-open", "--workspace", workspace, "--days", days);
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    _isBusy = false;
+                    bool opened = JsonHelpers.Bool(result, "opened", false) && JsonHelpers.Str(result, "workspace", "") == workspace;
+                    ShowToast(opened ? "已打开本地学习页" : "未能打开学习页，请重试");
+                }));
+            });
+        }
+
+        private TextBlock LearningText(string text, double size, Brush brush, bool strong = false)
+        {
+            return new TextBlock { Text = text, FontSize = size, Foreground = brush,
+                FontWeight = strong ? FontWeights.SemiBold : FontWeights.Normal,
+                TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 5) };
+        }
+
+        private UIElement LearningEntry(string primary, List<Dictionary<string, object>> workspaces)
+        {
+            Dictionary<string, object> today = JsonHelpers.Dict(_snapshot, "learning_today");
+            string workspace = JsonHelpers.Str(today, "workspace", primary);
+            if (string.IsNullOrEmpty(workspace) && workspaces.Count > 0) workspace = JsonHelpers.Str(workspaces[0], "id", "");
+            string fallback = string.IsNullOrEmpty(workspace) ? "添加工作区，开始学习" : "今天还没有新经验，可查看近 7 天";
+            string headline = JsonHelpers.Str(today, "headline", fallback);
+            StackPanel body = new StackPanel();
+            body.Children.Add(LearningText("What We Learned · 今天 " + JsonHelpers.Int(today, "count", 0) + " 条  ›",
+                11, _theme.AccentBrush, true));
+            body.Children.Add(new TextBlock { Text = headline, ToolTip = headline, FontSize = 11.5,
+                Foreground = _theme.PrimaryText, TextTrimming = TextTrimming.CharacterEllipsis });
+            Border card = MakeCard(body, new Thickness(9, 7, 9, 7), delegate { OpenLearningHome(workspace, 1); });
+            card.Focusable = true;
+            System.Windows.Automation.AutomationProperties.SetName(card, "打开学习回顾，" + headline);
+            card.KeyDown += delegate(object sender, KeyEventArgs e)
+            {
+                if (e.Key == Key.Return || e.Key == Key.Space) { e.Handled = true; OpenLearningHome(workspace, 1); }
+            };
+            return card;
+        }
+
+        private void AddLearningCard(StackPanel list, Dictionary<string, object> entry, bool insight,
+                                     List<Dictionary<string, object>> sources)
+        {
+            StackPanel body = new StackPanel();
+            string title = JsonHelpers.Str(entry, "title", "");
+            bool model = JsonHelpers.Str(_learningReport, "mode", "local") == "model";
+            bool held = JsonHelpers.Bool(entry, "needs_correction", false);
+            string label = model ? "AI 推断，待验证" : "复盘提示 · 结合原始记录核实";
+            if (!insight)
+            {
+                string basis = JsonHelpers.Str(entry, "basis", "");
+                string attribution = held ? "待纠正 · 已暂停复用"
+                    : basis == "inferred" ? "推断，待验证"
+                    : JsonHelpers.Str(entry, "kind", "") == "claim" ? "当时的实测记录"
+                    : basis == "observed" ? "作者观察" : "历史经验";
+                label = JsonHelpers.Str(entry, "category", "") + " · " + attribution;
+            }
+            body.Children.Add(LearningText(label, 10.5, _theme.SecondaryText));
+            body.Children.Add(LearningText(title, 13, _theme.PrimaryText, true));
+            string why = JsonHelpers.Str(entry, "why", "");
+            if (why.Length > 0) body.Children.Add(LearningText(why, 11.5, _theme.PrimaryText));
+            string principle = JsonHelpers.Str(entry, "principle", "");
+            if (insight) body.Children.Add(LearningText("可迁移的原理 · " + principle, 11.5, _theme.PrimaryText, true));
+            string next = JsonHelpers.Str(entry, insight ? "try_next" : "takeaway", "");
+            if (!held && next.Length > 0) body.Children.Add(LearningText("下次尝试 · " + next, 11.5, _theme.PrimaryText));
+            WrapPanel actions = new WrapPanel();
+            foreach (Dictionary<string, object> source in sources)
+            {
+                string sourceKind = JsonHelpers.Str(source, "kind", "");
+                string sourceId = JsonHelpers.Str(source, "subject", "");
+                string name = JsonHelpers.Str(source, "title", "");
+                string caption = insight ? "依据 " + (sources.IndexOf(source) + 1) : "查看依据";
+                actions.Children.Add(MakePillButton(caption, null, null, null, name,
+                    delegate { OpenDetailView(sourceKind, sourceId, _learningWorkspace); }));
+            }
+            string question = JsonHelpers.Str(entry, "question", "");
+            if (!held && question.Length > 0)
+            {
+                if (insight)
+                {
+                    string request = model ? "解释以下待验证的推断，并举出反例。" : "结合原始记录解释这条复盘提示的适用范围。";
+                    question = "请围绕「" + title + "」" + request + "\n" + principle + "\n" + question;
+                }
+                actions.Children.Add(MakePillButton("复制追问给 Agent", null, null, null, question, delegate
+                {
+                    try { Clipboard.SetText(question); ShowToast("追问已复制，尚未发送"); }
+                    catch { ShowToast("复制失败，请重试"); }
+                }));
+            }
+            body.Children.Add(actions);
+            list.Children.Add(MakeCard(body, new Thickness(11), null));
+        }
+
+        private UIElement BuildLearningHome()
+        {
+            DockPanel root = new DockPanel { LastChildFill = true };
+            StackPanel top = new StackPanel();
+            DockPanel.SetDock(top, Dock.Top);
+            root.Children.Add(top);
+            UIElement page = null;
+            if (_learningWorkspace.Length > 0)
+                page = MakePillButton("学习页 ↗", null, null, null, "在浏览器中打开本地互动学习页", OpenLearningPage);
+            top.Children.Add(BuildSubHeader("What We Learned", "返回概览", delegate { _screen = "overview"; RenderAll(); }, page));
+            if (_learningWorkspace.Length == 0)
+            {
+                top.Children.Add(LearningText("选择工作区，开始记录你和 Agent 学到的经验。", 12, _theme.PrimaryText));
+                top.Children.Add(MakePillButton("添加工作区", null, null, null, "工作区管理", delegate { _screen = "workspaces"; RenderAll(); }));
+                return root;
+            }
+            ComboBox picker = new ComboBox { Margin = new Thickness(0, 0, 0, 6), ToolTip = "工作区" };
+            foreach (var workspaceRow in JsonHelpers.DictList(_snapshot, "workspaces"))
+                picker.Items.Add(JsonHelpers.Str(workspaceRow, "id", ""));
+            picker.SelectedItem = _learningWorkspace;
+            picker.SelectionChanged += delegate
+            {
+                string chosen = picker.SelectedItem as string;
+                if (!string.IsNullOrEmpty(chosen) && chosen != _learningWorkspace) OpenLearningHome(chosen, _learningDays);
+            };
+            top.Children.Add(picker);
+            top.Children.Add(BuildSegmentedBar("今天", "近 7 天", _learningDays == 1 ? 0 : 1,
+                delegate(int index) { OpenLearningHome(_learningWorkspace, index == 0 ? 1 : 7); }));
+            if (_learningReport == null)
+            {
+                if (_learningFailed)
+                    top.Children.Add(MakePillButton("未能读取学习记录，点击重试", null, null, null, "重试",
+                        delegate { OpenLearningHome(_learningWorkspace, _learningDays); }));
+                else top.Children.Add(LearningText("正在读取工作区经验…", 11, _theme.SecondaryText));
+                return root;
+            }
+            List<Dictionary<string, object>> items = JsonHelpers.DictList(_learningReport, "items");
+            SortedSet<string> categories = new SortedSet<string>();
+            foreach (var item in items) categories.Add(JsonHelpers.Str(item, "category", ""));
+            WrapPanel topics = new WrapPanel { Margin = new Thickness(0, 5, 0, 1) };
+            if (!categories.Contains(_learningTopic)) _learningTopic = "";
+            categories.Add("");
+            foreach (string category in categories)
+            {
+                string value = category;
+                topics.Children.Add(MakePillButton(value.Length == 0 ? "全部主题" : value,
+                    _learningTopic == value ? _theme.AccentBrush : null, null, null, "筛选主题",
+                    delegate { _learningTopic = value; RenderAll(); }, true));
+            }
+            top.Children.Add(topics);
+            StackPanel list = new StackPanel();
+            string date = JsonHelpers.Str(_learningReport, "date", "");
+            int total = JsonHelpers.Int(_learningReport, "count", items.Count);
+            var matches = _learningTopic.Length == 0 ? items : items.FindAll(delegate(Dictionary<string, object> item)
+                { return JsonHelpers.Str(item, "category", "") == _learningTopic; });
+            list.Children.Add(LearningText(date + " · 显示 " + matches.Count + " / 共 " + total + " 条", 10.5, _theme.SecondaryText));
+            list.Children.Add(LearningText(JsonHelpers.Str(_learningReport, "headline", ""), 14, _theme.PrimaryText, true));
+            foreach (var insight in JsonHelpers.DictList(_learningReport, "insights"))
+            {
+                var sources = new List<Dictionary<string, object>>();
+                var indexes = JsonHelpers.StrList(insight, "sources");
+                foreach (string index in indexes)
+                {
+                    int pos;
+                    if (int.TryParse(index, out pos) && pos >= 0 && pos < items.Count) sources.Add(items[pos]);
+                }
+                if (sources.Count == 0 || sources.Count != indexes.Count || sources.Exists(
+                    delegate(Dictionary<string, object> source) { return JsonHelpers.Bool(source, "needs_correction", false); })) continue;
+                if (_learningTopic.Length == 0 || sources.Exists(delegate(Dictionary<string, object> item)
+                        { return JsonHelpers.Str(item, "category", "") == _learningTopic; }))
+                    AddLearningCard(list, insight, true, sources);
+            }
+            if (items.Count == 0)
+            {
+                string empty = _learningDays == 1 ? "今天还没有可复习的经验。切换到近 7 天，看看此前的收获。"
+                    : "本周尚无经验。发布经验或完成本地验证后，可以在这里复习。";
+                list.Children.Add(BuildEmptyState(empty, ""));
+            }
+            foreach (var item in matches)
+                AddLearningCard(list, item, false, new List<Dictionary<string, object>> { item });
+            root.Children.Add(new ScrollViewer { Content = list, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                                                  HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled });
             return root;
         }
 
@@ -2934,7 +3180,7 @@ namespace NooMeshTray
             });
             DockPanel bar = new DockPanel();
             StackPanel right = new StackPanel { Orientation = Orientation.Horizontal };
-            right.Children.Add(MakePillButton("\u21BB", null, null, null, "刷新状态", delegate { RefreshSnapshotAsync(); }));
+            right.Children.Add(MakePillButton("\u21BB", null, null, null, "刷新状态", delegate { RefreshSnapshotAsync(); if (_screen == "learning") OpenLearningHome(_learningWorkspace, _learningDays); }));
             right.Children.Add(MakePillButton(_isUpdating ? "更新中…" : "更新", null, null, null, "一键切换到 main 并更新到最新版本", delegate { RunUpdateToLatest(); }));
             DockPanel.SetDock(right, Dock.Right);
             bar.Children.Add(right);

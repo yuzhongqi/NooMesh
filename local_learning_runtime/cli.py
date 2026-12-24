@@ -450,6 +450,27 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("menubar-time")
     mb_hits = commands.add_parser("menubar-hits")
     mb_hits.add_argument("--hours", type=int, default=24)
+    for name in ("learning-home", "learning-open", "learning-explore", "learning-generate"):
+        section = commands.add_parser(name)
+        section.add_argument("--workspace", required=True)
+        section.add_argument("--days", type=int, choices=(1, 7), default=1)
+        if name == "learning-open":
+            section.add_argument("--no-open", action="store_true")
+        elif name == "learning-explore":
+            section.add_argument("--subject")
+        elif name == "learning-generate":
+            section.add_argument("--approve", action="store_true")
+    saved = commands.add_parser("learning-save", help="Save a reviewed host explanation to the local learning home")
+    saved.add_argument("spec")
+    saved.add_argument("--workspace", required=True)
+    saved.add_argument("--approve", action="store_true")
+    teacher = commands.add_parser("learning-model", help="Set a workspace's local Ollama model or disable it")
+    teacher.add_argument("--workspace", required=True)
+    group = teacher.add_mutually_exclusive_group(required=True)
+    group.add_argument("--model")
+    group.add_argument("--disable", action="store_true")
+    teacher.add_argument("--port", type=int, default=11434)
+    teacher.add_argument("--approve", action="store_true")
     digest_parser = commands.add_parser("learning-digest", help="Read lessons from the last 24 hours or 7 days")
     digest_parser.add_argument("--workspace", required=True)
     digest_parser.add_argument("--days", type=int, choices=(1, 7), default=1)
@@ -848,6 +869,24 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
         return time_report(store)
     if args.command == "menubar-hits":
         return menubar_hits_detail(store, hours=args.hours)
+    if args.command == "learning-save":
+        from .teaching import save_explanation
+        return save_explanation(store, args.workspace, read_json(args.spec), args.approve)
+    if args.command == "learning-model":
+        from .semantic import configure
+        return configure(store, args.workspace, args.model, args.port, args.approve)
+    if args.command == "learning-home":
+        from .teaching import learning_home
+        return learning_home(store, args.workspace, args.days)
+    if args.command == "learning-open":
+        from .teaching import open_learning
+        return open_learning(store, args.workspace, args.days, not args.no_open)
+    if args.command == "learning-explore":
+        from .teaching import explore
+        return explore(store, args.workspace, args.days, args.subject)
+    if args.command == "learning-generate":
+        from .teaching import generate
+        return generate(store, args.workspace, args.days, args.approve)
     if args.command == "learning-digest":
         return learning_digest(store, args.workspace, args.days)
     if args.command == "menubar-list":
@@ -1057,7 +1096,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     store.close()
         elif args.command in ("workspace-candidates", "teams-network",
                               "menubar-snapshot", "menubar-hits", "menubar-list", "menubar-item", "menubar-status",
-                              "learning-digest", "memo-feedback", "lesson-draft",
+                              "learning-digest", "memo-feedback", "lesson-draft", "learning-home",
+                              "learning-open", "learning-explore", "learning-generate", "learning-model", "learning-save",
                               "menubar-time", "time-start", "time-pause", "time-record",
                               "menubar-start", "menubar-stop", "menubar-update", "menubar-open-portal",
                               "session-title",

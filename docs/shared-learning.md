@@ -2,6 +2,8 @@
 
 A developer who missed a session should be able to read one sentence, understand a decision and challenge the reasoning. A different agent should be able to retrieve the same decision next month, check its scope and inspect its evidence. Both readers should see the same correction.
 
+For daily and weekly teaching, topic filters, guided exercises and optional local synthesis, open [What We Learned](what-we-learned.md).
+
 ## Design and implementation plan
 
 Work in priority order. Test each stage in an isolated local workspace.

@@ -513,6 +513,7 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
         or notif_cfg.get("machine_name")
         or default_machine_name()
     )
+    from .teaching import today_summary
     primary_ws = _select_primary_workspace(store)
     lookup = _knowledge_title_catalog(store)
     tok_profiles = build_token_profiles(store)
@@ -894,6 +895,7 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
         "updated_at": clock.isoformat(),
         "machine_name": machine_name,
         "primary_workspace": primary_ws,
+        "learning_today": today_summary(store, primary_ws),
         "just_hit_knowledge": just_hit,
         "last_hit_ago": relative_time_zh(last_hit_at, clock) if last_hit_at else "尚无记录",
         "host": {
