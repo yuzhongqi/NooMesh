@@ -5,9 +5,10 @@ import subprocess
 import sys
 
 from .core import MAX_PACKET_BYTES, RuntimeErrorBase, canonical, identifier, require
+from .history import DEFAULT_LIMIT, git_history, record_task
 
-COMMANDS = ("dream-status", "capture-hints", "episode", "dream-host", "dream-job", "study",
-            "strategy", "learning-action", "growth-report")
+COMMANDS = ("chat-finish", "chat-pr", "chat-catalog", "chat-activity", "chat-workspaces", "work-activity", "task-note", "git-history",
+            "dream-status", "capture-hints", "episode", "dream-host", "dream-job", "study", "strategy", "learning-action", "growth-report")
 
 
 def add_commands(commands):
@@ -19,7 +20,31 @@ def add_commands(commands):
             p.add_argument("action", choices=actions)
         return p
 
+    close = commands.add_parser("chat-finish", help="Stage an evidence-bound lesson for review")
+    for field in ("session", "turn", "task-run"):
+        close.add_argument("--" + field, required=True)
+    close.add_argument("--spec", help="Optional episode summary JSON")
+    pr = commands.add_parser("chat-pr", help="Link an observed PR to its registered Git origin")
+    pr.add_argument("--session", required=True)
+    pr.add_argument("--url", required=True)
+    pr.add_argument("--path", help="Absolute path of a file changed by the PR for a scoped checkout")
+    catalog = commands.add_parser("chat-catalog", help="List eligible projects and short topic labels")
+    catalog.add_argument("--cursor", type=int, default=0)
+    topics = commands.add_parser("chat-workspaces", help="Show this chat's active and earlier topics")
+    topics.add_argument("--session", required=True)
+    chat = commands.add_parser("chat-activity", help="Associate a project topic without a file path")
+    for field in ("session", "turn", "title"):
+        chat.add_argument("--" + field, required=True)
+    chat.add_argument("--workspace")
+    activity = commands.add_parser("work-activity", help="Record work in the checkout that owns the supplied path")
+    for field in ("path", "session", "turn", "title"):
+        activity.add_argument("--" + field, required=True)
     command("dream-status")
+    note = command("task-note")
+    note.add_argument("--task", required=True)
+    note.add_argument("--title", required=True)
+    history = command("git-history", ("preview", "import", "enable", "disable"))
+    history.add_argument("--limit", type=int, default=DEFAULT_LIMIT)
     reminder = command("capture-hints", ("enable", "disable"))
     weekly = command("growth-report")
     weekly.add_argument("--days", type=int, default=7)
@@ -246,8 +271,30 @@ def _strategy(store, args):
 
 
 def dispatch(store, args, read_json):
+    if args.command == "chat-pr":
+        from .chat_scope import link_pull_request
+        return link_pull_request(store, args.session, args.url, args.path)
+    if args.command == "chat-catalog":
+        from .chat_catalog import chat_catalog
+        return chat_catalog(store, args.cursor)
+    if args.command == "chat-workspaces":
+        from .chat_scope import chat_workspaces
+        return chat_workspaces(store, args.session)
+    if args.command == "chat-activity":
+        from .chat_flow import chat_activity
+        return chat_activity(store, args.session, args.turn, args.title, args.workspace)
+    if args.command == "chat-finish":
+        from .chat_flow import finish
+        return finish(store, args.session, args.turn, args.task_run, read_json(args.spec) if args.spec else None)
+    if args.command == "work-activity":
+        from .activity import work_activity
+        return work_activity(store, args.path, args.session, args.turn, args.title)
     ws = args.workspace
     store.workspace(ws)
+    if args.command == "task-note":
+        return record_task(store, ws, args.task, args.title, args.approve)
+    if args.command == "git-history":
+        return git_history(store, ws, args.action, args.limit, args.approve)
     if args.command == "dream-status":
         from .readiness import dream_status
         return dream_status(store, ws)

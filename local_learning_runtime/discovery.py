@@ -221,6 +221,44 @@ def _save_automation_data(store: Store, data: Dict[str, Any]) -> None:
     os.replace(str(tmp_path), str(policy_path))
 
 
+def _git_pointer(path: Path, prefix: str = "") -> Path:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Expected a Git pointer file")
+    with path.open("rb") as stream:
+        data = stream.read(4097)
+    text = os.fsdecode(data).rstrip("\r\n")
+    if len(data) > 4096 or not text.startswith(prefix) or not text[len(prefix):]:
+        raise ValueError("Invalid Git pointer")
+    return (path.parent / text[len(prefix):]).resolve(strict=True)
+
+
+def linked_worktree_root(store: Store, cwd: Path) -> Optional[Path]:
+    """Match only a linked checkout acknowledged by an already registered primary repo."""
+    try:
+        root = _git_toplevel(cwd)
+        if root is None or not (root / ".git").is_file():
+            return None
+        codex_trees = Path.home().resolve() / ".codex" / "worktrees"
+        if (_is_temp_or_ephemeral_dir(root) or root.is_relative_to(store.home)
+                or (_is_non_project_dir(root) and codex_trees not in root.parents)):
+            return None
+        admin = _git_pointer(root / ".git", "gitdir: ")
+        common = admin.parent.parent
+        primary = common.parent
+        if (admin.parent.name != "worktrees" or common.name != ".git"
+                or not store.db.execute("SELECT 1 FROM workspaces WHERE root=?", (str(primary),)).fetchone()):
+            return None
+        ignored = _load_automation_data(store).get("ignored_workspace_roots") or []
+        if any(Path(p).expanduser().resolve() in (root, primary) for p in ignored if isinstance(p, str) and p):
+            return None
+        # A copied .git file is insufficient. Require both links in the registered repo.
+        if _git_pointer(admin / "commondir") == common and _git_pointer(admin / "gitdir") == root / ".git":
+            return primary
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
 def _is_root_covered_by_registered(store: Store, repo_root: Path) -> bool:
     resolved = repo_root.expanduser().resolve()
     existing_roots: List[Path] = []
@@ -281,7 +319,7 @@ def observe_active_repo(
         return None
 
     policy = _load_automation_data(store)
-    if policy.get("auto_discover_workspaces", True) is False:
+    if policy.get("auto_discover_workspaces") is not True:
         return None
     ignored = {
         str(Path(p).expanduser().resolve())
@@ -289,6 +327,13 @@ def observe_active_repo(
         if isinstance(p, str) and p.strip()
     }
     if str(repo_root) in ignored:
+        return None
+    # Never auto-register linked checkouts, including ones with a dismissed primary.
+    marker = repo_root / ".git"
+    try:
+        if marker.is_file() and _git_pointer(marker, "gitdir: ").parent.name == "worktrees":
+            return None
+    except (OSError, RuntimeError, ValueError):
         return None
     if _is_root_covered_by_registered(store, repo_root):
         return None
@@ -496,26 +541,22 @@ def register_alias(store: Store, workspace: str, root: Path, require_platform: b
             "source_anchor_root": str(primary), "requires_platform": require_platform}
 
 
-def discover(store: Store, cwd: Path, session: str, platform: Optional[str] = None) -> Dict[str, Any]:
-    identifier(session, "Session")
-    require(platform in (None, "android", "ios", "generic"), "Unknown platform")
-    cwd = cwd.expanduser().resolve()
-    require(cwd.is_dir(), "Current working directory must exist")
-    matches = []
+def match_workspace(store: Store, cwd: Path, platform: Optional[str] = None):
+    """Match a resolved directory without binding a client session or writing a discovery."""
     roots = [dict(row, requires_platform=0, is_alias=0) for row in store.db.execute(
         "SELECT * FROM workspaces ORDER BY id")]
     roots.extend(dict(row, is_alias=1) for row in store.db.execute(
         "SELECT w.id,a.root,w.platform,a.requires_platform FROM workspace_aliases a "
         "JOIN workspaces w ON w.id=a.workspace"))
-    for row in roots:
-        if platform is not None and row["platform"] != platform:
-            continue
-        root = Path(row["root"]).resolve()
-        try:
-            cwd.relative_to(root)
-        except ValueError:
-            continue
-        matches.append(dict(row))
+    matches = [row for row in roots if cwd.is_relative_to(Path(row["root"]).resolve())]
+    via_worktree = False
+    if not matches:
+        primary = linked_worktree_root(store, cwd)
+        if primary is not None:
+            via_worktree = True
+            matches = [row for row in roots if not row["is_alias"] and row["root"] == str(primary)]
+    if platform is not None:
+        matches = [row for row in matches if row["platform"] == platform]
     if matches:
         specificity = max(len(Path(item["root"]).parts) for item in matches)
         matches = [item for item in matches if len(Path(item["root"]).parts) == specificity]
@@ -528,6 +569,15 @@ def discover(store: Store, cwd: Path, session: str, platform: Optional[str] = No
     status = "DISCOVERED" if len(matches) == 1 else "AMBIGUOUS" if matches else "UNKNOWN_WORKSPACE"
     if any(item["requires_platform"] for item in matches) and platform is None:
         status = "AMBIGUOUS"
+    return status, matches, via_worktree
+
+
+def discover(store: Store, cwd: Path, session: str, platform: Optional[str] = None) -> Dict[str, Any]:
+    identifier(session, "Session")
+    require(platform in (None, "android", "ios", "generic"), "Unknown platform")
+    cwd = cwd.expanduser().resolve()
+    require(cwd.is_dir(), "Current working directory must exist")
+    status, matches, via_worktree = match_workspace(store, cwd, platform)
     result: Dict[str, Any] = {
         "schema": "llr.discovery.v1", "status": status, "cwd": str(cwd),
         "session": session, "state_home": str(store.home), "model_calls": 0,
@@ -536,6 +586,8 @@ def discover(store: Store, cwd: Path, session: str, platform: Optional[str] = No
         revision = store.revision()
         result["revision"] = revision
         if status == "DISCOVERED":
+            if via_worktree:
+                result["via_worktree"] = True
             selected = matches[0]
             workspace = selected["id"]
             claims = [item for item in store.snapshot(revision).values()

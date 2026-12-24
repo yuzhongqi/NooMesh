@@ -356,6 +356,10 @@ def route(store: Store, cwd: Path, query: str, session: str,
     scope = discover(store, cwd, session, explicit_plat or infer_platform(query))
     if scope["status"] != "DISCOVERED":
         return scope
+    if scope.get("via_worktree"):
+        # A solution checks and runs against the registered root, which can be on another branch.
+        return {"status": "NEEDS_EXPLORATION", "workspace": scope["workspace"], "candidates": [],
+                "reason": "Verify the solution in this checkout before execution", "model_calls": 0}
     candidates = []
     for row in store.db.execute("SELECT id FROM solutions WHERE workspace=?", (scope["workspace"],)):
         record = get_solution(store, scope["workspace"], row["id"])

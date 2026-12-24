@@ -1539,6 +1539,15 @@ class MenuBarDashboardTests(unittest.TestCase):
         self.assertIsNone(observe_active_repo(self.store, py_repo, signal="edit"))
 
         with patch("local_learning_runtime.discovery._is_temp_or_ephemeral_dir", return_value=False):
+            # A repository outside the user-selected scope stays unregistered by default.
+            for i in range(2):
+                hook(self.store, "copilot", "userPromptSubmitted", {
+                    "cwd": str(py_repo), "sessionId": "unscoped", "prompt": "look at this", "timestamp": i})
+            self.assertIsNone(observe_active_repo(self.store, py_repo, signal="edit"))
+            self.assertIsNone(self.store.db.execute("SELECT id FROM workspaces WHERE root=?",
+                                                   (str(py_repo.resolve()),)).fetchone())
+            policy = self.store.home / "automation.json"
+            policy.write_text(json.dumps(dict(json.loads(policy.read_text()), auto_discover_workspaces=True)))
             # 2. Prompt signal requires >= 2 turns before lighting up.
             hook(self.store, "copilot", "userPromptSubmitted", {
                 "cwd": str(py_repo), "sessionId": "s-py-1", "prompt": "check app.py",

@@ -4,6 +4,7 @@ from collections import Counter
 
 from . import episodes, host_dream, tutor
 from .core import RuntimeErrorBase, require
+from .history import task_counts
 from .learning import load_policy
 
 
@@ -68,6 +69,15 @@ def dream_status(store, workspace):
     detail = "空闲整理" + ("已开启" if offline else "未开启") + " · " + label + " · " + mode
     if host["host"] and (counts["QUEUED"] or questions):
         detail += f" · 待处理 {counts['QUEUED'] + questions}"
+    history = task_counts(store, workspace)
+    if history["recorded_tasks"]:
+        detail += f" · 任务 {history['recorded_tasks']} 条（含补记 {history['task_notes']} 条）"
+    if authorized and history["recorded_tasks"] == history["task_notes"]:
+        detail += " · 尚未自动记录任务，请检查会话目录和客户端钩子"
+        if not history["git_commits"]:
+            history["preview"] = f"llr git-history preview --workspace {workspace}"
+    if history["git_commits"]:
+        detail += f" · Git 提交 {history['git_commits']} 条（未验证）"
     if not authorized:
         next_step = "当前工作区未授权自动学习，请先检查工作区设置。"
     elif counts["UNCERTAIN"]:
@@ -86,7 +96,7 @@ def dream_status(store, workspace):
         next_step = "下次任务会提示 Agent 留下候选经验。NooMesh 不会把它自动发送给云端宿主。"
     else:
         next_step = "开启收尾提醒后，当前 Agent 可以把重要决定留作本地候选，交由你审核。"
-    return {"workspace": workspace, "authorized": authorized, "offline": offline, "host": provider,
+    return {"task_history": history, "workspace": workspace, "authorized": authorized, "offline": offline, "host": provider,
             "background": background, "local_model": local, "local_hints": enabled,
             "episodes": staged, "drafts": drafts, "replies": replies, "pending": pending,
             "queued": counts["QUEUED"], "questions": questions, "uncertain": counts["UNCERTAIN"],

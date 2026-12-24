@@ -20,6 +20,7 @@ from .core import (RuntimeErrorBase, Store, canonical, digest, file_digest, iden
 from .inbox import load_inbox_config
 from .investigation import time_gauge_summary, time_report, time_summary
 from .knowledge import export_portal
+from .learning import HISTORY
 from .lifecycle import event_kind, parsed
 from .notifier import default_machine_name, evaluate_teams_network_gate, load_notifier_config
 from .platform_compat import (detached_popen_kwargs, is_lock_held, open_path_in_os,
@@ -119,9 +120,9 @@ def _clean_task_title(raw_title: str) -> str:
     if text.startswith("<system_notification>"):
         return ""
     # Unwrap Codex attachment preamble to extract the user's actual request
-    marker = "## My request for Codex:"
-    if marker in text:
-        text = text.split(marker, 1)[1].strip()
+    marker = re.search(r"(?m)^## My request(?: for Codex)?:", text)
+    if marker:
+        text = text[marker.end():].strip()
     elif text.startswith("# Files mentioned by the user"):
         lines_after = [
             ln for ln in text.splitlines()[1:]
@@ -539,7 +540,7 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
     session_titles: Dict[str, str] = {}
     fallback_short_titles: Dict[str, str] = {}
     for row in store.db.execute(
-        "SELECT session,title FROM task_runs ORDER BY updated_at DESC LIMIT 200"
+        "SELECT session,title FROM task_runs WHERE state<>? ORDER BY updated_at DESC LIMIT 200", (HISTORY,)
     ):
         sid = row["session"]
         cleaned = _clean_task_title(row["title"])
@@ -645,6 +646,9 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
     # Live open sessions: filter heartbeat freshness BEFORE sorting/limiting, and sort deterministically
     # by active state -> last real interaction (updated_at) -> session ID (never by jittery heartbeat_at!).
     ide_titles = _ide_session_titles([r["session"] for r in live_rows])
+    from .chat_scope import active_topics, session_links
+    topics = active_topics(store, live_ids)
+    links = session_links(store, live_ids)
 
     sessions_out: List[Dict[str, Any]] = []
     seen_sessions = set()
@@ -659,8 +663,27 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
         curated_display = str(row["display_title"] or "").strip() if "display_title" in row.keys() else ""
         raw_live_title = _clean_task_title(row["title"])
         ide_topic = ide_titles.get(sid, "")
+        topic, topic_title = topics.get(sid, (None, None))
+        projects = links.get(sid, {})
+        single = next(iter(projects)) if len(projects) == 1 else None
+        display_ws = topic or single
+        detail = None
+        if len(projects) > 1:
+            detail = "已关联 · " + "、".join(list(projects)[:3])
+            if len(projects) > 3:
+                detail += f" 等 {len(projects)} 个工作区"
+        elif single and (not topic or single == topic):
+            prs = projects[single]["prs"]
+            detail = (f"已关联 {len(prs)} 个 PR · 最近关联 #{prs[0]}" if prs else "已关联 · 实际工作路径")
+        elif topic:
+            detail = "已识别当前工作区"
+        previous = projects.get(display_ws, {}).get("title")
         if curated_display:
             title = curated_display
+        elif topic_title:
+            title = topic_title
+        elif previous and _is_context_free_followup(raw_live_title):
+            title = previous
         elif _is_context_free_followup(raw_live_title) and ide_topic:
             title = ide_topic
         else:
@@ -677,12 +700,21 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
         if row["workspace"]:
             knowledge_used.extend(_recalled_session_knowledge(
                 store, sid, row["workspace"], clock, userbot_views))
+        # Keep the original workspace for knowledge actions and the launcher path for diagnostics.
+        display = title
+        if topic and topic != row["workspace"] and not projects and not curated_display:
+            display = f"[{topic}] {display}"
         sessions_out.append({
             "session": sid,
             "session_short": "#" + sid[:8],
             "client": client_label,
             "workspace": ws_label,
-            "title": title,
+            "display_workspace": display_ws or (f"{len(projects)} 个关联工作区" if projects else None),
+            "linked_workspaces": list(projects),
+            "association_detail": detail,
+            "directory_workspace": row["workspace"],
+            "chat_workspace": topic,
+            "title": display,
             "state": "active" if row["state"] == "active" else "idle",
             "last_query": session_queries.get(sid, ""),
             "knowledge_used": knowledge_used,
@@ -855,10 +887,13 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
             bucket = ws_item_counts.setdefault(ws_id, {"memo": 0, "claim": 0, "solution": 0})
             bucket[kind] += 1
     ws_live_counts: Dict[str, int] = {}
-    for row in live_rows:
-        hb = parsed(row["heartbeat_at"])
-        if hb and (clock - hb).total_seconds() <= 90 and row["workspace"]:
-            ws_live_counts[row["workspace"]] = ws_live_counts.get(row["workspace"], 0) + 1
+    # Use the same live sessions and freshness rules as the overview. A topic
+    # changes which folder gets the badge, never the checkout used for actions.
+    for session in sessions_out:
+        linked = session["linked_workspaces"]
+        owner = session["chat_workspace"] or (linked[0] if len(linked) == 1 else session["directory_workspace"])
+        if owner:
+            ws_live_counts[owner] = ws_live_counts.get(owner, 0) + 1
 
     from .discovery import detect_project_stack
     auto_discovered_set = set(policy.get("auto_discovered_workspaces") or [])
@@ -1548,7 +1583,7 @@ def menubar_hits_detail(store: Store, hours: int = 24) -> Dict[str, Any]:
     session_titles: Dict[str, str] = {}
     fallback_short_titles: Dict[str, str] = {}
     for row in store.db.execute(
-        "SELECT session,title FROM task_runs ORDER BY updated_at DESC LIMIT 250"
+        "SELECT session,title FROM task_runs WHERE state<>? ORDER BY updated_at DESC LIMIT 250", (HISTORY,)
     ):
         sid = row["session"]
         cleaned = _clean_task_title(row["title"])

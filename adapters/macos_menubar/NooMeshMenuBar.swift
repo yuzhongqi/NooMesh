@@ -176,6 +176,8 @@ struct LiveSessionItem: Decodable, Identifiable, Equatable {
     let session_short: String
     let client: String
     let workspace: String
+    let display_workspace: String?
+    let association_detail: String?
     let title: String
     let state: String
     let last_query: String
@@ -2737,10 +2739,12 @@ struct SessionCardView: View {
                     .font(.system(size: 10.5, weight: .regular, design: .monospaced))
                     .foregroundColor(GlassPalette.secondaryLabel)
 
-                Text(item.workspace)
-                    .font(.system(size: 10.5))
-                    .foregroundColor(GlassPalette.tertiaryLabel)
+                Text(item.display_workspace ?? item.workspace)
+                    .font(.system(size: 10.5, weight: item.display_workspace == nil ? .regular : .medium))
+                    .foregroundColor(item.display_workspace == nil ? GlassPalette.tertiaryLabel : GlassPalette.secondaryLabel)
                     .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help("启动目录或工作区 · \(item.workspace)")
 
                 Spacer()
 
@@ -2754,6 +2758,18 @@ struct SessionCardView: View {
                 .foregroundColor(GlassPalette.primaryLabel)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
+
+            if let detail = item.association_detail, !detail.isEmpty {
+                HStack(spacing: 4.5) {
+                    Image(systemName: "link")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text(detail)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .lineLimit(1)
+                }
+                .foregroundColor(GlassPalette.secondaryLabel)
+                .help(detail)
+            }
 
             if !item.last_query.isEmpty {
                 HStack(spacing: 4.5) {
@@ -2796,7 +2812,7 @@ struct SessionCardView: View {
                     }
                 }
             } else {
-                Text("本会话暂无历史经验命中记录")
+                Text(item.association_detail == nil ? "本会话暂无历史经验命中记录" : "已关联工作区 · 暂未命中历史经验")
                     .font(.system(size: 10.5))
                     .foregroundColor(GlassPalette.tertiaryLabel)
             }
@@ -4752,7 +4768,7 @@ struct WorkspaceDropAddCard: View {
                     Text(isDropTargeted ? "松开鼠标即可接入工作区" : "添加工作区")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(GlassPalette.primaryLabel)
-                    Text("任意 Git 仓库开发中会自动点亮；也可直接拖入文件夹或点击手动接入")
+                    Text("拖入文件夹或点击添加，聊天只会关联已接入的工作区")
                         .font(.system(size: 10))
                         .foregroundColor(GlassPalette.secondaryLabel)
                         .lineLimit(2)
@@ -4838,7 +4854,7 @@ struct WorkspaceListView: View {
                             Text("尚未接入本地工作区")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundColor(GlassPalette.primaryLabel)
-                            Text("任意 Git 仓库开发中会自动点亮，或将项目文件夹拖入下方区域立即接入。")
+                            Text("将项目文件夹拖入下方区域，或点击添加工作区。")
                                 .font(.system(size: 10.5))
                                 .foregroundColor(GlassPalette.secondaryLabel)
                                 .multilineTextAlignment(.center)

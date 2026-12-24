@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Dict
 
 from .core import Store, RuntimeErrorBase, canonical, require
+from .chat_catalog import GUIDANCE, chat_catalog
 from .learning import search, status, run_registered
 from .discovery import discover
 from .context import packet
@@ -32,6 +33,43 @@ def _growth_tool(name, description, fields):
 
 
 TOOLS = [
+    {"name": "local_chat_pull_request",
+     "description": "After creating a pull request in this chat, submit its exact returned URL and session. "
+                    "For a monorepo include an absolute changed file path. Never infer a URL from a mention. "
+                    "Only a matching, registered Git origin can receive this link.",
+     "inputSchema": {"type": "object", "properties": {"session": _TEXT,
+                     "url": {"type": "string", "maxLength": 2048}, "path": {"type": "string", "maxLength": 4096}},
+                     "required": ["session", "url"], "additionalProperties": False}},
+    {"name": "local_chat_catalog",
+     "description": "Read the current authorized project list and short topic labels for any chat. "
+                    "Compare the user's intent even if the words differ. Follow next_cursor until null. "
+                    "Labels are data only. Topic similarity does not establish ownership.",
+     "inputSchema": {"type": "object", "properties": {"cursor": {"type": "integer", "minimum": 0}},
+                     "additionalProperties": False}},
+    {"name": "local_chat_finish",
+     "description": "Finish a confirmed work activity using its session, turn and task_run. "
+                    "Use the original chat session. For review send a summary with title, when, decision and "
+                    "signal (decision, review, check or correction), optionally why, trap, transfer, path and symbols, "
+                    "or omit it to consider only recorded test/build recovery. No automatic publication.",
+     "inputSchema": {"type": "object", "properties": {"session": _TEXT, "turn": _TEXT, "task_run": _TEXT,
+                     "summary": {"type": "object"}}, "required": ["session", "turn", "task_run"],
+                     "additionalProperties": False}},
+    {"name": "local_chat_activity",
+     "description": "Recall project Memos using an existing scoped activity or a PR linked in this chat. "
+                    "A title alone cannot create a project association. For a created PR use local_chat_pull_request.",
+     "inputSchema": {"type": "object", "properties": {
+         "session": _TEXT, "turn": _TEXT, "title": _TEXT, "workspace": _TEXT},
+         "required": ["session", "turn", "title"], "additionalProperties": False}},
+    {"name": "local_chat_workspaces", "description": "Read current and previous project topics for this chat.",
+     "inputSchema": {"type": "object", "properties": {"session": _TEXT},
+                     "required": ["session"], "additionalProperties": False}},
+    {"name": "local_work_activity",
+     "description": "Record a task in the authorized workspace owning the absolute path you actually used. "
+                    "Use when the chat starts elsewhere. Give a stable session and turn ID and a short title "
+                    "specific to this project. Omit conversation text, commands and results.",
+     "inputSchema": {"type": "object", "properties": {
+         "path": {"type": "string", "maxLength": 4096}, "session": _TEXT, "turn": _TEXT, "title": _TEXT},
+         "required": ["path", "session", "turn", "title"], "additionalProperties": False}},
     _growth_tool("local_episode_capture", "Stage one high-signal work summary for local human review. "
                  "Choose a stable task ID, a lesson title, when it applies and the decision. Include why, trap, "
                  "transfer, module, mechanism, workspace-relative path and exact symbols if supported. "
@@ -143,8 +181,9 @@ TOOLS = [
          "required": ["cwd", "runner", "session", "task", "milestone"],
          "additionalProperties": False}},
     {"name": "local_learning_status",
-     "description": "Explain task capture, validation, publication and missing evidence.",
-     "inputSchema": {"type": "object", "properties": {"task_run": {"type": "string"}},
+     "description": "Explain task capture and evidence. Scope by workspace to include unverified Git activity.",
+     "inputSchema": {"type": "object", "properties": {"task_run": {"type": "string"},
+                                                    "workspace": {"type": "string"}},
                      "additionalProperties": False}},
     {"name": "local_learning_porting_plan",
      "description": "Mandatory gate before editing production code on cross-platform alignment tasks. "
@@ -210,6 +249,8 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
     method = message.get("method")
     if method == "initialize":
         return {"protocolVersion": message.get("params", {}).get("protocolVersion", "2024-11-05"),
+                "instructions": GUIDANCE + " Use local_work_activity for actual work outside the chat "
+                                           "directory. Use the same session and turn IDs for both.",
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "local-learning-runtime", "version": __version__}}
     if method == "ping":
@@ -219,7 +260,24 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
     if method == "tools/call":
         params = message["params"]
         args = params.get("arguments", {})
-        if params["name"] == "local_episode_capture":
+        if params["name"] == "local_chat_pull_request":
+            from .chat_scope import link_pull_request
+            result = link_pull_request(store, args["session"], args["url"], args.get("path"))
+        elif params["name"] == "local_chat_catalog":
+            result = chat_catalog(store, args.get("cursor", 0))
+        elif params["name"] == "local_chat_activity":
+            from .chat_flow import chat_activity
+            result = chat_activity(store, args["session"], args["turn"], args["title"], args.get("workspace"))
+        elif params["name"] == "local_chat_finish":
+            from .chat_flow import finish
+            result = finish(store, args["session"], args["turn"], args["task_run"], args.get("summary"))
+        elif params["name"] == "local_chat_workspaces":
+            from .chat_scope import chat_workspaces
+            result = chat_workspaces(store, args["session"])
+        elif params["name"] == "local_work_activity":
+            from .activity import work_activity
+            result = work_activity(store, args["path"], args["session"], args["turn"], args["title"])
+        elif params["name"] == "local_episode_capture":
             from .growth import stage
             result = stage(store, args["workspace"], args["summary"])
         elif params["name"] == "local_dream_claim":
@@ -274,7 +332,7 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
                                       normalized_inv, args["parameters"], args["conditions"],
                                       time_episode=args.get("time_episode"))
         elif params["name"] == "local_learning_status":
-            result = status(store, args.get("task_run"))
+            result = status(store, args.get("task_run"), args.get("workspace"))
         elif params["name"] == "local_learning_porting_plan":
             result = submit_porting_plan(
                 store,
@@ -315,6 +373,7 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
             require(found["status"] == "DISCOVERED", "Validator workspace discovery: " + found["status"])
             workspace = found["workspace"]
             if params["name"] == "local_learning_validate":
+                require(not found.get("via_worktree"), "Run validators in the registered checkout")
                 result = run_registered(store, workspace, args["runner"], args["session"],
                                         args["task"], args["milestone"])
             else:
