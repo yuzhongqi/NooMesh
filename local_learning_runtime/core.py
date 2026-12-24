@@ -14,7 +14,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 MAX_EVIDENCE_BYTES = 16 * 1024 * 1024
 MAX_PACKET_BYTES = 12_000
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}\Z")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -260,6 +260,24 @@ class Store:
                 workspace TEXT NOT NULL, id TEXT NOT NULL, version INTEGER NOT NULL,
                 body TEXT NOT NULL, fingerprint TEXT NOT NULL,
                 PRIMARY KEY(workspace,id,version));
+            CREATE TABLE IF NOT EXISTS explanations (
+                workspace TEXT NOT NULL REFERENCES workspaces(id), id TEXT NOT NULL,
+                body TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(workspace,id));
+            CREATE TABLE IF NOT EXISTS study_events (
+                workspace TEXT NOT NULL, explanation TEXT NOT NULL, id TEXT NOT NULL,
+                body TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(workspace,explanation,id),
+                FOREIGN KEY(workspace,explanation) REFERENCES explanations(workspace,id));
+            CREATE INDEX IF NOT EXISTS study_history ON explanations(workspace,created_at,id);
+            CREATE TABLE IF NOT EXISTS strategies (
+                workspace TEXT NOT NULL REFERENCES workspaces(id), memo TEXT NOT NULL,
+                version INTEGER NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL,
+                PRIMARY KEY(workspace,memo,version,revision));
+            CREATE TABLE IF NOT EXISTS strategy_events (
+                workspace TEXT NOT NULL REFERENCES workspaces(id), id TEXT NOT NULL, memo TEXT NOT NULL,
+                version INTEGER NOT NULL, revision INTEGER NOT NULL, task TEXT NOT NULL,
+                event TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL,
+                PRIMARY KEY(workspace,id));
+            CREATE INDEX IF NOT EXISTS strategy_task ON strategy_events(workspace,memo,version,task,event);
             CREATE TABLE IF NOT EXISTS solutions (
                 id TEXT NOT NULL, workspace TEXT NOT NULL REFERENCES workspaces(id),
                 version INTEGER NOT NULL, lifecycle TEXT NOT NULL,

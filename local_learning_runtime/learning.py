@@ -900,11 +900,15 @@ def forget_workspace(store: Store, workspace: str, approve: bool, *,
         store.db.execute("DELETE FROM solution_runs WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM solution_versions WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM solutions WHERE workspace=?", (workspace,))
+        from .episodes import forget_episodes
+        forget_episodes(store, workspace)
+        for table in ("study_events", "explanations", "strategy_events", "strategies"):
+            store.db.execute("DELETE FROM " + table + " WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM memo_versions WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM memos WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM rulepack_versions WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM rulepacks WHERE workspace=?", (workspace,))
-        for prefix in ("last_dream:", "teaching_model:", "teaching:1:", "teaching:7:",
+        for prefix in ("tutor:", "host_dream:", "last_dream:", "teaching_model:", "teaching:1:", "teaching:7:",
                        "teaching_host:1:", "teaching_host:7:"):
             store.db.execute("DELETE FROM state WHERE key=?", (prefix + workspace,))
         store.db.execute("DELETE FROM themes WHERE workspace=?", (workspace,))
