@@ -1,5 +1,6 @@
 """Attribute work to the checkout a tool targeted, without rebinding its chat."""
 
+import json
 from pathlib import Path
 
 from .core import RuntimeErrorBase, canonical, digest, identifier, now, require
@@ -35,6 +36,23 @@ def _task(session, turn):
     return "activity-" + digest(canonical([session, turn]).encode())[:32]
 
 
+def scope_session(session):
+    return "chat-work-" + digest(session.encode())[:32]
+
+
+def activity_run(workspace, session, turn):
+    scope = "activity-" + digest(canonical([workspace, session]).encode())[:32]
+    return task_key(workspace, scope, _task(session, turn))
+
+
+def turn_runs(store, session, turn):
+    if not turn:
+        return []
+    rows = store.db.execute("SELECT id,workspace FROM task_runs WHERE task=? AND session LIKE 'activity-%'",
+                            (_task(session, turn),))
+    return [dict(row) for row in rows if row["id"] == activity_run(row["workspace"], session, turn)]
+
+
 def _turn(store, session, payload):
     turn = payload.get("turn_id") or payload.get("turn-id")
     if turn is not None:
@@ -43,18 +61,12 @@ def _turn(store, session, payload):
             return turn
         return None
     # Older clients omit turn IDs. Only group calls during the same open prompt.
-    row = store.db.execute("SELECT id,event FROM client_receipts WHERE session=? AND event IN "
+    row = store.db.execute("SELECT id,event,body FROM client_receipts WHERE session=? AND event IN "
                            "('userPromptSubmitted','agentStop','notify','sessionEnd','sessionStart') "
                            "ORDER BY rowid DESC LIMIT 1", (session,)).fetchone()
     if row and row["event"] == "userPromptSubmitted":
-        return "prompt:" + row["id"]
+        return json.loads(row["body"]).get("scope_turn") or "prompt:" + row["id"]
     return None
-
-
-def has_external_work(store, session, payload):
-    turn = _turn(store, session, payload)
-    return bool(turn and store.db.execute("SELECT 1 FROM task_runs WHERE task=? AND session LIKE 'activity-%' LIMIT 1",
-                                          (_task(session, turn),)).fetchone())
 
 
 def _record(store, workspace, session, turn, title, *, kind=None, trace=None):
@@ -71,6 +83,12 @@ def _record(store, workspace, session, turn, title, *, kind=None, trace=None):
             if previous in _ACTIONS.values():
                 store.db.execute("UPDATE task_runs SET title=? WHERE id=?", (title, run))
             # Keep an existing discussion title when tools subsequently confirm its location.
+        if kind != "chat":
+            # Link the observed turn without copying the real session ID into a second project.
+            body = {"task_run": run, "basis": "work_target", "task": task}
+            store.db.execute("INSERT OR IGNORE INTO client_receipts VALUES (?,?,?,?,?,?,?)",
+                             (digest(("chatWork:" + run).encode()), "chat", scope_session(session),
+                              "chatWork", workspace, canonical(body), now()))
     if trace:
         record_tool_trace(store, workspace, run, *trace)
     return {"status": "RECORDED" if added else "EXISTING", "workspace": workspace,
@@ -93,7 +111,9 @@ def work_activity(store, path, session, turn, title):
     require(workspace, "Work target must match one registered checkout")
     load_policy(store, workspace)
     safe = sanitize(title.strip(), privacy_key(store))[0]
-    return _record(store, workspace, session, turn, safe[:200])
+    result = _record(store, workspace, session, turn, safe[:200])
+    from .chat_flow import context_for
+    return dict(result, **context_for(store, result, session, turn, safe))
 
 
 def route_tool(store, cwd, session, payload, primary):
@@ -117,8 +137,10 @@ def route_tool(store, cwd, session, payload, primary):
         if len(owners) != 1 or None in owners:
             return skipped
         workspace = owners.pop()
+        turn = _turn(store, session, payload)
         if primary and (workspace == primary or workspace in federated_workspaces(store, primary)):
-            return None  # Keep existing in-repository porting and guardrail checks.
+            if not any(row["workspace"] == workspace for row in turn_runs(store, session, turn)):
+                return None  # Preserve the regular hook for local tasks and porting checks.
         if kind != "command" and result == "failure":
             return skipped
         if not all(path.exists() or (kind == "edit" and result == "success" and path.parent.is_dir())
@@ -128,14 +150,16 @@ def route_tool(store, cwd, session, payload, primary):
             return skipped
         call = (payload.get("tool_use_id") or payload.get("toolCallId")
                 or payload.get("call_id") or payload.get("timestamp"))
-        turn = _turn(store, session, payload)
         if not turn and ("turn_id" in payload or "turn-id" in payload):
             return skipped
         if not turn:
             if not isinstance(call, (int, str)) or not call:
                 return skipped
             turn = "call:" + str(call)
-        return _record(store, workspace, session, turn, _ACTIONS[kind], kind=kind,
-                       trace=(name, result, call))
+        activity = _record(store, workspace, session, turn, _ACTIONS[kind], kind=kind,
+                           trace=(name, result, call))
+        # File stems are ranking input only. Never copy a cross-project prompt or command.
+        query = " ".join(path.stem for path in targets if path.is_file())
+        return dict(activity, turn=turn, query=query[:1000])
     except (OSError, RuntimeErrorBase, ValueError, RuntimeError):
         return skipped

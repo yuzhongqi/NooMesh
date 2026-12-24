@@ -88,7 +88,7 @@ def _knowledge_batch(store, ids, text):
     return matches
 
 
-def match_chat(store, text):
+def match_chat(store, text, *, names_only=False):
     """Classify one user turn. No paths, prompts or knowledge text leave the matcher."""
     empty = {"status": "NO_MATCH", "workspace": None, "basis": "none"}
     if not isinstance(text, str) or not text.strip() or len(text) > 8000:
@@ -115,9 +115,9 @@ def match_chat(store, text):
         explicit = {ws: basis for ws, basis in hits.items() if basis == "workspace_id"}
         platform = infer_platform(text)
         hits = explicit or {ws: basis for ws, basis in hits.items() if catalog[ws]["platform"] == platform} or hits
-    if not hits:
+    if not hits and not names_only:
         hits = _knowledge_matches(store, catalog, text)
-    if not hits:
+    if not hits and not names_only:
         hits = match_signals(store, catalog, text)
     if len(hits) > 1:
         return {"status": "AMBIGUOUS", "workspace": None, "basis": "ambiguous"}

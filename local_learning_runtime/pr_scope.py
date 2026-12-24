@@ -120,3 +120,13 @@ def resolve_pull_request(store, url: str, path: Optional[str] = None):
     except (OSError, RuntimeError, ValueError):
         pass
     return result
+
+
+def origin_matches(root, repository):
+    """A linked review must still belong to the same local checkout at recall time."""
+    try:
+        root = Path(root)
+        repo = _git_toplevel(root)
+        return bool(repository and repo and root.resolve(strict=True) == root and _origin(repo) == repository)
+    except (OSError, RuntimeError, ValueError):
+        return False

@@ -7,7 +7,7 @@ import sys
 from .core import MAX_PACKET_BYTES, RuntimeErrorBase, canonical, identifier, require
 from .history import DEFAULT_LIMIT, git_history, record_task
 
-COMMANDS = ("chat-pr", "chat-catalog", "chat-activity", "chat-workspaces", "work-activity", "task-note", "git-history",
+COMMANDS = ("chat-finish", "chat-pr", "chat-catalog", "chat-activity", "chat-workspaces", "work-activity", "task-note", "git-history",
             "dream-status", "capture-hints", "episode", "dream-host", "dream-job", "study", "strategy", "learning-action", "growth-report")
 
 
@@ -20,6 +20,10 @@ def add_commands(commands):
             p.add_argument("action", choices=actions)
         return p
 
+    close = commands.add_parser("chat-finish", help="Stage an evidence-bound lesson for review")
+    for field in ("session", "turn", "task-run"):
+        close.add_argument("--" + field, required=True)
+    close.add_argument("--spec", help="Optional episode summary JSON")
     pr = commands.add_parser("chat-pr", help="Link an observed PR to its registered Git origin")
     pr.add_argument("--session", required=True)
     pr.add_argument("--url", required=True)
@@ -277,8 +281,11 @@ def dispatch(store, args, read_json):
         from .chat_scope import chat_workspaces
         return chat_workspaces(store, args.session)
     if args.command == "chat-activity":
-        from .chat_scope import associate_chat
-        return associate_chat(store, args.session, args.turn, args.title, agent_workspace=args.workspace)
+        from .chat_flow import chat_activity
+        return chat_activity(store, args.session, args.turn, args.title, args.workspace)
+    if args.command == "chat-finish":
+        from .chat_flow import finish
+        return finish(store, args.session, args.turn, args.task_run, read_json(args.spec) if args.spec else None)
     if args.command == "work-activity":
         from .activity import work_activity
         return work_activity(store, args.path, args.session, args.turn, args.title)

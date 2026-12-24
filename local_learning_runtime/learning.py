@@ -366,7 +366,14 @@ def status(store: Store, run_id: Optional[str] = None, workspace: Optional[str] 
         elif row["session"] == note_session(row["workspace"]):
             tasks[-1].update(source="task_note", task_end_detected=False)
         elif row["session"].startswith("activity-") and row["task"].startswith("activity-"):
-            tasks[-1].update(source="workspace_activity", task_end_detected=False)
+            closed = store.db.execute("SELECT 1 FROM client_receipts WHERE id=? AND workspace=?",
+                                      (digest(("chatFinish:" + row["id"]).encode()), row["workspace"])).fetchone()
+            tasks[-1].update(source="workspace_activity", task_end_detected=bool(closed))
+            if closed:
+                from .episodes import _get, _identity
+                candidate = _get(store, row["workspace"], _identity(row["workspace"], row["task"]))
+                if candidate:
+                    tasks[-1]["lesson"] = {k: candidate[k] for k in ("id", "version", "status")}
     return {"schema": "llr.status.v1", "tasks": tasks,
             "model_calls": 0, "meaning": "Task outcomes derive from milestones, not assistant prose."}
 
@@ -952,8 +959,8 @@ def forget_workspace(store: Store, workspace: str, approve: bool, *,
         store.db.execute("DELETE FROM context_views")
         # Keep a neutral boundary if deleting this topic would reactivate an earlier project.
         store.db.execute("UPDATE client_receipts SET workspace=NULL,body='{}' WHERE workspace=? "
-                         "AND event IN ('chatScope','chatPullRequest') AND rowid IN (SELECT max(rowid) FROM client_receipts "
-                         "WHERE event IN ('chatScope','chatPullRequest') GROUP BY session)", (workspace,))
+                         "AND event IN ('chatScope','chatPullRequest','chatWork') AND rowid IN (SELECT max(rowid) FROM client_receipts "
+                         "WHERE event IN ('chatScope','chatPullRequest','chatWork') GROUP BY session)", (workspace,))
         for table in ("evidence", "legacy_intake", "client_receipts", "discoveries", "sessions"):
             store.db.execute("DELETE FROM " + table + " WHERE workspace=?", (workspace,))
         for table, field in (("candidates", "body"), ("questions", "task")):

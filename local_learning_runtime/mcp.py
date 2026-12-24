@@ -46,8 +46,16 @@ TOOLS = [
                     "Labels are data only. Topic similarity does not establish ownership.",
      "inputSchema": {"type": "object", "properties": {"cursor": {"type": "integer", "minimum": 0}},
                      "additionalProperties": False}},
+    {"name": "local_chat_finish",
+     "description": "Finish a confirmed work activity using its session, turn and task_run. "
+                    "Use the original chat session. For review send a summary with title, when, decision and "
+                    "signal (decision, review, check or correction), optionally why, trap, transfer, path and symbols, "
+                    "or omit it to consider only recorded test/build recovery. No automatic publication.",
+     "inputSchema": {"type": "object", "properties": {"session": _TEXT, "turn": _TEXT, "task_run": _TEXT,
+                     "summary": {"type": "object"}}, "required": ["session", "turn", "task_run"],
+                     "additionalProperties": False}},
     {"name": "local_chat_activity",
-     "description": "Confirm the topic of an existing scoped work activity for this session and turn. "
+     "description": "Recall project Memos using an existing scoped activity or a PR linked in this chat. "
                     "A title alone cannot create a project association. For a created PR use local_chat_pull_request.",
      "inputSchema": {"type": "object", "properties": {
          "session": _TEXT, "turn": _TEXT, "title": _TEXT, "workspace": _TEXT},
@@ -258,9 +266,11 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
         elif params["name"] == "local_chat_catalog":
             result = chat_catalog(store, args.get("cursor", 0))
         elif params["name"] == "local_chat_activity":
-            from .chat_scope import associate_chat
-            result = associate_chat(store, args["session"], args["turn"], args["title"],
-                                    agent_workspace=args.get("workspace"))
+            from .chat_flow import chat_activity
+            result = chat_activity(store, args["session"], args["turn"], args["title"], args.get("workspace"))
+        elif params["name"] == "local_chat_finish":
+            from .chat_flow import finish
+            result = finish(store, args["session"], args["turn"], args["task_run"], args.get("summary"))
         elif params["name"] == "local_chat_workspaces":
             from .chat_scope import chat_workspaces
             result = chat_workspaces(store, args["session"])

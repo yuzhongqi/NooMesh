@@ -388,6 +388,8 @@ llr task-status --workspace <workspace>
 llr chat-catalog
 llr chat-workspaces --session <session_id>
 llr chat-pr --session <session_id> --url <created_pr_url> [--path <changed_file>]
+llr chat-activity --session <session_id> --turn <turn_id> --title "<linked PR and topic>"
+llr chat-finish --session <session_id> --turn <turn_id> --task-run <run_id> [--spec <summary.json>]
 llr work-activity --path <actual_work_path> --session <session_id> --turn <turn_id> --title "<project task>"
 llr git-history preview --workspace <workspace>
 llr capture-hints enable --workspace <workspace> --approve
@@ -441,7 +443,8 @@ llr teams-network --auto-pause-private-ip --approve  # Restore default private-I
 | `local_experience_route` | Deterministic check whether an approved `P/R/Q` contract covers the exact request and parameter enum. |
 | `local_experience_execute` | Execute a verified `P/R/Q` contract locally (`model_calls = 0`) with full pre/postcondition proof recording. |
 | `local_chat_catalog` | Compare the conversation with current project labels even in a new chat. |
-| `local_chat_activity` | Confirm a topic for an observed project activity. |
+| `local_chat_activity` | Recall relevant Memos for confirmed work or a linked PR. |
+| `local_chat_finish` | [Stage an experience for review](docs/episodes.md#follow-confirmed-work-through-dream) for one exact task. |
 | `local_chat_workspaces` | Read project associations and linked PRs for a conversation. |
 | `local_chat_pull_request` | Match a created PR against existing workspace Git origins. |
 | `local_work_activity` | [Associate work with its actual project](docs/episodes.md#work-across-projects-in-one-chat) using a local path. |

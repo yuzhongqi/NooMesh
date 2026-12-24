@@ -149,6 +149,24 @@ def capture_episode(store, workspace, summary, expected_version=0):
 _CHECKS = {"test": "测试", "run_tests": "测试", "build": "构建"}
 
 
+def check_summary(store, run_id, task):
+    # Only named checks count. A shell success after an unrelated failure proves nothing.
+    traces = store.db.execute("SELECT tool,result_type FROM tool_traces WHERE task_run=? "
+                              "ORDER BY created_at DESC,rowid DESC LIMIT 128", (run_id,))
+    latest = {}
+    for trace in traces:
+        tool, state = trace["tool"], trace["result_type"]
+        if tool not in _CHECKS:
+            continue
+        if latest.setdefault(tool, state) == "success" and state == "failure":
+            summary = {"task": task, "title": _CHECKS[tool] + "先失败后返回成功，核对两次检查是否一致",
+                       "when": "任务中重复调用同名工具", "signal": "check",
+                       "decision": "请对照两次调用的目标、条件和结果。",
+                       "unknown": "未确认两次检查是否相同，修复原因和任务结果待核实。"}
+            return summary
+    return None
+
+
 def capture_turn(store, workspace, session, payload):
     """A hook must never block task completion or copy an arbitrary transcript into knowledge."""
     try:
@@ -168,20 +186,9 @@ def capture_turn(store, workspace, session, payload):
             return capture_episode(store, workspace, summary)
         if not current:
             return None
-        # Only named checks count. A shell success after an unrelated failure proves nothing.
-        traces = store.db.execute("SELECT tool,result_type FROM tool_traces WHERE task_run=? "
-                                  "ORDER BY created_at DESC,rowid DESC LIMIT 128", (current["id"],))
-        latest = {}
-        for trace in traces:
-            tool, state = trace["tool"], trace["result_type"]
-            if tool not in _CHECKS:
-                continue
-            if latest.setdefault(tool, state) == "success" and state == "failure":
-                summary = {"task": current["task"], "title": _CHECKS[tool] + "先失败后返回成功，核对两次检查是否一致",
-                           "when": "任务中重复调用同名工具", "signal": "check",
-                           "decision": "请对照两次调用的目标、条件和结果。",
-                           "unknown": "未确认两次检查是否相同，修复原因和任务结果待核实。"}
-                return capture_episode(store, workspace, summary)
+        summary = check_summary(store, current["id"], current["task"])
+        if summary:
+            return capture_episode(store, workspace, summary)
     except (ValueError, KeyError, OSError, TypeError, RecursionError, RuntimeErrorBase):
         return None
     return None

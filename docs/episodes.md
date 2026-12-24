@@ -40,11 +40,27 @@ When the target resolves to one authorized project, NooMesh records a separate a
 
 The activity keeps a short action title, tool type and result category. Commands, output, full paths and prompts from A stay out of B’s record. Tool success alone leaves the activity awaiting evidence. Tool attribution uses structured paths independently of chat topic matching.
 
-Completion-only clients may supply no tool locations. In that case the agent can call `local_work_activity` or the equivalent CLI with a path it actually used. Use a stable turn ID and a short title describing this project’s work. The agent can use the returned session ID for scoped recall. Repeating the same session and turn for a project reuses its record and can replace a generic tool title.
+Completion-only clients may supply no tool locations. In that case the agent can call `local_work_activity` or the equivalent CLI with a path it actually used. Use a stable turn ID and a short title describing this project’s work. The response includes relevant Memo cards for the target project. Repeating the same session and turn for a project reuses its record and can replace a generic tool title.
 
 ```sh
 llr work-activity --path /projects/example/src/core.py --session chat-123 --turn turn-7 --title "Check source drift before publishing a lesson"
 ```
+
+### Follow confirmed work through Dream
+
+After linking a PR, ask a follow-up such as “How should PR #72 flush pending writes?” A PR number must resolve uniquely in this conversation and its origin must still match the registered checkout. A new chat cannot reuse another chat’s PR links. A distinctive theme, symbol or topic can continue recent confirmed work for 30 minutes. It cannot establish a project on its own. Changing the subject clears that continuity while preserving the original links.
+
+Prompt hooks and supported tool hooks can return relevant Memo cards. Each card must belong to the confirmed project and pass the current source and lifecycle checks. Retrieval records do not attest successful reuse. A completion notification alone cannot inject guidance into the completed turn.
+
+For clients without those hooks, the active agent can use `local_chat_activity` with the linked PR reference or `local_work_activity` with the actual work path. Use the original chat session, turn and returned `task_run` for `local_chat_finish`. The optional summary uses the episode fields below. The runtime derives the task ID and checks the workspace. A hook can include `noomesh_task_run` with its `noomesh_episode`. An unscoped summary is never copied across projects.
+
+```sh
+llr chat-activity --session "$SESSION_ID" --turn "$TURN_ID" --title "Review PR #72 buffer handling"
+llr chat-finish --session "$SESSION_ID" --turn "$TURN_ID" --task-run "$RUN_ID" --spec "$SUMMARY_FILE"
+llr task-status --task-run "$RUN_ID"
+```
+
+At completion, a named test or build that failed and later returned success within one task can produce a review question. Ordinary shell success produces no lesson. A valid summary can supply the decision and reasoning. Repeated notifications preserve a single candidate and respect reader edits and dismissals. The task status reports completion separately from the outcome. What We Learned shows the pending candidate. Dream can group comparable episodes. Only an explicitly configured host can receive a queued teaching request, and only review can publish a Memo.
 
 For earlier work without tool events, an explicit note records its own creation time.
 

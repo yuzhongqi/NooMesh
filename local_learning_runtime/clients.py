@@ -9,7 +9,8 @@ import os
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
 
-from .activity import has_external_work, route_tool
+from .activity import route_tool
+from .chat_flow import context_for, finish_hook
 from .chat_scope import associate_chat, chat_turn, link_pull_request
 from .pr_event import created_pr
 from .chat_catalog import agent_hint
@@ -50,6 +51,10 @@ def _record_receipt(store: Store, client: str, session: str, event: str,
             "SELECT state FROM task_runs WHERE session=? AND workspace=? ORDER BY updated_at DESC LIMIT 50",
             (session, workspace))],
     }
+    if event == "userPromptSubmitted":
+        raw = payload.get("prompt") or payload.get("initialPrompt") or payload.get("initial_prompt")
+        if isinstance(raw, str) and raw.strip():
+            safe_receipt["scope_turn"] = chat_turn(session, payload, raw)
     if gated is not None:
         safe_receipt["gated"] = gated
     if prompt_summary:
@@ -399,6 +404,12 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
         if url:
             link_pull_request(store, session, url)
             return {}
+    ending = event in ("agentStop", "sessionEnd", "notify")
+    # Resolve before any cwd gates or new receipts can hide the completed turn.
+    external = ending and finish_hook(store, session, payload)
+    if ending and not cwd and event != "notify":
+        _record_receipt(store, client, session, event, None, payload, False, "no_directory")
+        return {}
     chat_event = event in ("userPromptSubmitted", "notify")
     if chat_event and (not isinstance(cwd, str) or not cwd.strip() or not Path(cwd).expanduser().is_dir()):
         cwd = ""  # A text-only chat must never inherit the Host process directory.
@@ -490,12 +501,14 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
                 if not topic.get("replay"):
                     register_live_session(store, session, client=client, cwd=cwd, touch_activity=True,
                                           state="idle" if notify else "active")
-                _record_receipt(store, client, session, event, None, payload, False,
+                if notify and not external and topic.get("task_run"):
+                    # A completion-only client may have just supplied the first scoped event.
+                    finish_hook(store, session, dict(payload, turn_id=topic_turn))
+                deliver = event == "userPromptSubmitted" and topic["external"]
+                _record_receipt(store, client, session, event, None, payload, deliver,
                                 "chat_topic" if topic["external"] else "ambiguous_topic")
-                if event == "userPromptSubmitted" and topic["external"]:
-                    return _prompt_output(client, {
-                        "schema": "llr.chat_scope.v1", "workspace": topic["workspace"], "basis": topic["basis"],
-                        "notice": "Topic for this turn only. Keep file operations scoped to actual paths."})
+                if deliver:
+                    return _prompt_output(client, context_for(store, topic, session, topic_turn, prompt_text))
                 return {}
             if event == "userPromptSubmitted" and topic["status"] in ("NO_MATCH", "SUGGESTED"):
                 topic_hint = agent_hint(store, session, topic_turn, found.get("workspace"))
@@ -511,9 +524,17 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
             if activity["status"] == "UNRESOLVED":
                 _record_receipt(store, client, session, event, None, payload, False, "unresolved_tool_target")
                 return {}
-            _record_receipt(store, client, activity["session"], event, activity["workspace"], payload, False,
+            deliver = client in ("codex-hooks", "copilot") and (
+                activity["status"] == "RECORDED" or bool(activity["query"]))
+            _record_receipt(store, client, activity["session"], event, activity["workspace"], payload, deliver,
                             "tool_target")
-            return {}
+            if not deliver:
+                return {}
+            item = context_for(store, activity, session, activity["turn"], activity["query"])
+            extra = {"additionalContext": canonical(item)}
+            if client == "codex-hooks":
+                return {"hookSpecificOutput": dict(extra, hookEventName="PostToolUse")}
+            return extra
     if found["status"] == "UNKNOWN_WORKSPACE":
         auto_ws = None
         if event in ("userPromptSubmitted", "notify") and prompt_text.strip():
@@ -571,7 +592,6 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
         _record_receipt(store, client, session, event, workspace, payload, False,
                         "alias_irrelevant", "" if notify else prompt_text)
         return {}
-    external = event in ("agentStop", "sessionEnd", "notify") and has_external_work(store, session, payload)
     if notify:
         # Never create a second task in the launcher directory from a cross-project notification.
         run_id = _notify_run(store, workspace, session, turn, "" if external else prompt_text)
@@ -837,7 +857,8 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
         from .episodes import capture_turn
         from .growth import queue_turn
         # The final answer may describe a different project. Only scoped evidence can be used.
-        captured = capture_turn(store, workspace, session, {} if external else payload)
+        captured = (None if external or "noomesh_task_run" in payload else
+                    capture_turn(store, workspace, session, payload))
         if captured and captured["status"] == "CAPTURED":
             queue_turn(store, workspace)
         # End-of-turn is not proof of task success. Preserve completed milestones separately.
@@ -845,6 +866,10 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
             if notify:
                 store.db.execute("UPDATE task_runs SET state='AWAITING_EVIDENCE',updated_at=? "
                                  "WHERE id=? AND state='in_progress'", (now(), run_id))
+            elif external and turn:
+                store.db.execute("UPDATE task_runs SET state='AWAITING_EVIDENCE',updated_at=? "
+                                 "WHERE workspace=? AND session=? AND task=? AND state='in_progress'",
+                                 (now(), workspace, session, turn))
             else:
                 store.db.execute("UPDATE task_runs SET state='AWAITING_EVIDENCE',updated_at=? "
                                  "WHERE workspace=? AND session=? AND state='in_progress'", (now(), workspace, session))

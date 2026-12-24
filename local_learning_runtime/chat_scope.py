@@ -4,13 +4,13 @@ import json
 import re
 from datetime import timedelta
 
-from .activity import _record, _task
+from .activity import _record, activity_run, scope_session
 from .chat_match import eligible_workspaces, match_chat
 from .core import canonical, digest, identifier, now, require
-from .learning import privacy_key, task_key
+from .learning import privacy_key
 from .lifecycle import parsed
 from .privacy import sanitize
-from .pr_scope import resolve_pull_request
+from .pr_scope import origin_matches, parse_pull_request, resolve_pull_request
 
 
 _CONFIRMED = {"workspace_id", "work_target", "pull_request"}
@@ -52,15 +52,67 @@ def _pull_requests(store, session, eligible):
     return links
 
 
+def _pr_reference(store, session, text):
+    """A bare number is useful only when a PR is already linked in this conversation."""
+    urls = re.findall(r"https?://[^\s)\]>]+", text, re.I)
+    numbers = re.findall(r"(?i)(?:(?<![a-z0-9_])(?:PR|pull request)\s*#?\s*|(?<![a-z0-9_/])#)([1-9][0-9]{0,17})(?![a-z0-9_])", text)
+    if not urls and not numbers:
+        return None
+    refs = [parse_pull_request(url) for url in urls] + [(None, int(n)) for n in numbers]
+    if len(refs) > 8 or any(number is None for _, number in refs):
+        return None
+    available = eligible_workspaces(store)
+    links = _pull_requests(store, session, available)
+    owners = set()
+    for repository, number in refs:
+        choices = [entry for entry in links if entry["number"] == number
+                   and (repository is None or repository == entry["repository"])]
+        if len(choices) != 1:
+            return None
+        choice = choices[0]
+        ws = choice["workspace"]
+        if not origin_matches(available[ws]["root"], choice["repository"]):
+            return None
+        owners.add((ws, choice["repository"]))
+    return owners.pop() if len(owners) == 1 else None
+
+
+def _corroborated(store, prior, workspace):
+    """A topic cue can resume known work, never introduce a new project."""
+    available = eligible_workspaces(store)
+    if not workspace or _current(prior, available) != workspace:
+        return None
+    body = json.loads(prior["body"])
+    if body.get("basis") == "pull_request":
+        repo = body.get("repository")
+        if repo and origin_matches(available[workspace]["root"], repo):
+            return "pull_request"
+    if body.get("basis") == "work_target" and body.get("task_run"):
+        run = store.db.execute("SELECT task FROM task_runs WHERE id=? AND workspace=?",
+                               (body["task_run"], workspace)).fetchone()
+        if run and store.db.execute("SELECT count(DISTINCT workspace) FROM task_runs WHERE task=?",
+                                    (run[0],)).fetchone()[0] == 1:
+            return "work_target"
+    return None
+
+
+def _recent(store, sessions):
+    # A work receipt uses an opaque parent key so its project never receives a chat ID.
+    keys = {key: sid for sid in sessions for key in (sid, scope_session(sid))}
+    marks = ",".join("?" for _ in keys)
+    rows = store.db.execute("SELECT session,workspace,created_at,body,event FROM client_receipts WHERE rowid IN "
+                            "(SELECT max(rowid) FROM client_receipts WHERE event IN "
+                            "('chatScope','chatPullRequest','chatWork') AND session IN (" + marks + ") "
+                            "GROUP BY session) ORDER BY rowid", tuple(keys))
+    return {keys[r["session"]]: r for r in rows}
+
+
 def _latest(store, session):
-    return store.db.execute("SELECT workspace,created_at,body,event FROM client_receipts "
-                            "WHERE session=? AND event IN ('chatScope','chatPullRequest') ORDER BY rowid DESC LIMIT 1", (session,)).fetchone()
+    return _recent(store, [session]).get(session)
 
 
 def _current(row, eligible):
     if row and row["workspace"] in eligible:
-        if row["event"] == "chatPullRequest":
-            return row["workspace"]
         if json.loads(row["body"]).get("basis") not in _CONFIRMED:
             return None
         stamp = parsed(row["created_at"])
@@ -73,32 +125,32 @@ def active_topics(store, sessions):
     if not sessions:
         return {}
     eligible = eligible_workspaces(store)
-    marks = ",".join("?" for _ in sessions)
-    rows = store.db.execute("SELECT session,workspace,created_at,body,event FROM client_receipts WHERE rowid IN "
-                            "(SELECT max(rowid) FROM client_receipts WHERE event IN ('chatScope','chatPullRequest') AND session IN ("
-                            + marks + ") GROUP BY session)", sessions)
     topics = {}
-    for row in rows:
+    for sid, row in _recent(store, sessions).items():
         workspace = _current(row, eligible)
         if workspace:
             run = json.loads(row["body"]).get("task_run")
             title = store.db.execute("SELECT title FROM task_runs WHERE id=? AND workspace=?",
                                      (run, workspace)).fetchone() if run else None
-            topics[row["session"]] = (workspace, title[0] if title else None)
+            topics[sid] = (workspace, title[0] if title else None)
     return topics
 
 
 def chat_workspaces(store, session):
     identifier(session, "Session")
     eligible = eligible_workspaces(store)
-    rows = store.db.execute("SELECT workspace,body FROM client_receipts WHERE session=? AND "
-                            "event='chatScope' AND workspace IS NOT NULL ORDER BY rowid DESC", (session,))
+    rows = store.db.execute("SELECT id,workspace,body FROM client_receipts WHERE workspace IS NOT NULL "
+                            "AND ((session=? AND event='chatScope') OR (session=? AND event='chatWork')) "
+                            "ORDER BY rowid DESC", (session, scope_session(session)))
     links = _pull_requests(store, session, eligible)
-    projects = {}
+    projects, seen = {}, set()
     for row in rows:
         ws = row["workspace"]
-        if ws in eligible and json.loads(row["body"]).get("basis") in _CONFIRMED:
+        body = json.loads(row["body"])
+        identity = (ws, body.get("task_run") or row["id"])
+        if ws in eligible and body.get("basis") in _CONFIRMED and identity not in seen:
             projects.setdefault(ws, {"workspace": ws, "turns": 0})["turns"] += 1
+            seen.add(identity)
     for link in links:
         projects.setdefault(link["workspace"], {"workspace": link["workspace"], "turns": 0})
     return {"current": _current(_latest(store, session), eligible), "pull_requests": links,
@@ -116,8 +168,7 @@ def _title(store, text, workspace):
 
 
 def _work_target(store, session, turn, workspace):
-    scope = "activity-" + digest(canonical([workspace, session]).encode())[:32]
-    run = task_key(workspace, scope, _task(session, turn))
+    run = activity_run(workspace, session, turn)
     return store.db.execute("SELECT 1 FROM task_runs WHERE id=? AND workspace=?", (run, workspace)).fetchone()
 
 
@@ -133,15 +184,27 @@ def associate_chat(store, session, turn, text, *, primary=None, agent_workspace=
         if (previous["workspace"] not in eligible_workspaces(store)
                 or json.loads(previous["body"]).get("basis") not in _CONFIRMED):
             return {"status": "NO_MATCH", "workspace": None, "basis": "none", "external": False, "model_calls": 0}
+        old = json.loads(previous["body"])
+        if old.get("basis") == "pull_request" and not origin_matches(
+                store.workspace(previous["workspace"])["root"], old.get("repository")):
+            return {"status": "NO_MATCH", "workspace": None, "basis": "none", "external": False, "model_calls": 0}
         require(agent_workspace in (None, previous["workspace"]), "This turn already has a different project")
         return dict(json.loads(previous["body"]), workspace=previous["workspace"], replay=True)
     # Never interpret a URL copied into discussion as a creation event. A host-supplied
     # title, a similar topic, or a guessed workspace is insufficient to create an association.
-    match = match_chat(store, re.sub(r"https?://\S+", " ", text, flags=re.I))
+    reference = _pr_reference(store, session, text)
+    linked, repository = reference or (None, None)
+    # A verified PR outranks shared vocabulary. Explicitly conflicting project names still block.
+    match = match_chat(store, re.sub(r"https?://\S+", " ", text, flags=re.I), names_only=bool(linked))
     prior = _latest(store, session)
     workspace = None
     basis = match["basis"]
-    if agent_workspace is not None:
+    if linked and (match["status"] == "AMBIGUOUS" or match["workspace"] not in (None, linked)):
+        return {"status": "AMBIGUOUS", "workspace": None, "basis": "ambiguous", "external": False, "model_calls": 0}
+    if linked:
+        require(agent_workspace in (None, linked), "Linked pull request belongs to another project")
+        workspace, basis = linked, "pull_request"
+    elif agent_workspace is not None:
         require(agent_workspace in eligible_workspaces(store), "Choose an authorized workspace")
         require(match["status"] != "AMBIGUOUS" and match["workspace"] in (None, agent_workspace),
                 "Project conflicts with topic")
@@ -149,11 +212,25 @@ def associate_chat(store, session, turn, text, *, primary=None, agent_workspace=
             workspace, basis = agent_workspace, "work_target"
     elif user_event and basis == "workspace_id":
         workspace = match["workspace"]
+    if (not workspace and match["workspace"] and agent_workspace in (None, match["workspace"])
+            and match["basis"] in ("theme", "symbol", "topic") and not re.search(r"https?://|#\d|PR\s*\d", text, re.I)):
+        evidence = _corroborated(store, prior, match["workspace"])
+        if evidence:
+            workspace, basis = match["workspace"], evidence
     if not workspace and prior and _FOLLOW.fullmatch(text):
         # Retain the last confirmed association without inventing a task for 'continue'.
         current = _current(prior, eligible_workspaces(store))
+        previous_body = json.loads(prior["body"])
+        if current and previous_body.get("basis") == "pull_request" and not origin_matches(
+                store.workspace(current)["root"], previous_body.get("repository")):
+            current = None
+        if current and prior["event"] == "chatWork":
+            task = previous_body["task"]
+            if store.db.execute("SELECT count(DISTINCT workspace) FROM task_runs WHERE task=?", (task,)).fetchone()[0] != 1:
+                current = None
         if current and agent_workspace in (None, current):
             return {"status": "MATCHED", "workspace": current, "basis": "follow_up",
+                    "previous_run": previous_body.get("task_run"),
                     "external": current != primary, "model_calls": 0}
     if not workspace and agent_workspace is not None:
         return {"status": "UNCONFIRMED", "workspace": None, "basis": "none", "external": False,
@@ -163,11 +240,14 @@ def associate_chat(store, session, turn, text, *, primary=None, agent_workspace=
     external = bool(workspace and workspace != primary)
     body = {"status": "MATCHED" if workspace else match["status"], "basis": basis,
             "external": external, "model_calls": 0}
+    if workspace and basis == "pull_request":
+        body["repository"] = repository or json.loads(prior["body"])["repository"]
     if external:
         title = _title(store, text, workspace)
         scoped = _record(store, workspace, session, turn, title, kind="chat")
         body["task_run"] = scoped["task_run"]
-    if workspace or (prior and prior["workspace"] and prior["event"] == "chatScope"):
+    if workspace or (prior and prior["workspace"] and user_event and not _work_target(
+            store, session, turn, prior["workspace"])):
         with store.transaction():
             if workspace:
                 require(workspace in eligible_workspaces(store), "Workspace is no longer eligible")

@@ -57,7 +57,7 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual((task["state"], task["source"], task["tool_trace_count"]),
                          ("AWAITING_EVIDENCE", "workspace_activity", 2))
         self.assertFalse(task["milestones"])
-        self.assertFalse(task["task_end_detected"])
+        self.assertTrue(task["task_end_detected"])
         self.assertNotEqual(task["session"], "mixed-thread")
         for table in ("discoveries", "live_sessions"):
             row = self.store.db.execute("SELECT workspace,cwd FROM " + table + " WHERE session='mixed-thread'").fetchone()
