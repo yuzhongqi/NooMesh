@@ -24,6 +24,35 @@ NooMesh can stage a short account of a design decision or a correction. Compare 
 
 A workspace starts with host dispatch and coaching disabled. For a first session, [turn on local capture reminders](docs/episodes.md#local-capture-reminders) without selecting a provider. The dashboard counts pending reviews separately from published work and shows whether offline consolidation, a host and background dispatch are enabled. Configuring a Dream host authorizes that provider to receive eligible excerpts. Always check the provider and account before enabling unattended execution. Host drafts and ratings do not count as evidence. Ordinary use, local checks and existing Ollama settings continue to work without configuring a cloud host.
 
+## How Dream works
+
+Dream checks the knowledge in one workspace and surfaces patterns worth reviewing. **You decide which experiences become reusable Memos and which explanations to keep.**
+
+```mermaid
+flowchart TD
+    work["A decision, correction or check"] --> draft["Capture a local episode draft"]
+    draft --> review{"Reader decision"}
+    draft -->|Same module and mechanism| compare["Dream compares distinct tasks<br/>and flags a possible pattern"]
+    compare -->|Review the evidence| review
+    review -->|Edit| draft
+    review -->|Ignore| closed["Keep it out of recall"]
+    review -->|Confirm sources and publish| memo["Reusable Memo with source anchors"]
+
+    draft -.->|Eligible and authorized| host["Codex or Copilot drafts a lesson"]
+    host --> gate{"Reader approves and<br/>cited Memos are current?"}
+    memo -.->|Check cited versions| gate
+    gate -->|Yes| study["What We Learned<br/>Study, ask and practice"]
+    gate -->|No| hold["Leave pending or discard"]
+
+    memo --> check["Check source and scope<br/>before reuse in a new task"]
+    check -->|Applicable| use["Guide the next agent<br/>Optional strategy trial"]
+    check -->|Needs correction| pause["Pause reuse for review"]
+```
+
+The **offline pass** checks source anchors, reports recurring patterns and can repair topic links without a model. A pattern is a lead for the reader to investigate. The dashed links show optional host teaching. You can review Memos and practice with local prompts even when no provider is configured.
+
+[See when Dream runs](docs/host-dream.md#when-dream-runs) · [Follow a teaching job](docs/host-dream.md#how-a-job-reaches-review) · [Try the offline learning page](docs/what-we-learned.md#try-the-offline-page)
+
 ## What We Learned
 
 Open the new **What We Learned** home from the macOS menu bar or Windows tray. See today's lessons, compare the last seven days by topic, inspect the evidence and practice with a follow-up question. The offline page also works on Linux. [Try the synthetic walkthrough](docs/what-we-learned.md#try-the-offline-page) without changing your personal history.
@@ -54,8 +83,7 @@ Local teaching prompts work immediately. Ask your [current agent](docs/what-we-l
   - Automatically identifies project stacks (`Python`, `TypeScript`, `Node.js`, `Go`, `Rust`, `Swift`, `JVM`, `.NET`, `C/C++`, `Android`, `iOS`, or generic) and dynamically lights up real Git repositories you actively work on—triggering on file edits (`postToolUse`) or multi-turn sessions (`>= 2` turns) while filtering out temporary, cache, download, and already-covered monorepo paths.
   - Manage workspaces directly inside the macOS Menu Bar or Windows System Tray HUD: drag-and-drop any repository folder to add immediately, or remove unwanted workspaces with two-step inline confirmation (`llr menubar-workspace-remove`, which cleans its runtime records without touching source files on disk and prevents automatic re-addition unless manually re-added later).
 - **Offline consolidation and optional teaching**
-  - Audits symbol-anchor drift, repairs sharded `L1` theme links with optimistic CAS and bloat warnings, and surfaces sanitized `fail -> pass` debugging turnarounds—running with zero LLM calls via CLI, MCP (`local_learning_dream`), or automatically before the Host's 10-minute idle shutdown (`--auto-dream-source`).
-  - After consolidation, idle Dream can prepare a separate, source-linked lesson with a locally installed model. This requires explicit per-workspace configuration and stays disabled by default.
+  - [Dream](#how-dream-works) reports anchor drift, broken theme links and recurring patterns. The offline pass and optional teaching step have [separate triggers and permissions](docs/host-dream.md#when-dream-runs).
   - Supports optional, pre-approved **workspace-scoped Dream collectors** (`llr dream-collector-register`, stored privately in `~/.local-learning-runtime/dream-collectors.json` outside Git): a workspace can attach its own zero-model external evidence collector during `APPLIED` dream passes while leaving unrelated workspaces and the core engine completely generic.
 - **Native Desktop HUD — macOS Menu Bar & Windows 10/11 System Tray (`llr menubar-*`)**
   - **macOS**: Standalone zero-Dock-icon AppKit + SwiftUI floating glass panel (`NSGlassEffectView` on macOS 26+ with `NSVisualEffectView` fallback), self-compiled via `xcrun swiftc` with `LaunchAgents` login auto-start.
@@ -198,7 +226,7 @@ flowchart TD
         DISC["Active Repo Auto-Discovery & Alias Resolution<br/>(Repo Boundary + Stack Detection + Ignore List)"]
         GATE["4-Layer Context, Salience & Rulepack Gates<br/>(L0 <=1KB -> L1 Themes -> L2 Ranked -> L3 Full + Diff Audit)"]
         PRQ["Deterministic P/R/Q Engine<br/>(Zero-Model Preconditions / Steps / Postconditions)"]
-        DRM["Offline Dream-Pass Worker<br/>(Symbol Drift Audit + Theme Repair on Idle)"]
+        DRM["Dream worker<br/>Offline checks and optional teaching handoff"]
     end
 
     subgraph Storage["Private Verifiable Store (Outside Git)"]
@@ -219,6 +247,7 @@ flowchart TD
     SOCK --> DISC --> GATE
     GATE -->|Exact Verified Contract| PRQ
     SOCK --> DRM
+    DRM <--> DB
     GATE <--> DB
     PRQ <--> DB
     DB <--> BLOB
