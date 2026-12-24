@@ -32,6 +32,16 @@ def _growth_tool(name, description, fields):
 
 
 TOOLS = [
+    {"name": "local_chat_activity",
+     "description": "Classify one project discussion in any chat, including planning or design without files. "
+                    "Give a short topic, session and stable turn ID. Only supply workspace when confident from "
+                    "context and the project is already registered. Avoid pasted messages or personal data.",
+     "inputSchema": {"type": "object", "properties": {
+         "session": _TEXT, "turn": _TEXT, "title": _TEXT, "workspace": _TEXT},
+         "required": ["session", "turn", "title"], "additionalProperties": False}},
+    {"name": "local_chat_workspaces", "description": "Read current and previous project topics for this chat.",
+     "inputSchema": {"type": "object", "properties": {"session": _TEXT},
+                     "required": ["session"], "additionalProperties": False}},
     {"name": "local_work_activity",
      "description": "Record a task in the authorized workspace owning the absolute path you actually used. "
                     "Use when the chat starts elsewhere. Give a stable session and turn ID and a short title "
@@ -218,8 +228,10 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
     method = message.get("method")
     if method == "initialize":
         return {"protocolVersion": message.get("params", {}).get("protocolVersion", "2024-11-05"),
-                "instructions": "When working outside the chat directory, use local_work_activity once per "
-                                "project and turn with the actual work path and a project-specific title.",
+                "instructions": "In any conversation, use local_chat_activity when a discussion belongs to "
+                                "a registered project, including planning without files. Reassess when topics "
+                                "change. Use local_work_activity for actual work outside the chat directory. "
+                                "Use the same session and turn IDs for both.",
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "local-learning-runtime", "version": __version__}}
     if method == "ping":
@@ -229,7 +241,14 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
     if method == "tools/call":
         params = message["params"]
         args = params.get("arguments", {})
-        if params["name"] == "local_work_activity":
+        if params["name"] == "local_chat_activity":
+            from .chat_scope import associate_chat
+            result = associate_chat(store, args["session"], args["turn"], args["title"],
+                                    agent_workspace=args.get("workspace"))
+        elif params["name"] == "local_chat_workspaces":
+            from .chat_scope import chat_workspaces
+            result = chat_workspaces(store, args["session"])
+        elif params["name"] == "local_work_activity":
             from .activity import work_activity
             result = work_activity(store, args["path"], args["session"], args["turn"], args["title"])
         elif params["name"] == "local_episode_capture":

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
 
 from .activity import has_external_work, route_tool
+from .chat_scope import associate_chat, chat_turn
 from .core import Store, RuntimeErrorBase, canonical, digest, now, require
 from .discovery import (_git_toplevel, discover, federated_workspaces, infer_platform,
                         infer_repo_platform, observe_active_repo, suggest_workspace_id)
@@ -383,8 +384,11 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
     session = (payload.get("sessionId") or payload.get("session_id")
                or payload.get("thread-id") or payload.get("thread_id"))
     cwd = payload.get("cwd")
-    require(isinstance(session, str) and isinstance(cwd, str),
-            "Client did not supply stable session ID/cwd; event not recorded")
+    require(isinstance(session, str), "Client did not supply a stable session ID")
+    chat_event = event in ("userPromptSubmitted", "notify")
+    if chat_event and (not isinstance(cwd, str) or not cwd.strip() or not Path(cwd).expanduser().is_dir()):
+        cwd = ""  # A text-only chat must never inherit the Host process directory.
+    require(isinstance(cwd, str), "Client did not supply a working directory")
     if event == "preCompact":
         new_epoch, _, _ = _session_epoch(store, session, bump_epoch=True)
         _record_receipt(store, client, session, event, None, payload, False,
@@ -399,6 +403,10 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
                 prompt = last_msg
             elif isinstance(last_msg, dict) and last_msg.get("role", "user") == "user":
                 prompt = last_msg.get("content") or last_msg.get("text")
+                if isinstance(prompt, list):
+                    prompt = " ".join(item["text"] for item in prompt if isinstance(item, dict)
+                                      and item.get("type") in ("text", "input_text")
+                                      and isinstance(item.get("text"), str))
     if event == "subagentStart" and not prompt:
         agent_parts = [
             str(payload.get(k) or "")
@@ -415,12 +423,10 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
     prompt_text = prompt[:2000] if isinstance(prompt, str) else ""
     turn = _codex_turn(session, payload) if client in ("codex", "codex-hooks") else None
     notify = client == "codex" and event == "notify"
-    if event in ("sessionStart", "userPromptSubmitted", "postToolUse", "agentStop", "notify") and not notify:
+    if event in ("sessionStart", "postToolUse", "agentStop"):
         register_live_session(
             store, session, client=client, cwd=cwd,
-            title=prompt_text if event == "userPromptSubmitted" else "",
             state="idle" if event in ("sessionStart", "agentStop") else "active",
-            touch_activity=(event == "userPromptSubmitted"),
         )
     if event == "userPromptSubmitted" and client in ("codex", "codex-hooks"):
         set_codex_remote_turn(store, session, False)
@@ -452,12 +458,39 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
             prompt_text.strip() and event in ("sessionStart", "subagentStart", "userPromptSubmitted")
         ) else None)
     )
-    found = discover(store, Path(cwd), session, inferred)
-    if found["status"] != "DISCOVERED" and sticky_plat is not None and not notify:
+    found = (discover(store, Path(cwd), session, inferred) if cwd else
+             {"workspace": None, "status": "UNKNOWN_WORKSPACE"})
+    if cwd and found["status"] != "DISCOVERED" and sticky_plat is not None and not notify:
         # Active sessions keep their bound target workspace across cross-platform porting prompts,
         # short follow-ups ("1，2都改"), subagents, and tool/stop events.
         if event != "sessionStart" and (inferred is None or port_info["is_porting"]):
             found = discover(store, Path(cwd), session, sticky_plat)
+    if (chat_event and isinstance(prompt, str) and prompt.strip()
+            and not prompt.lstrip().startswith("<system_notification>")):
+        topic_turn = chat_turn(session, payload, prompt)
+        if topic_turn:
+            topic = associate_chat(store, session, topic_turn, prompt, primary=found.get("workspace"))
+            if topic["external"] or topic["status"] == "AMBIGUOUS":
+                # Content affects just this turn. Never execute, publish or rebind the launcher by topic.
+                if not topic.get("replay"):
+                    register_live_session(store, session, client=client, cwd=cwd, touch_activity=True,
+                                          state="idle" if notify else "active")
+                _record_receipt(store, client, session, event, None, payload, False,
+                                "chat_topic" if topic["external"] else "ambiguous_topic")
+                if event == "userPromptSubmitted" and topic["external"]:
+                    extra = {"additionalContext": canonical({"schema": "llr.chat_scope.v1",
+                             "workspace": topic["workspace"], "basis": topic["basis"],
+                             "notice": "Topic for this turn only. Keep file operations scoped to actual paths."})}
+                    if client == "codex-hooks":
+                        return {"hookSpecificOutput": dict(extra, hookEventName="UserPromptSubmit")}
+                    return extra
+                return {}
+    if not cwd:
+        _record_receipt(store, client, session, event, None, payload, False, "no_chat_target")
+        return {}
+    if event == "userPromptSubmitted":
+        register_live_session(store, session, client=client, cwd=cwd, title=prompt_text,
+                              state="active", touch_activity=True)
     if event == "postToolUse":
         activity = route_tool(store, Path(cwd), session, payload, found.get("workspace"))
         if activity is not None:

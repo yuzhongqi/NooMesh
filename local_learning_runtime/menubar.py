@@ -646,6 +646,8 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
     # Live open sessions: filter heartbeat freshness BEFORE sorting/limiting, and sort deterministically
     # by active state -> last real interaction (updated_at) -> session ID (never by jittery heartbeat_at!).
     ide_titles = _ide_session_titles([r["session"] for r in live_rows])
+    from .chat_scope import active_topics
+    topics = active_topics(store, live_ids)
 
     sessions_out: List[Dict[str, Any]] = []
     seen_sessions = set()
@@ -678,12 +680,18 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
         if row["workspace"]:
             knowledge_used.extend(_recalled_session_knowledge(
                 store, sid, row["workspace"], clock, userbot_views))
+        topic, topic_title = topics.get(sid, (None, None))
+        display = topic_title or title
+        if topic and topic != row["workspace"]:
+            display = f"[{topic}] {display}"
         sessions_out.append({
             "session": sid,
             "session_short": "#" + sid[:8],
             "client": client_label,
             "workspace": ws_label,
-            "title": title,
+            "directory_workspace": row["workspace"],
+            "chat_workspace": topic,
+            "title": display,
             "state": "active" if row["state"] == "active" else "idle",
             "last_query": session_queries.get(sid, ""),
             "knowledge_used": knowledge_used,

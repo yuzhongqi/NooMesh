@@ -15,13 +15,28 @@ The status report separates recorded tasks, the number of those added as notes, 
 
 If the task count is zero, check the directory the client sends with each event. Open the registered checkout or a linked Git worktree. NooMesh checks both Git pointers against the registered primary repository. Direct workspace registrations and aliases have priority. Validators and locally routed solutions still require the registered checkout. A Codex completion notification with a stable turn ID and a user prompt can fill in a missing prompt event in an unambiguous workspace. Redelivery reuses the same task. The task awaits evidence.
 
+### Classify a chat by topic
+
+NooMesh checks each user prompt or Codex completion notification against the current set of authorized local workspaces. A design conversation can belong to a project even if the chat has no directory and the agent has opened no files. Project IDs, distinct project and repository names, named themes, aliases and distinctive source symbols in active Memos provide matching signals. No project is built into the matcher.
+
+A unique match associates that turn with the project. A short follow-up such as “continue” can use the last clear topic in the same conversation for 30 minutes. A different subject ends that continuity. An ambiguous comparison leaves the turn unclassified. Earlier associations stay visible in the chat history while their projects remain authorized. The session card identifies a topic that differs from the directory. The original checkout still controls file operations and validators.
+
+An active agent can recognize a topic from context even when no name appears in the latest message. It can provide a short title through `local_chat_activity` and include the known workspace ID when confident. An unauthorized ID or conflicting project is rejected. Use `local_chat_workspaces` to read this conversation’s current and earlier projects. The equivalent CLI commands are available for clients without MCP.
+
+```sh
+llr chat-activity --session chat-123 --turn turn-6 --title "Discuss the Beacon release plan"
+llr chat-workspaces --session chat-123
+```
+
+The local matcher uses no model. It processes bounded user text from connected clients and never scans historical chat files. A matched discussion outside the active checkout saves a short, sanitized task title and the match basis. It cannot authorize execution, publish a lesson or attest success. Supplying the same session and turn ID for tool activity reuses the project’s record.
+
 ### Work across projects in one chat
 
 A terminal can start in project A while a tool works in project B. NooMesh uses the tool’s declared working directory, file arguments or patch headers to identify B. A verified linked worktree can resolve to its primary checkout. Existing porting checks still apply to related modules in the same repository.
 
 When the target resolves to one authorized project, NooMesh records a separate activity for that project and turn. A single tool call spanning several projects is skipped. Separate calls to different projects can create independent activities in the same turn. The launcher keeps its original directory. This creates no workspace alias or session-wide preference.
 
-The activity keeps a short action title, tool type and result category. Commands, output, full paths and prompts from A stay out of B’s record. Tool success alone leaves the activity awaiting evidence. NooMesh never chooses a project by searching a conversation for its name.
+The activity keeps a short action title, tool type and result category. Commands, output, full paths and prompts from A stay out of B’s record. Tool success alone leaves the activity awaiting evidence. Tool attribution uses structured paths independently of chat topic matching.
 
 Completion-only clients may supply no tool locations. In that case the agent can call `local_work_activity` or the equivalent CLI with a path it actually used. Use a stable turn ID and a short title describing this project’s work. The agent can use the returned session ID for scoped recall. Repeating the same session and turn for a project reuses its record and can replace a generic tool title.
 

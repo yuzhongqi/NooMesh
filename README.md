@@ -357,7 +357,7 @@ flowchart TD
 
 ### Everyday CLI Commands
 
-If a new workspace has no tasks, [check client capture and preview local Git activity](docs/episodes.md#check-an-empty-task-history).
+[Chat topics](docs/episodes.md#classify-a-chat-by-topic) can follow different projects in a single conversation, even without file operations. If a new workspace has no tasks, [check client capture and preview local Git activity](docs/episodes.md#check-an-empty-task-history).
 
 ```sh
 # Workspace & client lifecycle (vscode-copilot / copilot for VS Code Copilot & Copilot CLI)
@@ -385,6 +385,7 @@ llr memo-propose /private/path/memo.json --expected-version 0 --approve
 llr learning-digest --workspace <workspace> --days 7
 llr dream-status --workspace <workspace>
 llr task-status --workspace <workspace>
+llr chat-workspaces --session <session_id>
 llr work-activity --path <actual_work_path> --session <session_id> --turn <turn_id> --title "<project task>"
 llr git-history preview --workspace <workspace>
 llr capture-hints enable --workspace <workspace> --approve
@@ -437,6 +438,8 @@ llr teams-network --auto-pause-private-ip --approve  # Restore default private-I
 | `local_experience_context` | Progressive `L0 / L1 / L2 / L3` memory packets with pinned knowledge revisions and byte-bounded pagination. |
 | `local_experience_route` | Deterministic check whether an approved `P/R/Q` contract covers the exact request and parameter enum. |
 | `local_experience_execute` | Execute a verified `P/R/Q` contract locally (`model_calls = 0`) with full pre/postcondition proof recording. |
+| `local_chat_activity` | Associate a project discussion by topic without a working directory. |
+| `local_chat_workspaces` | Read the current and earlier project associations for a conversation. |
 | `local_work_activity` | [Associate work with its actual project](docs/episodes.md#work-across-projects-in-one-chat) using a local path. |
 | `local_episode_capture` | Stage a private task summary for review in one authorized workspace. |
 | `local_dream_claim` / `local_dream_submit` | Claim one minimized brief on the authorized host and return a proposed explanation. |

@@ -7,8 +7,8 @@ import sys
 from .core import MAX_PACKET_BYTES, RuntimeErrorBase, canonical, identifier, require
 from .history import DEFAULT_LIMIT, git_history, record_task
 
-COMMANDS = ("work-activity", "task-note", "git-history", "dream-status", "capture-hints", "episode", "dream-host",
-            "dream-job", "study", "strategy", "learning-action", "growth-report")
+COMMANDS = ("chat-activity", "chat-workspaces", "work-activity", "task-note", "git-history",
+            "dream-status", "capture-hints", "episode", "dream-host", "dream-job", "study", "strategy", "learning-action", "growth-report")
 
 
 def add_commands(commands):
@@ -20,6 +20,12 @@ def add_commands(commands):
             p.add_argument("action", choices=actions)
         return p
 
+    topics = commands.add_parser("chat-workspaces", help="Show this chat's active and earlier topics")
+    topics.add_argument("--session", required=True)
+    chat = commands.add_parser("chat-activity", help="Associate a project topic without a file path")
+    for field in ("session", "turn", "title"):
+        chat.add_argument("--" + field, required=True)
+    chat.add_argument("--workspace")
     activity = commands.add_parser("work-activity", help="Record work in the checkout that owns the supplied path")
     for field in ("path", "session", "turn", "title"):
         activity.add_argument("--" + field, required=True)
@@ -255,6 +261,12 @@ def _strategy(store, args):
 
 
 def dispatch(store, args, read_json):
+    if args.command == "chat-workspaces":
+        from .chat_scope import chat_workspaces
+        return chat_workspaces(store, args.session)
+    if args.command == "chat-activity":
+        from .chat_scope import associate_chat
+        return associate_chat(store, args.session, args.turn, args.title, agent_workspace=args.workspace)
     if args.command == "work-activity":
         from .activity import work_activity
         return work_activity(store, args.path, args.session, args.turn, args.title)

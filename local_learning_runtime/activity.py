@@ -70,8 +70,7 @@ def _record(store, workspace, session, turn, title, *, kind=None, trace=None):
             previous = store.db.execute("SELECT title FROM task_runs WHERE id=?", (run,)).fetchone()[0]
             if previous in _ACTIONS.values():
                 store.db.execute("UPDATE task_runs SET title=? WHERE id=?", (title, run))
-            else:
-                require(previous == title, "This turn already has a different activity title")
+            # Keep an existing discussion title when tools subsequently confirm its location.
     if trace:
         record_tool_trace(store, workspace, run, *trace)
     return {"status": "RECORDED" if added else "EXISTING", "workspace": workspace,
