@@ -61,7 +61,7 @@ To retain an explanation, review the proposed JSON first. Use the exact workspac
 llr learning-save "$HOME/reviewed-explanation.json" --workspace example/generic --approve
 ```
 
-A new save replaces the reviewed explanation for that period. A matching reviewed explanation takes precedence over automated suggestions. A source change makes the old explanation ineligible. Saving an explanation never publishes a Memo, changes a claim, confers evidence or trains a model.
+Each save creates a source-bound [history entry](study.md). Matching reviewed explanations take precedence over automated suggestions. A source change makes the old explanation ineligible. Saving an explanation never publishes a Memo, changes a claim, confers evidence or trains a model.
 
 ## Optional local model for Dream
 
@@ -73,7 +73,7 @@ llr learning-generate --workspace example/generic --days 7 --approve
 llr learning-model --workspace example/generic --disable --approve
 ```
 
-- Configuration applies to one workspace. If idle Auto-Dream is enabled for that workspace, generation can run during the existing idle pass, with at most one automatic attempt per local date. It uses the week when fewer than two eligible records are available today. There is no separate always-on scheduler or external notification. The header and local prompts refresh independently when you work.
+- Configuration applies to one workspace. An explicitly selected [Codex or Copilot host](host-dream.md) takes precedence over automatic local inference. If idle Auto-Dream is enabled for that workspace, generation can run during the existing idle pass, with at most one automatic attempt per local date. It uses the week when fewer than two eligible records are available today. There is no separate always-on scheduler or external notification. The header and local prompts refresh independently when you work.
 - A manual generation also requires approval. The ordinary `dream-pass` command, read-only MCP tools, page rendering and HUD polling do not initiate model work.
 - The adapter checks local model metadata on `127.0.0.1` before sending up to eight short records to the chat endpoint. It excludes IDs, paths, raw traces and verification fields. Authored summaries can still be sensitive. Use a trusted local server and review what you record.
 - One request budget covers metadata and generation for 30 seconds. Failed preflight, timeouts, invalid references, truncated responses or rejected prose leave the offline view available. The receipt distinguishes an attempted generation from a successful response. Unchanged inputs can reuse a cached explanation. Changing or disabling the model clears that model's local cache. The existing reader-approved teaching notes remain separate.
