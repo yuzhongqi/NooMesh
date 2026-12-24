@@ -61,6 +61,16 @@ class ChatMatchTests(unittest.TestCase):
         forget_workspace(self.store, ws, True, delete_workspace_row=True)
         self.assertFalse(eligible_workspaces(self.store))
 
+    def test_large_registry_does_not_disable_folder_matching(self):
+        with self.store.transaction():
+            self.store.db.executemany("INSERT INTO workspaces VALUES (?,?,?)",
+                [(f"folder-{i}/generic", str(self.root / str(i)), "generic") for i in range(260)])
+        ws = "ridgewatch/android"
+        self.add(ws, "FieldDesk")
+        for text in ("Ridge Watch on Android", "RidgeWatch", "Field Desk 的需求", "FieldDesk"):
+            self.assertEqual(match_chat(self.store, text)["workspace"], ws)
+        self.assertEqual(match_chat(self.store, "Android app")["status"], "NO_MATCH")
+
     def test_generic_substring_and_conflicting_projects_abstain(self):
         self.add("beacon/android", "app")
         self.add("quartz/ios", "src")

@@ -864,10 +864,12 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
             bucket = ws_item_counts.setdefault(ws_id, {"memo": 0, "claim": 0, "solution": 0})
             bucket[kind] += 1
     ws_live_counts: Dict[str, int] = {}
-    for row in live_rows:
-        hb = parsed(row["heartbeat_at"])
-        if hb and (clock - hb).total_seconds() <= 90 and row["workspace"]:
-            ws_live_counts[row["workspace"]] = ws_live_counts.get(row["workspace"], 0) + 1
+    # Use the same live sessions and freshness rules as the overview. A topic
+    # changes which folder gets the badge, never the checkout used for actions.
+    for session in sessions_out:
+        owner = session["chat_workspace"] or session["directory_workspace"]
+        if owner:
+            ws_live_counts[owner] = ws_live_counts.get(owner, 0) + 1
 
     from .discovery import detect_project_stack
     auto_discovered_set = set(policy.get("auto_discovered_workspaces") or [])

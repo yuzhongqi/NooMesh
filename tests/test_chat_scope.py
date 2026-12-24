@@ -10,7 +10,7 @@ from local_learning_runtime.clients import hook
 from local_learning_runtime.core import RuntimeErrorBase, Store
 from local_learning_runtime.learning import authorize, forget_workspace, status
 from local_learning_runtime.mcp import respond
-from local_learning_runtime.menubar import menubar_snapshot
+from local_learning_runtime.menubar import menubar_add_workspaces, menubar_remove_workspace, menubar_snapshot
 
 
 class ChatScopeTests(unittest.TestCase):
@@ -65,6 +65,54 @@ class ChatScopeTests(unittest.TestCase):
         self.notify("five", "继续")
         self.assertIsNone(self.scopes()["current"])
         self.assertEqual(len(self.tasks(self.b)), 1)
+
+    def badges(self):
+        with patch("local_learning_runtime.menubar._ide_session_titles", return_value={}):
+            snap = menubar_snapshot(self.store)
+        return {item["id"]: item["open_sessions"] for item in snap["workspaces"]}
+
+    def test_folder_list_drives_chat_topics_and_session_badges(self):
+        # These are ordinary folders added through the same action as the desktop button.
+        first = self.root / "NorthBeacon"
+        second = self.root / "RiverNotes"
+        for folder in (first, second):
+            folder.mkdir()
+        self.notify("one", "Discuss North Beacon layouts")
+        self.assertIsNone(self.scopes()["current"])
+        added = menubar_add_workspaces(self.store, [first, second], approve=True)["added"]
+        a, b = [item["workspace"] for item in added]
+        self.notify("two", "Discuss North Beacon layouts")
+        self.notify("two", "Discuss North Beacon layouts")
+        self.assertEqual(self.scopes()["current"], a)
+        self.assertEqual(self.badges(), {self.a: 0, self.b: 0, a: 1, b: 0})
+        self.notify("three", "聊一下RiverNotes的下一版")
+        self.assertEqual(self.badges(), {self.a: 0, self.b: 0, a: 0, b: 1})
+        menubar_remove_workspace(self.store, b, approve=True)
+        self.assertIsNone(self.scopes()["current"])
+        self.notify("four", "继续")
+        self.notify("five", "Discuss RiverNotes")
+        self.assertEqual(self.badges(), {self.a: 0, self.b: 0, a: 0})
+        menubar_add_workspaces(self.store, [second], approve=True)
+        self.assertEqual(self.badges()[b], 0)
+        self.notify("six", "Discuss RiverNotes")
+        self.assertEqual(self.badges()[b], 1)
+        self.assertFalse(self.store.db.execute("SELECT 1 FROM workspace_aliases").fetchone())
+        self.assertEqual(tuple(self.store.db.execute("SELECT cwd,workspace FROM live_sessions").fetchone()),
+                         (str(self.cwd), None))
+
+    def test_badge_uses_only_one_owner_and_the_same_heartbeat_as_the_session_card(self):
+        from datetime import datetime, timedelta, timezone
+        self.cwd = self.root / "cedar"
+        self.notify("one", "Discuss Lighthouse features")
+        stamp = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        with self.store.transaction():
+            self.store.db.execute("UPDATE live_sessions SET heartbeat_at=?", (stamp,))
+        self.assertEqual(self.badges(), {self.a: 0, self.b: 1})
+        self.notify("two", "Discuss Cedar design")
+        self.assertEqual(self.badges(), {self.a: 1, self.b: 0})
+        with self.store.transaction():
+            self.store.db.execute("UPDATE live_sessions SET client='copilot',heartbeat_at=?", (stamp,))
+        self.assertEqual(self.badges(), {self.a: 0, self.b: 0})
 
     def test_registered_launcher_and_chat_activity_are_separate(self):
         self.cwd = self.root / "cedar"

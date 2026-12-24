@@ -17,6 +17,10 @@ If the task count is zero, check the directory the client sends with each event.
 
 ### Classify a chat by topic
 
+The **Workspaces** list is the project catalog. Use **Add workspace** or drag in a folder, including a folder without Git. Both manually added folders and automatically discovered repositories participate once authorized and available. The next conversation turn sees changes to the list.
+
+Each folder’s session count follows the current topic of each visible session. When no topic matches, the count uses the session’s registered directory if it has one. A session counts once. Switching topics moves the count without changing directory bindings.
+
 NooMesh checks each user prompt or Codex completion notification against the current set of authorized local workspaces. A design conversation can belong to a project even if the chat has no directory and the agent has opened no files. Project IDs, distinct project and repository names, named themes, aliases and distinctive source symbols in active Memos provide matching signals. No project is built into the matcher.
 
 A unique match associates that turn with the project. A short follow-up such as “continue” can use the last clear topic in the same conversation for 30 minutes. A different subject ends that continuity. An ambiguous comparison leaves the turn unclassified. Earlier associations stay visible in the chat history while their projects remain authorized. The session card identifies a topic that differs from the directory. The original checkout still controls file operations and validators.
