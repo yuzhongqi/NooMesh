@@ -2158,6 +2158,14 @@ namespace NooMeshTray
             StackPanel left = new StackPanel { Orientation = Orientation.Horizontal };
             left.Children.Add(new Shapes.Ellipse { Width = 6, Height = 6, Fill = active ? _theme.OnlineDot : _theme.StandbyDot, Margin = new Thickness(0, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center });
             left.Children.Add(new TextBlock { Text = clientLabel + " " + JsonHelpers.Str(sess, "session_short", ""), FontSize = 10.5, FontWeight = FontWeights.SemiBold, Foreground = _theme.SecondaryText });
+            string linkedWorkspace = JsonHelpers.Str(sess, "display_workspace", "");
+            string association = JsonHelpers.Str(sess, "association_detail", "");
+            if (!string.IsNullOrEmpty(linkedWorkspace))
+            {
+                left.Children.Add(new TextBlock { Text = linkedWorkspace, ToolTip = linkedWorkspace,
+                    MaxWidth = 150, TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 10.5,
+                    Foreground = _theme.SecondaryText, Margin = new Thickness(6, 0, 0, 0) });
+            }
             header.Children.Add(left);
             sp.Children.Add(header);
 
@@ -2171,11 +2179,17 @@ namespace NooMeshTray
                 Margin = new Thickness(0, 0, 0, 6)
             });
 
+            if (!string.IsNullOrEmpty(association))
+            {
+                sp.Children.Add(new TextBlock { Text = association, ToolTip = association,
+                    FontSize = 10.5, Foreground = _theme.SecondaryText, TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 0, 0, 4) });
+            }
             string fallbackWs = JsonHelpers.Str(sess, "workspace", "");
             List<Dictionary<string, object>> used = JsonHelpers.DictList(sess, "knowledge_used");
             if (used.Count == 0)
             {
-                sp.Children.Add(new TextBlock { Text = "本会话暂无历史经验命中记录", FontSize = 10.5, Foreground = _theme.TertiaryText });
+                sp.Children.Add(new TextBlock { Text = string.IsNullOrEmpty(association) ? "本会话暂无历史经验命中记录" : "已关联工作区 · 暂未命中历史经验", FontSize = 10.5, Foreground = _theme.TertiaryText });
             }
             else
             {

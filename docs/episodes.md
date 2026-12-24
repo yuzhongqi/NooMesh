@@ -23,7 +23,7 @@ When a supported tool creates a pull request, NooMesh checks the structured succ
 
 If the client does not deliver tool events, the active agent can pass the actual URL returned by creation to `local_chat_pull_request`. The local check verifies the repository and scope. The reporting client supplies the creation evidence. NooMesh does not query the hosting service. A URL in chat, a suggested workspace or similar words alone cannot link a PR.
 
-`local_chat_workspaces` returns the links for the current conversation. The active session badge follows the project while the working directory remains unchanged. Each visible session counts once. Removing a workspace removes its associations.
+`local_chat_workspaces` returns the links for the current conversation. The session card shows the active topic first. A neutral message ends topic-based recall, but the card still shows confirmed PR and work links. If there is one linked workspace, it gets the session badge. When several remain and no topic is active, the card lists the associations without choosing one for recall. The launcher directory stays unchanged. Removing a workspace clears its associations.
 
 ```sh
 llr chat-pr --session "$SESSION_ID" --url "$CREATED_PR_URL" --path "$CHANGED_FILE"

@@ -120,9 +120,9 @@ def _clean_task_title(raw_title: str) -> str:
     if text.startswith("<system_notification>"):
         return ""
     # Unwrap Codex attachment preamble to extract the user's actual request
-    marker = "## My request for Codex:"
-    if marker in text:
-        text = text.split(marker, 1)[1].strip()
+    marker = re.search(r"(?m)^## My request(?: for Codex)?:", text)
+    if marker:
+        text = text[marker.end():].strip()
     elif text.startswith("# Files mentioned by the user"):
         lines_after = [
             ln for ln in text.splitlines()[1:]
@@ -646,8 +646,9 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
     # Live open sessions: filter heartbeat freshness BEFORE sorting/limiting, and sort deterministically
     # by active state -> last real interaction (updated_at) -> session ID (never by jittery heartbeat_at!).
     ide_titles = _ide_session_titles([r["session"] for r in live_rows])
-    from .chat_scope import active_topics
+    from .chat_scope import active_topics, session_links
     topics = active_topics(store, live_ids)
+    links = session_links(store, live_ids)
 
     sessions_out: List[Dict[str, Any]] = []
     seen_sessions = set()
@@ -662,8 +663,27 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
         curated_display = str(row["display_title"] or "").strip() if "display_title" in row.keys() else ""
         raw_live_title = _clean_task_title(row["title"])
         ide_topic = ide_titles.get(sid, "")
+        topic, topic_title = topics.get(sid, (None, None))
+        projects = links.get(sid, {})
+        single = next(iter(projects)) if len(projects) == 1 else None
+        display_ws = topic or single
+        detail = None
+        if len(projects) > 1:
+            detail = "已关联 · " + "、".join(list(projects)[:3])
+            if len(projects) > 3:
+                detail += f" 等 {len(projects)} 个工作区"
+        elif single and (not topic or single == topic):
+            prs = projects[single]["prs"]
+            detail = (f"已关联 {len(prs)} 个 PR · 最近关联 #{prs[0]}" if prs else "已关联 · 实际工作路径")
+        elif topic:
+            detail = "已识别当前工作区"
+        previous = projects.get(display_ws, {}).get("title")
         if curated_display:
             title = curated_display
+        elif topic_title:
+            title = topic_title
+        elif previous and _is_context_free_followup(raw_live_title):
+            title = previous
         elif _is_context_free_followup(raw_live_title) and ide_topic:
             title = ide_topic
         else:
@@ -680,15 +700,18 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
         if row["workspace"]:
             knowledge_used.extend(_recalled_session_knowledge(
                 store, sid, row["workspace"], clock, userbot_views))
-        topic, topic_title = topics.get(sid, (None, None))
-        display = topic_title or title
-        if topic and topic != row["workspace"]:
+        # Keep the original workspace for knowledge actions and the launcher path for diagnostics.
+        display = title
+        if topic and topic != row["workspace"] and not projects and not curated_display:
             display = f"[{topic}] {display}"
         sessions_out.append({
             "session": sid,
             "session_short": "#" + sid[:8],
             "client": client_label,
             "workspace": ws_label,
+            "display_workspace": display_ws or (f"{len(projects)} 个关联工作区" if projects else None),
+            "linked_workspaces": list(projects),
+            "association_detail": detail,
             "directory_workspace": row["workspace"],
             "chat_workspace": topic,
             "title": display,
@@ -867,7 +890,8 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
     # Use the same live sessions and freshness rules as the overview. A topic
     # changes which folder gets the badge, never the checkout used for actions.
     for session in sessions_out:
-        owner = session["chat_workspace"] or session["directory_workspace"]
+        linked = session["linked_workspaces"]
+        owner = session["chat_workspace"] or (linked[0] if len(linked) == 1 else session["directory_workspace"])
         if owner:
             ws_live_counts[owner] = ws_live_counts.get(owner, 0) + 1
 

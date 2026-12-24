@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from local_learning_runtime.chat_scope import chat_workspaces
 from local_learning_runtime.cli import dispatch, parser
@@ -12,6 +13,8 @@ from local_learning_runtime.clients import hook
 from local_learning_runtime.core import Store
 from local_learning_runtime.learning import authorize, forget_workspace
 from local_learning_runtime.mcp import respond
+from local_learning_runtime.menubar import menubar_snapshot
+from local_learning_runtime.inbox import register_live_session
 
 
 class PullRequestAssociationTests(unittest.TestCase):
@@ -48,6 +51,60 @@ class PullRequestAssociationTests(unittest.TestCase):
         msg = {"method": "tools/call", "params": {"name": "local_chat_pull_request",
                "arguments": dict(session=self.session, url=self.url, **args)}}
         return json.loads(respond(self.store, msg)["content"][0]["text"])
+
+    def card(self):
+        with patch("local_learning_runtime.menubar._ide_session_titles", return_value={self.session: "Old IDE title"}):
+            snapshot = menubar_snapshot(self.store)
+        counts = {item["id"]: item["open_sessions"] for item in snapshot["workspaces"]}
+        return next(row for row in snapshot["live_sessions"] if row["session"] == self.session), counts
+
+    def test_neutral_notification_does_not_hide_a_verified_session_link(self):
+        self.cli(self.url)
+        self.cli(self.url.replace("/27", "/28"))
+        self.cli(self.url.replace("/27", "/28"))
+        args = ["chat-activity", "--session", self.session, "--turn", "manual-turn",
+                "--title", "Verify PR #28 replay handling"]
+        dispatch(self.store, parser().parse_args(args))
+        hook(self.store, "codex", "notify", {"cwd": str(self.launcher), "thread-id": self.session,
+             "turn-id": "client-turn", "input-messages": ["你可以在当前会话测试一下"]})
+        self.assertIsNone(chat_workspaces(self.store, self.session)["current"])
+        before = self.store.db.total_changes
+        row, counts = self.card()
+        self.assertEqual(self.store.db.total_changes, before)
+        self.assertIsNone(row["directory_workspace"])
+        self.assertIsNone(row["chat_workspace"])
+        self.assertNotEqual(row["workspace"], self.workspace)
+        self.assertEqual(row["display_workspace"], self.workspace)
+        self.assertEqual(row["linked_workspaces"], [self.workspace])
+        self.assertIn("2 个 PR", row["association_detail"])
+        self.assertIn("#28", row["association_detail"])
+        self.assertEqual(row["title"], "Verify PR #28 replay handling")
+        self.assertEqual(counts[self.workspace], 1)
+        self.assertFalse(row["knowledge_used"])
+        register_live_session(self.store, self.session, "codex", str(self.launcher),
+                              "# Files mentioned by the user:\n- image.png\n## My request:\nReview a different task")
+        self.assertEqual(self.card()[0]["title"], "Review a different task")
+        register_live_session(self.store, self.session, "codex", str(self.launcher), display_title="Chosen by reader")
+        self.assertEqual(self.card()[0]["title"], "Chosen by reader")
+        forget_workspace(self.store, self.workspace, True, delete_workspace_row=True)
+        row, _ = self.card()
+        self.assertFalse(row["linked_workspaces"])
+        self.assertIsNone(row["display_workspace"])
+        self.assertIsNone(row["association_detail"])
+
+    def test_multiple_linked_folders_do_not_create_a_routing_choice(self):
+        self.cli(self.url)
+        other = self.project.parent / "other"
+        self.checkout(other, "second/generic")
+        self.cli(self.url.replace("/27", "/30"), "--path", str(other))
+        hook(self.store, "codex", "notify", {"thread-id": self.session, "turn-id": "neutral",
+             "cwd": str(self.launcher), "input-messages": ["Unrelated conversation"]})
+        row, badges = self.card()
+        self.assertIsNone(row["chat_workspace"])
+        self.assertEqual(set(row["linked_workspaces"]), {self.workspace, "second/generic"})
+        self.assertEqual(row["display_workspace"], "2 个关联工作区")
+        self.assertFalse(any(badges.values()))
+        self.assertFalse(self.store.db.execute("SELECT 1 FROM workspace_aliases").fetchone())
 
     def test_successful_event_links_only_its_project_without_creating_a_task(self):
         event = {"cwd": str(self.launcher), "session_id": self.session, "turn_id": "work",

@@ -136,6 +136,44 @@ def active_topics(store, sessions):
     return topics
 
 
+def session_links(store, sessions):
+    """Read durable session evidence for display only. A neutral turn still stops automatic recall."""
+    if not sessions:
+        return {}
+    eligible = eligible_workspaces(store)
+    keys = {key: sid for sid in sessions for key in (sid, scope_session(sid))}
+    marks = ",".join("?" for _ in keys)
+    rows = store.db.execute("SELECT session,workspace,event,body FROM client_receipts "
+                            "WHERE session IN (" + marks + ") AND workspace IS NOT NULL "
+                            "AND event IN ('chatPullRequest','chatWork','chatScope') ORDER BY rowid DESC", tuple(keys))
+    links, task_ids = {}, {}
+    for row in rows:
+        ws = row["workspace"]
+        if ws not in eligible:
+            continue
+        sid = keys[row["session"]]
+        info = json.loads(row["body"])
+        if info.get("basis") not in _CONFIRMED:
+            continue
+        if info.get("task_run"):
+            task_ids.setdefault((sid, ws), info["task_run"])
+        # A past topic, a conversation title or a search query alone is not a durable link.
+        if row["event"] == "chatScope":
+            continue
+        entry = links.setdefault(sid, {}).setdefault(ws, {"prs": [], "title": None})
+        if row["event"] == "chatPullRequest":
+            entry["prs"].append(info["number"])
+    for sid, projects in links.items():
+        if len(projects) == 1:
+            ws = next(iter(projects))
+            run = task_ids.get((sid, ws))
+            if run:
+                row = store.db.execute("SELECT title FROM task_runs WHERE id=? AND workspace=?", (run, ws)).fetchone()
+                if row:
+                    projects[ws]["title"] = row[0]
+    return links
+
+
 def chat_workspaces(store, session):
     identifier(session, "Session")
     eligible = eligible_workspaces(store)
