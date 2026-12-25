@@ -65,6 +65,11 @@ def _finish(job, status):
         job.pop(field, None)
 
 
+def validate_model(model):
+    require(isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", model),
+            "Select one model name or auto")
+
+
 def configure(store: Store, workspace: str, host, model, approve: bool, *, background=False, profile=None):
     """The CLI user controls consent. Reconfiguration invalidates all outstanding leases."""
     require(approve is True, "Explicit workspace and host approval required")
@@ -75,11 +80,10 @@ def configure(store: Store, workspace: str, host, model, approve: bool, *, backg
     if host is not None:
         load_policy(store, workspace)
         model = model or "auto"
-        require(isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", model),
-                "Select one model name or auto")
+        validate_model(model)
         cfg = {"host": host, "model": model, "background": background}
         if background:
-            cfg["client"] = _client(store, workspace, host, profile)
+            cfg["client"] = bind_client(store, workspace, host, profile)
     with _locked(store):
         state = _load(store, workspace)
         if state["config"] != cfg:
@@ -325,7 +329,8 @@ def mark_reviewed(store: Store, workspace: str, job_id: str):
 
 
 # Refuse a shared development profile. Credentials are created and read only by the CLI.
-def _client(store, workspace, host, profile, *, pinned_binary=None):
+def bind_client(store, workspace, host, profile, *, pinned_binary=None):
+    require(host in _HOSTS, "Unsupported background host")
     require(isinstance(profile, (str, Path)) and Path(profile).is_absolute(),
             "Background mode requires a dedicated, absolute CLI profile path")
     folder = Path(profile).resolve()
@@ -381,52 +386,102 @@ def _env(cfg, directory):
     return env
 
 
-def _preflight(cfg, directory, env):
+def _preflight(cfg, directory, env, *, stop=None):
     def check(args):
+        timeout = 8 if stop is None else min(8, stop - time.monotonic())
+        require(timeout > 0, "Host preflight outside time budget")
         result = subprocess.run([cfg["client"]["binary"], *args], cwd=directory, env=env,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                timeout=8, check=True)
+                                timeout=timeout, check=True)
         return result.stdout[:64000].decode("utf-8", errors="replace")
+    options = _arguments(cfg)
+    missing = set()
     if cfg["host"] == "codex":
         features = {line.split()[0] for line in check(["features", "list"]).splitlines() if line.strip()}
-        options = _arguments(cfg)
-        require(all(options[i + 1] in features for i, arg in enumerate(options) if arg == "--disable"),
-                "Required Codex tool controls unavailable")
+        missing.update("--disable " + options[i + 1] for i, arg in enumerate(options)
+                       if arg == "--disable" and options[i + 1] not in features)
+    flags = check(["exec", "--help"] if cfg["host"] == "codex" else ["--help"])
+    available = set(re.findall(r"(?<![\w-])--[\w-]+", flags))
+    missing.update({arg.split("=")[0] for arg in options if arg.startswith("--")} - available)
+    require(not missing, "Host CLI lacks bounded execution options (" + ", ".join(sorted(missing)) + ")")
+    if cfg["host"] == "codex":
         require(re.search(r"^logged in using chatgpt\s*$", check(["login", "status"]), re.I | re.M),
                 "ChatGPT login required")
-    flags = check(["exec", "--help"] if cfg["host"] == "codex" else ["--help"])
-    require(all(arg.split("=")[0] in flags for arg in _arguments(cfg) if arg.startswith("--")),
-            "Host CLI lacks bounded execution options")
 
 
-def _invoke(store, workspace, cfg, grant, directory, env):
-    payload = canonical({"instruction": _INSTRUCTION, "sources": grant["sources"]}).encode()
+def _prepare_client(store, workspace, cfg, directory, *, stop=None):
+    client = cfg["client"]
+
+    def check_binding():
+        current = bind_client(store, workspace, cfg["host"], client["profile"], pinned_binary=client["binary"])
+        require(current == client, "Review the changed host profile or binary before enabling again")
+
+    check_binding()
+    env = _env(cfg, directory)
+    _preflight(cfg, directory, env, stop=stop)
+    check_binding()
+    return env
+
+
+def _run_cli(store, cfg, payload, directory, env, authorize, *, stop=None):
+    """Share transport only. The caller supplies its own live authorization check."""
     args = [cfg["client"]["binary"], *_arguments(cfg)]
     with tempfile.TemporaryFile(dir=directory) as source, tempfile.TemporaryFile(dir=directory) as answer:
         source.write(payload)
         source.seek(0)
         # Serialize the final authorization check with launch, never with model inference.
         with store.transaction():
-            state = _scope(store, workspace, cfg["host"])
-            job = _check(state, cfg["host"], grant["job_id"], grant["lease"])
-            require(state["config"] == cfg and _current(store, workspace, job), "Stale Dream job")
+            authorize(launch=True)
+            end = time.monotonic() + _TIMEOUT
+            if stop is not None:
+                end = min(end, stop)
+            require(time.monotonic() < end, "Host request outside time budget")
             process = subprocess.Popen(args, cwd=directory, env=env, stdin=source, stdout=answer,
                                        stderr=subprocess.DEVNULL)
-        end = time.monotonic() + _TIMEOUT
         with process:
             try:
                 while process.poll() is None:
-                    require(time.monotonic() < end and os.fstat(answer.fileno()).st_size <= 32000,
+                    authorize(launch=False)
+                    remaining = end - time.monotonic()
+                    require(remaining > 0 and os.fstat(answer.fileno()).st_size <= 32000,
                             "Host timed out or response oversized")
-                    _check(_scope(store, workspace, cfg["host"]), cfg["host"], grant["job_id"], grant["lease"])
-                    time.sleep(0.2)
+                    try:
+                        process.wait(timeout=min(0.2, remaining))
+                    except subprocess.TimeoutExpired:
+                        pass
             finally:
                 if process.poll() is None:
                     process.kill()
+        require(time.monotonic() < end, "Host timed out")
         require(process.returncode == 0 and os.fstat(answer.fileno()).st_size <= 32000,
                 "Host failed or returned oversized output")
         answer.seek(0)
-        return json.loads(answer.read(32001))
+        return answer.read(32001)
+
+
+def invoke_planner(store, workspace, cfg, packet, stop, guard, reserve):
+    """Run one repository request. A Dream configuration grants no mission authority."""
+    require(not os.environ.get("NOOMESH_DREAM_CHILD"), "Nested background invocation is disabled")
+    guard()
+    try:
+        with tempfile.TemporaryDirectory(prefix="noomesh-repo-") as directory:
+            env = _prepare_client(store, workspace, cfg, directory, stop=stop)
+            payload = canonical(packet).encode()
+            reserve()  # Persist before launch. Never replay an ambiguous call on resume.
+            return _run_cli(store, cfg, payload, directory, env, lambda *, launch: guard(), stop=stop)
+    except (OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError):
+        raise RuntimeErrorBase("Background host failed") from None
+
+
+def _invoke(store, workspace, cfg, grant, directory, env):
+    def authorize(*, launch):
+        state = _scope(store, workspace, cfg["host"])
+        job = _check(state, cfg["host"], grant["job_id"], grant["lease"])
+        if launch:
+            require(state["config"] == cfg and _current(store, workspace, job), "Stale Dream job")
+
+    payload = canonical({"instruction": _INSTRUCTION, "sources": grant["sources"]}).encode()
+    return json.loads(_run_cli(store, cfg, payload, directory, env, authorize))
 
 
 def run_background(store: Store, workspace: str):
@@ -443,13 +498,8 @@ def run_background(store: Store, workspace: str):
     grant = None
     try:
         with tempfile.TemporaryDirectory(prefix="noomesh-teach-") as directory:
-            client = _client(store, workspace, cfg["host"], cfg["client"]["profile"],
-                             pinned_binary=cfg["client"]["binary"])
-            require(client == cfg["client"], "Review the changed host profile or binary before enabling again")
-            env = _env(cfg, directory)
-            _preflight(cfg, directory, env)
-            require(_client(store, workspace, cfg["host"], client["profile"],
-                            pinned_binary=client["binary"]) == client, "Profile changed")
+            env = _prepare_client(store, workspace, cfg, directory)
+            client = cfg["client"]
             grant = _reserve(store, workspace, cfg["host"], client)
             if grant["status"] != "CLAIMED":
                 return grant

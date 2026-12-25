@@ -14,7 +14,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 MAX_EVIDENCE_BYTES = 16 * 1024 * 1024
 MAX_PACKET_BYTES = 12_000
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}\Z")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -314,6 +314,23 @@ class Store:
                 id TEXT PRIMARY KEY, mission TEXT NOT NULL REFERENCES missions(id),
                 reserved_micro INTEGER NOT NULL, actual_micro INTEGER,
                 state TEXT NOT NULL, body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS repo_files (
+                workspace TEXT NOT NULL REFERENCES workspaces(id), path TEXT NOT NULL,
+                sha256 TEXT NOT NULL, stamp TEXT NOT NULL, body TEXT NOT NULL,
+                updated_at TEXT NOT NULL, PRIMARY KEY(workspace,path));
+            CREATE TABLE IF NOT EXISTS repo_indexes (
+                workspace TEXT PRIMARY KEY REFERENCES workspaces(id), revision TEXT NOT NULL,
+                body TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS repo_findings (
+                workspace TEXT NOT NULL REFERENCES workspaces(id), id TEXT NOT NULL,
+                subject TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL,
+                created_at TEXT NOT NULL, PRIMARY KEY(workspace,id));
+            CREATE INDEX IF NOT EXISTS repo_history ON repo_findings(workspace,created_at);
+            CREATE TABLE IF NOT EXISTS repo_feedback (
+                workspace TEXT NOT NULL, finding TEXT NOT NULL, id TEXT NOT NULL,
+                kind TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL,
+                PRIMARY KEY(workspace,finding,id),
+                FOREIGN KEY(workspace,finding) REFERENCES repo_findings(workspace,id));
             CREATE TABLE IF NOT EXISTS preferences (
                 id TEXT PRIMARY KEY, workspace TEXT, version INTEGER NOT NULL,
                 kind TEXT NOT NULL, state TEXT NOT NULL, body TEXT NOT NULL);
@@ -478,7 +495,9 @@ class Store:
                     "Workspace identity already registered differently; choose a new ID")
             self.db.execute("INSERT OR IGNORE INTO workspaces VALUES (?,?,?)",
                             (workspace, str(root), platform))
-        return {"workspace": workspace, "root": str(root), "platform": platform}
+        from .learning_capabilities import names
+        return {"workspace": workspace, "root": str(root), "platform": platform,
+                "learning_capabilities": names(root)}
 
     def workspace(self, workspace: str) -> sqlite3.Row:
         row = self.db.execute("SELECT * FROM workspaces WHERE id=?", (workspace,)).fetchone()

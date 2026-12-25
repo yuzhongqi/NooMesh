@@ -678,7 +678,7 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
         elif client == "codex-hooks":
             from .growth import codex_packet_budget, prompt_hints
             # Reserve before packet() records which memories were actually recalled.
-            hints = prompt_hints(store, workspace, client)
+            hints = prompt_hints(store, workspace, client, prompt_text)
             if codex_packet_budget(dict(hints, **topic_hint)) >= 1000:
                 hints.update(topic_hint)
             context = packet(store, Path(cwd), prompt_text, session, level=2, budget=codex_packet_budget(hints))
@@ -849,7 +849,7 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
         from .growth import turn_context
         if topic_hint and client != "codex-hooks" and not port_info["is_porting"]:
             context = dict(context or {}, **topic_hint)
-        context = turn_context(store, workspace, session, client, event, context, hints=hints,
+        context = turn_context(store, workspace, session, client, event, context, hints=hints, prompt=prompt_text,
                                paths=touched_paths if event == "postToolUse" and tool_name in EDIT_TOOLS else (),
                                reviewing=event == "postToolUse" and is_git_or_pr_stage)
     codex_wait = None

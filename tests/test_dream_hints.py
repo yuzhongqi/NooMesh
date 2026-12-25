@@ -4,8 +4,9 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from local_learning_runtime import episodes, growth, host_dream, study, tutor
+from local_learning_runtime import episodes, growth, host_dream, missions, repo_learning, study, tutor
 from local_learning_runtime.clients import hook
 from local_learning_runtime.core import Store, canonical
 from local_learning_runtime.learning import authorize
@@ -17,11 +18,14 @@ class DreamHintTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.repo = Path(tmp.name) / "repo"
-        self.repo.mkdir()
-        (self.repo / "core.py").write_text("class Core: pass", encoding="utf-8")
         self.store = Store(Path(tmp.name) / "state")
         self.addCleanup(self.store.close)
+        self.setup_workspace(self.ws, Path(tmp.name) / "repo")
+
+    def setup_workspace(self, workspace, repo):
+        self.ws, self.repo = workspace, repo
+        self.repo.mkdir()
+        (self.repo / "core.py").write_text("class Core: pass", encoding="utf-8")
         self.store.register(self.ws, self.repo, "generic")
         authorize(self.store, [self.ws], True)
 
@@ -79,3 +83,47 @@ class DreamHintTests(unittest.TestCase):
         self.assertEqual(result["budget"]["utf8_bytes"], 2000)
         hints = growth.prompt_hints(self.store, self.ws, "copilot")["learning"]
         self.assertEqual(set(hints), {"workspace", "host", "capture"})
+
+    def test_long_agent_identifiers_reserve_minimum_recall_with_busy_dream(self):
+        self.setup_workspace("ws-x/" * 40, self.repo.parent / "another")
+        mission = "learn-x/" * 25
+        missions.create_mission(self.store, repo_learning.mission_spec(self.ws, mission))
+        missions.control(self.store, mission, "approve", True)
+        missions.control(self.store, mission, "start")
+        busy = {"host": "codex", "jobs": [{"status": "QUEUED"}]}
+        with patch.object(tutor, "has_pending", return_value=True), patch.object(host_dream, "status", return_value=busy):
+            packet = self.prompt("agent-ready")
+        hints = packet["learning"]
+        self.assertEqual((hints["workspace"], hints["mission"], hints["host"]), (self.ws, mission, "codex"))
+        self.assertGreaterEqual(packet["budget"]["utf8_bytes"], 1000)
+        self.assertNotIn("capture", hints)
+        self.assertIn("local_repo_claim", hints["repository"])
+        self.assertIn("local_repo_submit", hints["repository"])
+
+    def test_only_the_available_authorized_agent_job_is_prompted(self):
+        def pending(host="codex"):
+            return growth.prompt_hints(self.store, self.ws, host).get("learning", {}).get("repository")
+
+        mission = "learn-agent"
+        missions.create_mission(self.store, repo_learning.mission_spec(self.ws, mission, max_items=2))
+        missions.control(self.store, mission, "approve", True)
+        self.assertIsNone(pending())
+        missions.control(self.store, mission, "start")
+        self.assertIsNone(pending("copilot"))
+        self.assertEqual(self.prompt("agent-ready")["learning"]["mission"], mission)
+        missions.control(self.store, mission, "pause")
+        self.assertIsNone(pending())
+        missions.control(self.store, mission, "resume", True)
+        self.assertTrue(pending())
+        (self.store.home / "automation.json").unlink()
+        self.assertIsNone(pending())
+        authorize(self.store, [self.ws], True)
+        for state in ("RUNNING", "COMPLETED"):
+            self.assertTrue(pending())
+            claimed = missions.claim_repo(self.store, self.ws, "codex", mission)
+            self.assertIsNone(pending())
+            report = {"next": next(iter(claimed["packet"]["actions"])), "inference": "入口可能负责调度。",
+                      "expected": "入口会调用服务。", "falsifier": "调用被绕过。"}
+            result = missions.submit_repo(self.store, self.ws, "codex", mission, claimed["lease"], report)
+            self.assertEqual(result["status"], state)
+        self.assertIsNone(pending())

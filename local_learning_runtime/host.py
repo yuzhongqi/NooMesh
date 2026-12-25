@@ -22,6 +22,7 @@ from .platform_compat import (IS_POSIX, detached_popen_kwargs, is_lock_held,
 from . import __version__
 
 MAX_FRAME = 256_000
+REPO_AGENT_PROTOCOL = 1
 
 
 def endpoint(home: Path) -> Path:
@@ -81,7 +82,50 @@ def raw_call(home: Path, request: Dict[str, Any], timeout: float = 120) -> Dict[
     return body["result"]
 
 
-def ensure_host(home: Path) -> Dict[str, Any]:
+def _operation(method: str, payload: Dict[str, Any]) -> str:
+    if method == "command":
+        argv = payload.get("argv", [])
+        # The bridge prepends its own home, even if the CLI also supplied one.
+        index = 0
+        while index < len(argv):
+            arg = argv[index]
+            if arg == "--home":
+                index += 2
+            elif isinstance(arg, str) and arg.startswith("--home="):
+                index += 1
+            else:
+                return arg if isinstance(arg, str) else ""
+    elif method == "mcp":
+        if payload.get("method") == "tools/list":
+            return "tools/list"
+        params = payload.get("params")
+        if payload.get("method") == "tools/call" and isinstance(params, dict):
+            name = params.get("name")
+            if isinstance(name, str) and name.startswith("local_repo_"):
+                return name
+    return ""
+
+
+def _existing_host(home: Path, owner_lock: Path) -> Optional[Dict[str, Any]]:
+    deadline = time.monotonic() + 8
+    timeout = 2.0
+    while True:
+        try:
+            return raw_call(home, {"method": "health"}, timeout=timeout)
+        except OSError:
+            # A transient health timeout is not permission to unlink a live socket.
+            if not is_lock_held(owner_lock):
+                return None
+            if time.monotonic() >= deadline:
+                raise RuntimeErrorBase(
+                    "Existing Host still holds host-owner.lock but did not respond to health; "
+                    "run 'llr host-stop' to recover"
+                )
+            timeout = 1.5
+            time.sleep(0.1)
+
+
+def ensure_host(home: Path, *, repo_agent: bool = False) -> Dict[str, Any]:
     home = home.expanduser().resolve()
     require_private_location(home)
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -89,26 +133,19 @@ def ensure_host(home: Path) -> Dict[str, Any]:
     with (home / "host-start.lock").open("a+b") as lock:
         lock_file_exclusive(lock, blocking=True)
         try:
-            try:
-                return raw_call(home, {"method": "health"}, timeout=2.0)
-            except (FileNotFoundError, ConnectionRefusedError, OSError):
-                pass
-            if is_lock_held(owner_lock):
-                # Never unlink the endpoint of a live Host holding host-owner.lock;
-                # wait for either a transient stall to clear or an orderly shutdown to finish.
-                wait_deadline = time.monotonic() + 6.0
-                while time.monotonic() < wait_deadline:
-                    if not is_lock_held(owner_lock):
-                        break
-                    try:
-                        return raw_call(home, {"method": "health"}, timeout=1.5)
-                    except (FileNotFoundError, ConnectionRefusedError, OSError):
-                        time.sleep(0.1)
-                if is_lock_held(owner_lock):
-                    raise RuntimeErrorBase(
-                        "Existing Host still holds host-owner.lock but did not respond to health; "
-                        "run 'llr host-stop' to recover"
-                    )
+            health = _existing_host(home, owner_lock)
+            if health is not None:
+                if not repo_agent or health.get("repo_agent_protocol", 0) >= REPO_AGENT_PROTOCOL:
+                    return health
+                # Old hosts may have the same package version but lack the repo tools.
+                # Graceful shutdown checks active clients too. Never force an upgrade.
+                require(not health.get("mission_active"), "Wait for active learning before refreshing Host")
+                stopped = raw_call(home, {"method": "shutdown"}, timeout=5)
+                require(stopped.get("status") == "STOPPING", "Host declined protocol upgrade")
+                deadline = time.monotonic() + 5
+                while is_lock_held(owner_lock):
+                    require(time.monotonic() < deadline, "Host is still shutting down. Retry later")
+                    time.sleep(0.05)
             sock = endpoint(home)
             if sock.exists():
                 try:
@@ -130,6 +167,8 @@ def ensure_host(home: Path) -> Dict[str, Any]:
                 try:
                     health = raw_call(home, {"method": "health"}, timeout=1)
                     reap_detached_process(process)
+                    require(not repo_agent or health.get("repo_agent_protocol", 0) >= REPO_AGENT_PROTOCOL,
+                            "Started Host lacks repository learning support. Check the runtime installation")
                     return health
                 except (FileNotFoundError, ConnectionRefusedError, socket.timeout, OSError):
                     time.sleep(0.05)
@@ -141,7 +180,8 @@ def ensure_host(home: Path) -> Dict[str, Any]:
 
 
 def call(home: Path, method: str, payload: Optional[Dict[str, Any]] = None) -> Any:
-    ensure_host(home)
+    operation = _operation(method, payload or {})
+    ensure_host(home, repo_agent=operation == "tools/list" or operation.startswith(("repo-", "local_repo_")))
     return raw_call(home, {"method": method, "payload": payload or {}})
 
 
@@ -170,6 +210,8 @@ def dispatch_request(home: Path, request: Dict[str, Any]) -> Any:
                 args.reader_value = payload["reader_stdin"]
             if args.command == "relay-send" and "relay_input" in payload:
                 args.relay_payload = payload["relay_input"]
+            if args.command == "repo-submit" and "repo_input" in payload:
+                args.repo_input = payload["repo_input"]
             if args.command == "notify":
                 from .clients import codex_notify
                 return codex_notify(store, json.loads(args.payload))
@@ -231,7 +273,7 @@ class AgentServer(_BaseAgentServer):
 
     def learning_worker(self) -> None:
         from .inbox import inbox_config_path, load_inbox_config, poll_proactive_inbox
-        from .missions import tick
+        from .missions import expire_waiting, interrupt, tick
         from .notifier import evaluate_teams_network_gate
 
         db_path = self.home / "runtime.sqlite"
@@ -287,11 +329,17 @@ class AgentServer(_BaseAgentServer):
                                     poll_proactive_inbox(store)
                                 except (RuntimeErrorBase, OSError, ValueError):
                                     pass
+                    expire_waiting(store)
                     row = store.db.execute("SELECT id FROM missions WHERE state='RUNNING' "
-                                           "ORDER BY updated_at LIMIT 1").fetchone()
+                                           "ORDER BY json_extract(body, '$.goal') = '', updated_at LIMIT 1").fetchone()
                     if row is not None:
                         self.working.set()
                         with self.mission_lock:
+                            # A host agent may have just prepared the same checkpoint.
+                            if not store.db.execute("SELECT 1 FROM missions WHERE id=? AND state='RUNNING'",
+                                                    (row["id"],)).fetchone():
+                                wait_sec = 0.05
+                                continue
                             tick(store, row["id"])
                             from .notifier import maybe_notify_mission
                             maybe_notify_mission(store, row["id"])
@@ -330,8 +378,7 @@ class AgentServer(_BaseAgentServer):
                     print("Learning worker blocked: " + type(exc).__name__, file=sys.stderr, flush=True)
                     if row is not None and store is not None:
                         try:
-                            with store.transaction():
-                                store.db.execute("UPDATE missions SET state='WAITING_USER' WHERE id=?", (row["id"],))
+                            interrupt(store, row["id"])
                         except sqlite3.Error:
                             pass
                     if store is not None:
@@ -386,6 +433,7 @@ class AgentHandler(socketserver.StreamRequestHandler):
             if request.get("method") == "health":
                 result = {"status": "READY", "pid": os.getpid(), "state_home": str(server.home),
                           "version": __version__, "mission_active": server.working.is_set(),
+                          "repo_agent_protocol": REPO_AGENT_PROTOCOL,
                           "worker_alive": server.worker.is_alive(),
                           "model_calls_by_health": 0}
             elif request.get("method") == "shutdown":
@@ -395,15 +443,14 @@ class AgentHandler(socketserver.StreamRequestHandler):
                 result = {"status": "STOPPING", "pid": os.getpid()}
                 shutdown_after_response = True
             else:
-                payload = request.get("payload", {})
-                argv = payload.get("argv", [])
-                if request["method"] == "command" and "mission-tick" in argv:
+                operation = _operation(request["method"], request.get("payload", {}))
+                if operation in ("mission-tick", "repo-claim", "repo-submit", "local_repo_claim", "local_repo_submit"):
                     with server.mission_lock:
                         result = dispatch_request(server.home, request)
                 else:
                     result = dispatch_request(server.home, request)
-                if (request["method"] == "command" and hasattr(server, "wake")
-                        and any(cmd in argv for cmd in ("mission-control", "inbox-config", "teams-network"))):
+                if hasattr(server, "wake") and operation in (
+                        "mission-control", "repo-learn", "repo-submit", "local_repo_submit", "inbox-config", "teams-network"):
                     server.wake.set()
             response = {"result": result}
         except (RuntimeErrorBase, OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
