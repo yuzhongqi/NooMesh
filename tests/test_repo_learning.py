@@ -47,7 +47,7 @@ class RepositoryTests(unittest.TestCase):
     def write(self, name, source):
         path = self.repo / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(source)
+        path.write_text(source, encoding="utf-8")
         return path
 
     def start(self, goal="", name="learn-repo", **options):
@@ -233,7 +233,7 @@ class RepositoryTests(unittest.TestCase):
         self.assertEqual(self.invoke("local_repo_graph", subject=subject)["lessons"][0]["structure"], markers)
         path = self.base / "loader.html"
         export_graph(self.view(subject=subject), path, root=self.repo)
-        payload = path.read_text().split('<script id="graph" type="application/json">')[1].split("</script>")[0]
+        payload = path.read_text(encoding="utf-8").split('<script id="graph" type="application/json">')[1].split("</script>")[0]
         self.assertEqual(json.loads(payload)["lessons"][0]["structure"], markers)
 
     def test_jvm_inheritance_suspend_and_locks_are_scoped_to_the_right_declarations(self):
@@ -1503,7 +1503,7 @@ fun demo() {
         goal = "</script><script>invalid()</script>&"
         result = cli("repo-graph", "--goal", goal, "--html", str(path))
         self.assertEqual(result["output"], str(path))
-        html = path.read_text()
+        html = path.read_text(encoding="utf-8")
         self.assertIn("Content-Security-Policy", html)
         self.assertIn("default-src 'none'", html)
         self.assertIn("script-src 'sha256-", html)
@@ -1516,7 +1516,94 @@ fun demo() {
         self.assertTrue(snapshot["editor"]["search.py"].endswith("/search.py"))
         self.assertEqual(snapshot["editor"].keys(), {ref["path"] for ref in snapshot["nodes"]})
         export_graph(self.view(), path, root=self.repo)
-        path.write_text("<html>other file</html>")
+        path.write_text("<html>other file</html>", encoding="utf-8")
         with self.assertRaises(RuntimeErrorBase):
             export_graph(self.view(), path, root=self.repo)
-        self.assertEqual(path.read_text(), "<html>other file</html>")
+        self.assertEqual(path.read_text(encoding="utf-8"), "<html>other file</html>")
+
+    def test_windows_stamp_uses_birthtime_to_match_stat_and_fstat(self):
+        from types import SimpleNamespace
+        from local_learning_runtime.repo_index import stamp
+
+        by_path = SimpleNamespace(st_dev=1, st_ino=2, st_size=30, st_mtime_ns=400,
+                                  st_ctime_ns=100, st_birthtime_ns=100)
+        by_fd = SimpleNamespace(st_dev=1, st_ino=2, st_size=30, st_mtime_ns=400,
+                                st_ctime_ns=200, st_birthtime_ns=100)
+        modified = SimpleNamespace(st_dev=1, st_ino=2, st_size=30, st_mtime_ns=500,
+                                   st_ctime_ns=200, st_birthtime_ns=100)
+        with patch("local_learning_runtime.repo_index.os.name", "nt"):
+            self.assertEqual(stamp(by_path), stamp(by_fd))
+            self.assertNotEqual(stamp(by_path), stamp(modified))
+        with patch("local_learning_runtime.repo_index.os.name", "posix"):
+            self.assertNotEqual(stamp(by_path), stamp(by_fd))
+
+    def test_vscode_file_url_handles_posix_windows_and_spaces(self):
+        from pathlib import PurePosixPath
+        from local_learning_runtime.repo_page import _vscode_file_url
+
+        self.assertEqual(_vscode_file_url(PurePosixPath("/Users/dev/my repo/app.py")),
+                         "vscode://file/Users/dev/my%20repo/app.py")
+        self.assertEqual(_vscode_file_url(PureWindowsPath(r"C:\Users\dev\my repo\app.py")),
+                         "vscode://file/C:/Users/dev/my%20repo/app.py")
+
+    def test_mission_schema_matches_all_repository_learning_modes(self):
+        schema_path = Path(__file__).resolve().parents[1] / "schemas" / "mission.v1.schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        explore = next(item for item in schema["properties"]["questions"]["items"]["oneOf"]
+                       if item["properties"]["kind"].get("const") == "explore_repo")
+        self.assertEqual(set(explore["properties"]["mode"]["enum"]), {"agent", "background", "gateway", "static"})
+        self.assertIn("profile", explore["properties"])
+        self.assertIn("model", explore["properties"])
+        self.assertEqual(set(explore["allOf"][0]["if"]["properties"]["mode"]["enum"]), {"agent", "background"})
+        self.assertEqual(explore["allOf"][1]["then"]["required"], ["profile"])
+        for options in (
+            {"mode": "agent", "host": "codex"},
+            {"mode": "background", "host": "copilot", "profile": str((self.base / "prof").resolve()),
+             "model": "gpt-5", "max_model_calls": 2},
+            {"mode": "static"},
+            {"mode": "gateway", "max_model_calls": 1, "max_spend_micro": 1000},
+        ):
+            spec = mission_spec(self.workspace, "schema-" + options["mode"], **options)
+            repo_learning.validate_question(spec, spec["questions"][0])
+
+    def test_subdirectory_git_commit_and_deep_source_priority_over_submodule_configs(self):
+        git_root = self.base / "monorepo"
+        sub = git_root / "android"
+        (sub / "chat" / "src" / "main" / "kotlin" / "com" / "acme" / "chat").mkdir(parents=True)
+        (sub / "chat" / "src" / "main" / "kotlin" / "com" / "acme" / "chat" / "ChatSession.kt").write_text(
+            "package com.acme.chat\nclass ChatSession { fun start() {} }\n", encoding="utf-8")
+        (sub / "chat" / "src" / "main" / "res" / "values").mkdir(parents=True)
+        for i in range(10):
+            (sub / f"mod{i}").mkdir(parents=True)
+            (sub / f"mod{i}" / "build.gradle.kts").write_text("plugins {}\n", encoding="utf-8")
+            (sub / f"mod{i}" / "README.md").write_text("# Module\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q"], cwd=git_root, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=git_root, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=git_root, check=True)
+        subprocess.run(["git", "add", "."], cwd=git_root, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=git_root, check=True)
+        expected_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=git_root).decode().strip()
+
+        ws = "mono/android"
+        self.store.register(ws, sub, "android")
+        authorize(self.store, [ws], True)
+        contract = mission_spec(ws, "deep-kt", "学习 ChatSession 的架构", mode="static", max_items=2, max_files=3)
+        create_mission(self.store, contract)
+        control(self.store, "deep-kt", "approve", True)
+        state = control(self.store, "deep-kt", "start")
+        while state["state"] == "RUNNING":
+            state = tick(self.store, "deep-kt")
+        self.assertEqual(state["items"][0]["result"]["commit"], expected_head)
+        graph = RepoGraph(self.store, ws)
+        self.assertIn("chat/src/main/kotlin/com/acme/chat/ChatSession.kt", graph.files)
+        self.assertEqual(state["items"][1]["result"]["focus"]["name"], "com.acme.chat.ChatSession")
+
+    def test_background_cli_accepts_single_json_fence_but_rejects_prose(self):
+        from local_learning_runtime.missions import _parse_planner_json
+
+        fenced = b'```json\n{"next": "finish", "inference": "a", "expected": "b", "falsifier": "c"}\n```\n'
+        self.assertEqual(_parse_planner_json(fenced)["next"], "finish")
+        plain = b'{"next": "finish"}'
+        self.assertEqual(_parse_planner_json(plain)["next"], "finish")
+        with self.assertRaises(ValueError):
+            _parse_planner_json(b'Here is my answer:\n```json\n{"next": "finish"}\n```')

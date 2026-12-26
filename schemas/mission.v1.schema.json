@@ -58,12 +58,19 @@
           }},
           {"required": ["checks"], "properties": {
             "kind": {"const": "explore_repo"},
-            "mode": {"enum": ["agent", "gateway", "static"]},
+            "mode": {"enum": ["agent", "background", "gateway", "static"]},
             "host": {"enum": ["codex", "copilot"]},
+            "profile": {"type": "string", "minLength": 1},
+            "model": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"},
             "checks": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/prediction"}}
           },
-           "if": {"required": ["mode"], "properties": {"mode": {"const": "agent"}}},
-           "then": {"required": ["host"]}, "else": {"not": {"required": ["host"]}}}
+           "allOf": [
+             {"if": {"required": ["mode"], "properties": {"mode": {"enum": ["agent", "background"]}}},
+              "then": {"required": ["host"]}, "else": {"not": {"required": ["host"]}}},
+             {"if": {"required": ["mode"], "properties": {"mode": {"const": "background"}}},
+              "then": {"required": ["profile"]},
+              "else": {"not": {"anyOf": [{"required": ["profile"]}, {"required": ["model"]}]}}}
+           ]}
         ]
       }
     }

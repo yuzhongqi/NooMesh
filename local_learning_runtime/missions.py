@@ -209,6 +209,15 @@ def _account_model_call(store, request_id, actual):
                          (actual, request_id))
 
 
+def _parse_planner_json(raw: bytes) -> Any:
+    text = raw.decode("utf-8").strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 3 and lines[0].strip() in ("```", "```json", "```JSON") and lines[-1].strip() == "```":
+            text = "\n".join(lines[1:-1]).strip()
+    return json.loads(text)
+
+
 def model_request(store: Store, mission: str, spec: Dict[str, Any], question: Dict[str, Any],
                   packet: Dict[str, Any], stop: float, guard: Callable[[], None]) -> Dict[str, Any]:
     require(spec["permissions"]["allow_model"], "Mission does not authorize a model call")
@@ -234,14 +243,14 @@ def model_request(store: Store, mission: str, spec: Dict[str, Any], question: Di
         # store provider output or propagate JSON fragments in an error message.
         _account_model_call(store, request_id, 0)
         try:
-            report = json.loads(raw)
+            report = _parse_planner_json(raw)
         except (ValueError, TypeError, RecursionError):
             raise RuntimeErrorBase("Invalid background planner JSON") from None
         return provider.validate_plan(store, report, packet, agent=True)
 
     config_path = store.home / "model-gateway.json"
     require(config_path.is_file(), "No verified model cost gateway; unattended model work blocked")
-    config = json.loads(config_path.read_text())
+    config = json.loads(config_path.read_text(encoding="utf-8"))
     object_fields(config, {"endpoint", "model", "token_env", "input_micro_per_million",
                           "output_micro_per_million", "max_output_tokens", "currency",
                           "external_hard_cap_verified", "allowed_workspaces"})

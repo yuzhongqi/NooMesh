@@ -200,7 +200,7 @@ def bind_checks(store, spec):
     if not checks:
         return
     path = store.home / "runners.json"
-    runners = json.loads(path.read_text()) if path.is_file() else {}
+    runners = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     spec["runner_hashes"] = []
     for check in checks:
         runner = runners.get(spec["workspace"] + ":" + check["runner"])

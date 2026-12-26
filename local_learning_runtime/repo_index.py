@@ -30,6 +30,11 @@ CONFIGS = frozenset(("pyproject.toml", "package.json", "cargo.toml", "setup.cfg"
 CODE = frozenset((".py", ".kt", ".java", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".swift", ".cs",
                   ".h", ".c", ".cpp", ".cc", ".rb", ".m", ".mm", ".php", ".scala"))
 ENTRY = frozenset(("main", "__main__", "index", "app", "server", "application", "mainactivity"))
+SOURCE_DIRS = frozenset(("src", "main", "kotlin", "java", "lib", "pkg", "app", "core", "cmd",
+                         "internal", "sources", "commonmain", "androidmain"))
+DEFERRED_DIRS = frozenset(("res", "assets", "resources", "docs", "doc", "locales", "i18n", "l10n",
+                           "screenshots", "snapshots", "testdata", "fixtures", "fonts", "images", "icons", "raw"))
+DEFERRED_PREFIXES = ("drawable", "mipmap", "values", "layout", "anim", "color", "menu", "xml")
 
 
 # Common concepts in a goal or a document heading. Keep compound identifiers
@@ -109,13 +114,17 @@ def checked_path(root, relative):
 
 
 def stamp(info):
-    return canonical([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns])
+    # On Windows (Python 3.12+), os.stat().st_ctime_ns reports creation time
+    # while os.fstat().st_ctime_ns reports NTFS ChangeTime (CPython #157671).
+    ctime = info.st_birthtime_ns if os.name == "nt" and hasattr(info, "st_birthtime_ns") else info.st_ctime_ns
+    return canonical([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, ctime])
 
 
 def read_file(root, relative, remaining):
     path = checked_path(root, relative)
-    with os.fdopen(
-            os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)), "rb") as stream:
+    flags = (os.O_RDONLY | getattr(os, "O_BINARY", 0)
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(os.open(path, flags), "rb") as stream:
         before = os.fstat(stream.fileno())
         require(stat.S_ISREG(before.st_mode) and before.st_size <= MAX_FILE, "Source exceeds inspection limit")
         require(before.st_size <= remaining, "Read byte budget exhausted")
@@ -125,8 +134,18 @@ def read_file(root, relative, remaining):
     return data, stamp(before)
 
 
+def _dir_deferred(rel):
+    name = rel.name.lower()
+    return name in DEFERRED_DIRS or name.startswith(DEFERRED_PREFIXES)
+
+
+def _dir_code_descent(rel):
+    parts = [p.lower() for p in rel.parts]
+    return parts[-1] in SOURCE_DIRS or "kotlin" in parts[:-1] or "java" in parts[:-1]
+
+
 def candidates(root, goal, stop, counts, guard, cursor):
-    """Resume a breadth-first pass, including a directory larger than one pass's budget."""
+    """Resume a bounded directory pass, diving into goal and source subtrees first."""
     queue = deque(cursor.pop("folders", None) or ["."])
     queued = set(queue)
     files = set(cursor.pop("pending", ()))
@@ -138,6 +157,7 @@ def candidates(root, goal, stop, counts, guard, cursor):
         previous = cursor.pop("stamp", None)
         folder = root / relative
         children = []
+        paused = False
         try:
             if (relative != "." and not permitted(Path(relative))) or folder.resolve() != folder:
                 counts["excluded"] += 1
@@ -150,7 +170,7 @@ def candidates(root, goal, stop, counts, guard, cursor):
                     if index % 128 == 0:
                         guard()
                     if counts["entries"] >= MAX_ENTRIES or time.monotonic() >= stop:
-                        queue.appendleft(relative)
+                        paused = True
                         cursor.update(offset=max(index, start), stamp=fingerprint)
                         break
                     if index < start:
@@ -166,9 +186,25 @@ def candidates(root, goal, stop, counts, guard, cursor):
                         files.add(rel.as_posix())
         except (OSError, RuntimeError):
             counts["unavailable"] += 1
-        children.sort(key=lambda p: (-len(target & terms(p.name)), p))
-        queue.extend(p.as_posix() for p in children)
-        queued.update(p.as_posix() for p in children)
+        front, normal, deferred = [], [], []
+        for child in children:
+            if _dir_deferred(child):
+                deferred.append(child)
+            elif (target and (target & terms(child.as_posix()))) or _dir_code_descent(child):
+                front.append(child)
+            else:
+                normal.append(child)
+        front.sort(key=lambda p: (-len(target & terms(p.as_posix())), -len(target & terms(p.name)),
+                                  not _dir_code_descent(p), p))
+        normal.sort(key=lambda p: (-len(target & terms(p.name)), p))
+        deferred.sort(key=lambda p: (-len(target & terms(p.name)), p))
+        for child in reversed(front):
+            queue.appendleft(child.as_posix())
+        if paused:
+            queue.appendleft(relative)
+            queued.add(relative)
+        queue.extend(p.as_posix() for p in normal + deferred)
+        queued.update(p.as_posix() for p in front + normal + deferred)
     if queue:
         cursor["folders"] = list(queue)
     counts["remaining_dirs"] = len(queue)
@@ -449,9 +485,15 @@ def scan(store, workspace, goal, max_files, max_bytes, stop, key, guard):
     def priority(path):
         relative = path.as_posix()
         old = known.get(relative)
-        score = 4 * len(terms(relative) & target) + 6 * len(terms(path.stem) & target)
-        score += 4 if path.name.lower() in CONFIGS or path.stem.lower() in ENTRY else 0
-        score += 2 if role(path) == "test" or path.stem.lower() in ("readme", "contributing") else 0
+        kind = role(path)
+        is_root = len(path.parts) == 1
+        score = 4 * len(terms(relative) & target) + 8 * len(terms(path.stem) & target)
+        if kind == "source":
+            score += 5 if path.stem.lower() in ENTRY else 3
+        elif kind == "test":
+            score += 2
+        elif is_root and (path.name.lower() in CONFIGS or path.stem.lower() in ("readme", "contributing")):
+            score += 4
         if old is not None:
             score += 8
         return -score, old["updated_at"] if old else "", len(path.parts), relative
@@ -499,7 +541,8 @@ def scan(store, workspace, goal, max_files, max_bytes, stop, key, guard):
     if pending or counts["remaining_dirs"]:
         counts["limited"] = 1
     head = None
-    if (root / ".git").exists() and stop - time.monotonic() > 8:
+    from .discovery import _git_toplevel
+    if _git_toplevel(root) is not None and stop - time.monotonic() > 8:
         try:
             head = _git(root, "rev-parse", "--verify", "HEAD").decode().strip()
         except (RuntimeErrorBase, UnicodeError):

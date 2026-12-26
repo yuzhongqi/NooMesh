@@ -759,7 +759,7 @@ def register_runner(store: Store, workspace: str, name: str, spec: Dict[str, Any
         if Path(arg).is_absolute() and Path(arg).is_file():
             pinned.append({"path": str(Path(arg).resolve()), "sha256": file_digest(Path(arg))})
     path = store.home / "runners.json"
-    runners = json.loads(path.read_text()) if path.exists() else {}
+    runners = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     runners[workspace + ":" + name] = dict(spec, pinned=pinned, workspace=workspace)
     path.write_text(canonical(runners), encoding="utf-8")
     safe_chmod(path, 0o600)
@@ -774,7 +774,7 @@ def run_registered(store: Store, workspace: str, runner: str, session: str, task
         identifier(value, name)
     load_policy(store, workspace)
     path = store.home / "runners.json"
-    runners = json.loads(path.read_text()) if path.exists() else {}
+    runners = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     require(workspace + ":" + runner in runners, "Runner not preauthorized")
     spec = runners[workspace + ":" + runner]
     require(stop is None or time.monotonic() < stop, "Validator time budget exhausted")
@@ -803,7 +803,7 @@ def run_registered(store: Store, workspace: str, runner: str, session: str, task
         if guard is not None:
             guard()
         load_policy(store, workspace)
-        current = json.loads(path.read_text()) if path.is_file() else {}
+        current = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
         require(canonical(current.get(workspace + ":" + runner)) == canonical(spec),
                 "Runner authorization changed before launch")
         existing_invocation = store.db.execute("SELECT state FROM validator_invocations WHERE id=?",

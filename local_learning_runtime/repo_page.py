@@ -34,6 +34,13 @@ def render_summary(repo):
     return ''.join(parts) + '</section>'
 
 
+def _vscode_file_url(path):
+    posix = path.as_posix()
+    if not posix.startswith("/"):
+        posix = "/" + posix
+    return "vscode://file" + quote(posix, safe="/:")
+
+
 def export_graph(graph, path, *, root=None):
     path = Path(path).expanduser().absolute()
     require(path.suffix.lower() == ".html" and not path.is_symlink(), "Choose a local .html file")
@@ -44,9 +51,10 @@ def export_graph(graph, path, *, root=None):
     # Only construct editor links for existing, permitted paths in the current index.
     links = {}
     if root is not None:
+        resolved_root = Path(root).resolve()
         for rel in {ref["path"] for ref in graph["nodes"]}:
             try:
-                links[rel] = "vscode://file" + quote(checked_path(Path(root), rel).as_posix())
+                links[rel] = _vscode_file_url(checked_path(resolved_root, rel))
             except (RuntimeErrorBase, ValueError, OSError):
                 continue
     data = json.dumps(dict(graph, editor=links), ensure_ascii=False, separators=(",", ":"))
