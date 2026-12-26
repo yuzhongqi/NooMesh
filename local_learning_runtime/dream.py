@@ -501,7 +501,7 @@ def run_idle_dreams(store: Store) -> List[Dict[str, Any]]:
         row = store.db.execute("SELECT root FROM workspaces WHERE id=?", (workspace,)).fetchone()
         if row is None or not Path(row["root"]).is_dir():
             continue
-        if store.db.execute("SELECT 1 FROM missions WHERE workspace=? AND state='RUNNING' LIMIT 1",
+        if store.db.execute("SELECT 1 FROM missions WHERE workspace=? AND state IN ('RUNNING','WAITING_AGENT') LIMIT 1",
                             (workspace,)).fetchone():
             continue
         if store.db.execute("SELECT 1 FROM solution_runs WHERE workspace=? AND state='RUNNING' LIMIT 1",

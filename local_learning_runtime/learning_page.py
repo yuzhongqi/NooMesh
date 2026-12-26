@@ -5,6 +5,7 @@ import hashlib
 from collections import Counter
 from html import escape
 
+from . import learning_capabilities
 from .core import require
 
 
@@ -130,7 +131,9 @@ def _period(view, period, selected):
         view.get("mode"), "本地记录整理")
     if view.get("provider") == "host":
         mode = "Agent 讲解 · 推断待验证"
-    side = _insights(view, period) + _review(view.get("review", {}))
+    summaries = ''.join(provider.render_summary(view[provider.NAME]) for provider in learning_capabilities.registered()
+                        if provider.NAME in view)
+    side = _insights(view, period) + summaries + _review(view.get("review", {}))
     total = max(len(items), int(view.get("count", len(items))))
     heading = "今日" if period == 1 else "近 7 天"
     count = f"共 {total} 条" + (f" · 展示 {len(items)} 条" if len(items) < total else "")

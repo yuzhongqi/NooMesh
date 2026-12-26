@@ -8,29 +8,90 @@
     "schema": {"const": "llr.mission.v1"},
     "id": {"type": "string"},
     "workspace": {"type": "string"},
-    "goal": {"type": "string"},
+    "goal": {"type": "string", "maxLength": 2000},
     "deadline": {"type": "string", "format": "date-time"},
     "permissions": {
       "type": "object",
       "required": ["read_source", "run_validators", "allow_model"],
+      "additionalProperties": false,
       "properties": {
         "read_source": {"type": "boolean"},
         "run_validators": {"type": "boolean"},
-        "allow_model": {"type": "boolean"}
+        "allow_model": {"type": "boolean"},
+        "share": {"type": "boolean", "default": false}
       }
     },
     "budgets": {
       "type": "object",
       "required": ["max_items", "max_seconds", "max_files", "max_model_calls", "max_packet_bytes", "max_spend_micro"],
+      "additionalProperties": false,
       "properties": {
         "max_items": {"type": "integer", "minimum": 1, "maximum": 32},
         "max_seconds": {"type": "integer", "minimum": 1, "maximum": 21600},
         "max_files": {"type": "integer", "minimum": 1, "maximum": 1000},
+        "max_bytes": {"type": "integer", "minimum": 1, "maximum": 33554432},
+        "max_validations": {"type": "integer", "minimum": 0, "maximum": 32},
         "max_model_calls": {"type": "integer", "minimum": 0, "maximum": 32},
         "max_packet_bytes": {"type": "integer", "minimum": 1000, "maximum": 12000},
         "max_spend_micro": {"type": "integer", "minimum": 0, "maximum": 100000000}
       }
     },
-    "questions": {"type": "array", "minItems": 1, "maxItems": 32}
+    "questions": {
+      "type": "array", "minItems": 1, "maxItems": 32,
+      "items": {
+        "type": "object", "required": ["kind", "goal"], "unevaluatedProperties": false,
+        "properties": {"goal": {"type": "string"}},
+        "oneOf": [
+          {"required": ["glob"], "properties": {"kind": {"const": "inventory"}, "glob": {"type": "string"}}},
+          {"required": ["path"], "properties": {"kind": {"const": "inspect_file"}, "path": {"type": "string"}}},
+          {"required": ["path", "symbol"], "properties": {
+            "kind": {"const": "inspect_symbol"}, "path": {"type": "string"},
+            "symbol": {"type": "string", "minLength": 1, "maxLength": 400}
+          }},
+          {"required": ["solution", "parameters", "conditions"], "properties": {
+            "kind": {"const": "verify_solution"}, "solution": {"type": "string"},
+            "parameters": {"type": "object"}, "conditions": {"type": "object"}
+          }},
+          {"required": ["input_from"], "properties": {
+            "kind": {"const": "model_explain"},
+            "input_from": {"type": "array", "items": {"type": "integer", "minimum": 0}}
+          }},
+          {"required": ["checks"], "properties": {
+            "kind": {"const": "explore_repo"},
+            "mode": {"enum": ["agent", "background", "gateway", "static"]},
+            "host": {"enum": ["codex", "copilot"]},
+            "profile": {"type": "string", "minLength": 1},
+            "model": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"},
+            "checks": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/prediction"}}
+          },
+           "allOf": [
+             {"if": {"required": ["mode"], "properties": {"mode": {"enum": ["agent", "background"]}}},
+              "then": {"required": ["host"]}, "else": {"not": {"required": ["host"]}}},
+             {"if": {"required": ["mode"], "properties": {"mode": {"const": "background"}}},
+              "then": {"required": ["profile"]},
+              "else": {"not": {"anyOf": [{"required": ["profile"]}, {"required": ["model"]}]}}}
+           ]}
+        ]
+      }
+    }
+  },
+  "if": {"properties": {"questions": {"contains": {"properties": {"kind": {"const": "explore_repo"}}}}}},
+  "then": {"properties": {
+    "questions": {"maxItems": 1},
+    "budgets": {"required": ["max_bytes", "max_validations"]},
+    "permissions": {"properties": {"read_source": {"const": true}}}
+  }},
+  "$defs": {
+    "prediction": {
+      "type": "object", "additionalProperties": false,
+      "required": ["subject", "runner", "pointer", "expected", "conditions"],
+      "properties": {
+        "subject": {"type": "string", "minLength": 1, "maxLength": 400},
+        "runner": {"type": "string", "minLength": 1},
+        "pointer": {"type": "string", "pattern": "^/", "maxLength": 256},
+        "expected": {"type": ["string", "integer", "boolean"], "maxLength": 512},
+        "conditions": {"type": "object", "minProperties": 1}
+      }
+    }
   }
 }

@@ -3,7 +3,9 @@
 import os
 import subprocess
 import sys
+import time
 
+from . import learning_capabilities
 from .core import MAX_PACKET_BYTES, RuntimeErrorBase, canonical, identifier, require
 from .history import DEFAULT_LIMIT, git_history, record_task
 
@@ -111,8 +113,47 @@ def queue_turn(store, workspace):
 CODEX_CONTEXT_BYTES = 2000
 
 
-def prompt_hints(store, workspace, client):
+def prompt_hints(store, workspace, client, prompt=""):
     """Return only routing and complete tool instructions, never lesson or question text."""
+    hints = _dream_hints(store, workspace, client)
+    host = "codex" if client in ("codex", "codex-hooks") else "copilot"
+    providers = learning_capabilities.available(store, workspace)
+    if not providers:
+        return hints
+    rows = store.db.execute(
+        "SELECT m.id, json_extract(m.body,'$.questions[0].kind') AS kind FROM missions m "
+        "WHERE m.workspace=? AND m.state IN ('RUNNING','WAITING_AGENT') "
+        "AND json_extract(m.body,'$.questions[0].mode')='agent' "
+        "AND json_extract(m.body,'$.questions[0].host')=? "
+        "AND julianday(json_extract(m.body,'$.deadline'))>julianday('now') "
+        "AND json_extract(m.body,'$.active_seconds')<json_extract(m.body,'$.budgets.max_seconds') "
+        "AND NOT EXISTS (SELECT 1 FROM mission_items i WHERE i.mission=m.id AND i.state='WAITING_AGENT' "
+        "AND json_extract(i.result,'$.expires_at')>?) ORDER BY m.updated_at, m.id",
+        (workspace, host, time.time()))
+    agents = {kind: p for p in providers for kind in p.QUESTIONS if kind in p.STEPS}
+    row = next((r for r in rows if r["kind"] in agents), None)
+    provider = agents[row["kind"]] if row else next((p for p in providers if p.matches_prompt(prompt)), None)
+    if provider is None:
+        return hints
+    from .learning import load_policy
+    try:
+        load_policy(store, workspace)
+    except (RuntimeErrorBase, OSError, ValueError):
+        return hints
+    learning = hints.setdefault("learning", {"workspace": workspace})
+    learning["host"] = host
+    learning[provider.NAME] = provider.agent_hint(queued=row is not None)
+    if row:
+        learning["mission"] = row["id"]
+    if host == "codex":
+        for field in ("capture", "pending", "question"):
+            if codex_packet_budget(hints) >= 1000:
+                break
+            learning.pop(field, None)
+    return hints
+
+
+def _dream_hints(store, workspace, client):
     from . import host_dream
     job = host_dream.status(store, workspace)
     if job["host"] is None:
@@ -141,11 +182,12 @@ def codex_packet_budget(hints):
     return CODEX_CONTEXT_BYTES - reserved
 
 
-def turn_context(store, workspace, session, client, event, context, *, paths=(), reviewing=False, hints=None):
+def turn_context(store, workspace, session, client, event, context, *, paths=(), reviewing=False, hints=None,
+                 prompt=""):
     from . import strategies
     extra = {}
     if event == "userPromptSubmitted":
-        extra = prompt_hints(store, workspace, client) if hints is None else dict(hints)
+        extra = prompt_hints(store, workspace, client, prompt) if hints is None else dict(hints)
     budget = CODEX_CONTEXT_BYTES if client == "codex-hooks" else 6000
     if len(canonical(dict(context or {}, **extra)).encode()) > budget:
         # A fixed directive (e.g. porting) takes precedence over optional hints.
@@ -161,6 +203,15 @@ def turn_context(store, workspace, session, client, event, context, *, paths=(),
                 extra["strategy_tip"] = tip
         except (OSError, ValueError, RuntimeErrorBase):
             pass  # A concurrent source or policy change cancels this optional hint.
+        for provider in learning_capabilities.available(store, workspace):
+            try:
+                key = provider.TIP_KEY
+                remaining = budget - len(canonical(dict(context or {}, **extra)).encode()) - len(canonical(key).encode()) - 2
+                tip = provider.tip(store, workspace, stage, row["title"], paths, remaining)
+                if tip and len(canonical(tip).encode()) <= remaining:
+                    extra[key] = tip
+            except (OSError, ValueError, RuntimeErrorBase):
+                continue
     return dict(context or {}, **extra) if extra else context
 
 
@@ -226,7 +277,7 @@ def wake(store, ws):
     from . import host_dream as jobs
     if not jobs.status(store, ws).get("background"):
         return {"status": "DISABLED"}
-    if any(store.db.execute(f"SELECT 1 FROM {table} WHERE workspace=? AND state='RUNNING' LIMIT 1",
+    if any(store.db.execute(f"SELECT 1 FROM {table} WHERE workspace=? AND state IN ('RUNNING','WAITING_AGENT') LIMIT 1",
                             (ws,)).fetchone() for table in ("missions", "solution_runs")):
         return {"status": "BUSY"}
     queued = jobs.enqueue(store, ws)

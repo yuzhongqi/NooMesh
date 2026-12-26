@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .core import Store, canonical, digest, identifier, now, require
+from . import learning_capabilities
 from .platform_compat import safe_chmod
 
 DEFAULT_CANDIDATE_SEARCH_DIRS = (
@@ -76,7 +77,14 @@ def _is_noomesh_checkout(root: Path) -> bool:
     return False
 
 
-def infer_repo_platform(root: Path) -> Tuple[str, str]:
+def root_entries(root: Path) -> Sequence[Path]:
+    try:
+        return tuple(root.iterdir())
+    except OSError:
+        return ()
+
+
+def infer_repo_platform(root: Path, *, entries: Optional[Sequence[Path]] = None) -> Tuple[str, str]:
     resolved = root.expanduser().resolve()
     android_markers: List[str] = []
     ios_markers: List[str] = []
@@ -93,11 +101,7 @@ def infer_repo_platform(root: Path) -> Tuple[str, str]:
         if "android" in resolved.name.lower() or (resolved / "android").is_dir():
             android_markers.append("gradle+android")
 
-    try:
-        entries = list(resolved.iterdir())
-    except OSError:
-        entries = []
-    for entry in entries:
+    for entry in entries if entries is not None else root_entries(resolved):
         name = entry.name
         if name.endswith(".xcodeproj") or name.endswith(".xcworkspace"):
             ios_markers.append(name)
@@ -116,7 +120,8 @@ def infer_repo_platform(root: Path) -> Tuple[str, str]:
     return ("generic", "default")
 
 
-def detect_project_stack(root: Path, platform: Optional[str] = None) -> str:
+def detect_project_stack(root: Path, platform: Optional[str] = None, *,
+                         entries: Optional[Sequence[Path]] = None) -> str:
     """Return a concise, language/stack-agnostic display label for any repository."""
     if platform == "android":
         return "Android"
@@ -142,7 +147,7 @@ def detect_project_stack(root: Path, platform: Optional[str] = None) -> str:
     if (resolved / "CMakeLists.txt").is_file():
         return "C/C++"
     try:
-        for entry in resolved.iterdir():
+        for entry in entries if entries is not None else resolved.iterdir():
             if entry.name.endswith((".csproj", ".sln", ".fsproj")):
                 return ".NET"
     except OSError:
@@ -375,6 +380,7 @@ def observe_active_repo(
         "workspace": reg["workspace"],
         "root": reg["root"],
         "platform": reg["platform"],
+        "learning_capabilities": reg["learning_capabilities"],
         "stack_label": detect_project_stack(repo_root, platform),
         "auto_discovered": True,
     }
@@ -424,6 +430,7 @@ def discover_workspace_candidates(store: Store, cwd: Optional[Path] = None,
             "root": row["root"],
             "platform": row["platform"],
             "exists": Path(row["root"]).is_dir(),
+            "learning_capabilities": learning_capabilities.names(Path(row["root"])),
         }
         for row in registered_rows
     ]
@@ -505,6 +512,7 @@ def discover_workspace_candidates(store: Store, cwd: Optional[Path] = None,
             "suggested_workspace": reg_id or suggest_workspace_id(cand_root, platform),
             "platform": platform,
             "platform_reason": reason,
+            "learning_capabilities": learning_capabilities.names(cand_root),
             "already_registered": reg_id is not None,
             "registered_workspace": reg_id,
             "is_current_cwd": is_current,
@@ -604,6 +612,7 @@ def discover(store: Store, cwd: Path, session: str, platform: Optional[str] = No
                 "workspace": workspace, "registered_root": selected["root"],
                 "platform": selected["platform"],
                 "via_alias": bool(selected["is_alias"]),
+                "learning_capabilities": learning_capabilities.names(Path(store.workspace(workspace)["root"])),
                 "knowledge_counts": {"published": len(claims), "legacy": len(legacy)},
                 "task_types": sorted({item["spec"]["task_type"] for item in claims}),
                 "claim_ids": sorted(item["spec"]["id"] for item in claims)[:16],

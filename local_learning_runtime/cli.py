@@ -14,7 +14,7 @@ from typing import Any, Optional, Sequence
 
 from .bundle import export_bundle, import_bundle, inspect_bundle, list_conflicts, resolve_conflict
 from .core import (MAX_EVIDENCE_BYTES, RuntimeErrorBase, Store, file_digest,
-                   require, verify_anchor, workspace_file)
+                   object_fields, require, verify_anchor, workspace_file)
 from .devices import android_capture, ios_capture, run_android_recipe
 from .dream import (dream_pass, list_dream_collectors, register_dream_collector,
                     remove_dream_collector)
@@ -28,7 +28,7 @@ from .clients import (CLIENT_DISPLAY_NAMES, hook, install_copilot, install_codex
                       install_codex_hooks, codex_notify, normalize_installer_client,
                       setup_client, doctor, prompt_workspace_selections)
 from .mcp import serve
-from . import growth
+from . import growth, learning_capabilities
 from .inbox import (claim_proactive_message, configure_inbox, inbox_status,
                     poll_proactive_inbox, register_live_session, set_session_display_title)
 from .menubar import (menubar_add_workspaces, menubar_hits_detail, menubar_item_detail,
@@ -44,7 +44,7 @@ from .relay import (cancel_interactive_run, configure_relay, poll_interactive_ru
                     relay_status, send_interactive_relay, set_codex_remote_turn)
 from .solutions import propose_solution, execute_solution, route, invalidate_solution
 from .context import packet, define_theme, refresh_context
-from .missions import create_mission, mission_status, control, tick
+from .missions import claim_repo, create_mission, mission_status, control, submit_repo, tick
 from .porting import submit_porting_plan
 from .preferences import save_preference
 from .reflection import learning_digest
@@ -318,6 +318,50 @@ def parser() -> argparse.ArgumentParser:
     invalidation.add_argument("--version", type=int, required=True)
     invalidation.add_argument("--state", choices=["stale", "conflicted", "superseded"], required=True)
     invalidation.add_argument("--approve", action="store_true")
+    learn = commands.add_parser("repo-learn", help="Draft or start a bounded repository learning mission")
+    learn.add_argument("mission")
+    learn.add_argument("--workspace", required=True)
+    learn.add_argument("--mode", choices=("agent", "background", "static", "gateway"),
+                       help="Use the active agent by default, a dedicated CLI in background mode, "
+                            "local rules in static mode, or a model gateway")
+    learn.add_argument("--host", choices=("codex", "copilot"), default="codex",
+                       help="Agent host for interactive or background learning (default codex)")
+    learn.add_argument("--profile", help="Dedicated CLI login directory for --mode background")
+    learn.add_argument("--model", help="Optional background CLI model name (default auto)")
+    learn.add_argument("--goal", default="", help="Omit to explore architecture and open questions")
+    learn.add_argument("--max-items", type=int, default=8)
+    learn.add_argument("--max-seconds", type=int, default=120)
+    learn.add_argument("--max-files", type=int, default=250)
+    learn.add_argument("--max-bytes", type=int, default=16 * 1024 * 1024)
+    learn.add_argument("--max-model-calls", type=int, default=0,
+                       help="Required for background and gateway modes. Selects gateway if --mode is omitted")
+    learn.add_argument("--max-spend-micro", type=int, default=0, help="Spending limit for gateway mode only")
+    learn.add_argument("--checks", help="JSON array of predictions for registered validators")
+    learn.add_argument("--share", action="store_true", help="Allow scoped reuse in future local sessions")
+    learn.add_argument("--approve", action="store_true")
+    learn.add_argument("--run", action="store_true", help="Start on the shared host after approval")
+    learn.add_argument("--wait", action="store_true", help="Wait for the host to finish or pause")
+    for name, help_text in (
+        ("repo-claim", "Claim one approved step for the active agent. Keep the returned lease private"),
+        ("repo-submit", "Submit a JSON object containing lease and report on standard input"),
+    ):
+        step = commands.add_parser(name, help=help_text, description=help_text)
+        step.add_argument("mission")
+        step.add_argument("--workspace", required=True)
+        step.add_argument("--host", choices=("codex", "copilot"), default="codex")
+    graph = commands.add_parser("repo-graph", help="Browse repository evidence or export an offline graph")
+    graph.add_argument("--workspace", required=True)
+    graph.add_argument("--goal", default="")
+    graph.add_argument("--subject", help="Indexed symbol name or ID")
+    graph.add_argument("--limit", type=int, default=8)
+    graph.add_argument("--html", type=Path)
+    review = commands.add_parser("repo-feedback")
+    review.add_argument("finding")
+    review.add_argument("--workspace", required=True)
+    review.add_argument("--kind", required=True, choices=("correct", "exception", "adopted", "helpful"))
+    review.add_argument("--note", required=True)
+    review.add_argument("--path")
+    review.add_argument("--line", type=int)
     mission = commands.add_parser("mission-create")
     mission.add_argument("spec")
     for name in ("mission-control", "mission-status", "mission-tick"):
@@ -755,6 +799,34 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
                                 args.command == "solution-verify", args.approve, getattr(args, "time_episode", None))
     if args.command == "solution-invalidate":
         return invalidate_solution(store, args.workspace, args.solution, args.version, args.state, args.approve)
+    if args.command in ("repo-learn", "repo-graph", "repo-feedback"):
+        provider = learning_capabilities.require_capability(store, args.workspace, "repository")
+        if args.command == "repo-graph":
+            return provider.graph_view(store, args.workspace, args.goal, args.limit, args.subject, html=args.html)
+        if args.command == "repo-feedback":
+            return provider.feedback(store, args.workspace, args.finding, args.kind, args.note, args.path, args.line)
+        require(not args.run or args.approve, "--run requires --approve")
+        require(not args.wait or args.run, "--wait requires --run")
+        checks = read_json(args.checks) if args.checks else []
+        require(isinstance(checks, list), "--checks requires a JSON array")
+        spec = provider.mission_spec(
+            args.workspace, args.mission, args.goal, max_items=args.max_items,
+            max_seconds=args.max_seconds, max_files=args.max_files, max_bytes=args.max_bytes,
+            max_model_calls=args.max_model_calls, max_spend_micro=args.max_spend_micro,
+            checks=checks, share=args.share, mode=args.mode, host=args.host,
+            profile=args.profile, model=args.model)
+        result = create_mission(store, spec)
+        if args.approve:
+            result = control(store, args.mission, "approve", True)
+        if args.run:
+            result = control(store, args.mission, "start")
+        return result
+    if args.command == "repo-claim":
+        return claim_repo(store, args.workspace, args.host, args.mission)
+    if args.command == "repo-submit":
+        body = getattr(args, "repo_input", None)
+        object_fields(body, {"lease", "report"})
+        return submit_repo(store, args.workspace, args.host, args.mission, body["lease"], body["report"])
     if args.command == "mission-create":
         return create_mission(store, read_json(args.spec))
     if args.command == "mission-control":
@@ -1116,6 +1188,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif args.command in growth.COMMANDS or args.command in ("workspace-candidates", "teams-network",
                               "menubar-snapshot", "menubar-hits", "menubar-list", "menubar-item", "menubar-status",
                               "learning-digest", "memo-feedback", "lesson-draft", "learning-home",
+                              "repo-graph", "repo-feedback",
                               "learning-open", "learning-explore", "learning-generate", "learning-model", "learning-save",
                               "menubar-time", "time-start", "time-pause", "time-record",
                               "menubar-start", "menubar-stop", "menubar-update", "menubar-open-portal",
@@ -1135,6 +1208,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if need_wake_host:
                 ensure_host(args.home)
         else:
+            if args.command == "repo-learn" and args.checks:
+                # The shared host may have started in a different working directory.
+                arguments = ["--checks=" + str(Path(args.checks).absolute()) if arg.startswith("--checks=")
+                             else str(Path(args.checks).absolute()) if i and arguments[i-1] == "--checks"
+                             else arg for i, arg in enumerate(arguments)]
             payload = {"argv": ["--home", str(args.home)] + arguments}
             if args.command == "hook":
                 raw = sys.stdin.buffer.read(256_001)
@@ -1152,7 +1230,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 raw_body = sys.stdin.buffer.read(64_001)
                 require(len(raw_body) <= 64_000, "Relay input too large")
                 payload["relay_input"] = json.loads(raw_body)
+            elif args.command == "repo-submit":
+                raw_body = sys.stdin.buffer.read(32_001)
+                require(len(raw_body) <= 32_000, "Repository submission too large")
+                payload["repo_input"] = json.loads(raw_body)
             output = call(args.home, "command", payload)
+            if args.command == "repo-learn" and args.wait:
+                # Only the host ticks the queue. Polling the status keeps pause and cancel responsive.
+                while output.get("state") == "RUNNING":
+                    time.sleep(0.25)
+                    output = call(args.home, "command", {"argv": ["--home", str(args.home),
+                                                                  "mission-status", args.mission]})
+                if output.get("state") not in ("COMPLETED", "WAITING_AGENT"):
+                    output["status"] = "BLOCKED"
             if args.command == "hook" and isinstance(output, dict) and "_await_relay" in output:
                 wait_spec = output.pop("_await_relay")
                 output = _await_codex_relay_via_ipc(args.home, wait_spec, output)

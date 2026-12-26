@@ -7,7 +7,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Optional
 
-from . import semantic, study
+from . import learning_capabilities, semantic, study
 from .core import MAX_PACKET_BYTES, RuntimeErrorBase, Store, canonical, digest, now, object_fields, require
 from .lifecycle import parsed
 from .memos import verify_memo_live
@@ -62,6 +62,8 @@ def _revision(store):
         UNION ALL SELECT count(*),max(created_at) FROM explanations
         UNION ALL SELECT count(*),max(created_at) FROM study_events
     """)]
+    for provider in learning_capabilities.registered():
+        stamps.extend(provider.revision_stamps(store))
     settings = [list(row) for row in store.db.execute(
         "SELECT key,value FROM state WHERE key GLOB 'teaching*:*' OR key GLOB 'episodes:*' "
         "OR key GLOB 'host_dream:*' OR key GLOB 'tutor:*' OR key GLOB 'local_capture:*' ORDER BY key")]
@@ -137,6 +139,13 @@ def _decorate(view, chosen, cached):
 
 def learning_home(store: Store, workspace: str, days: int = 1, *, at=None) -> dict:
     view = _home(store, workspace, days, at or parsed(now()))
+    for provider in learning_capabilities.available(store, workspace):
+        try:
+            section = provider.home_summary(store, workspace)
+        except (RuntimeErrorBase, ValueError, OSError):
+            continue
+        if section:
+            view[provider.NAME] = section
     chosen = _eligible(store, view)
     if study.enrich_home(store, view, chosen):
         return view
@@ -241,6 +250,19 @@ def explore(store: Store, workspace: str, days: int = 7, subject: Optional[str] 
             result["sources"].pop()
             continue
         result["omitted"] -= 1
+    # This separate, opt-in reading list does not change the source numbers or
+    # the review fingerprint used by save_explanation.
+    if subject is None:
+        for provider in learning_capabilities.available(store, workspace):
+            budget = MAX_PACKET_BYTES - len(canonical(result).encode()) - len(canonical(provider.NAME).encode()) - 2
+            if budget <= 0:
+                continue
+            try:
+                brief = provider.shared_brief(store, workspace, budget=budget)
+            except (RuntimeErrorBase, ValueError, OSError):
+                continue
+            if brief and len(canonical(brief).encode()) <= budget:
+                result[provider.NAME] = brief
     return result
 
 

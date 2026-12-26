@@ -9,8 +9,9 @@ import secrets
 import sqlite3
 import subprocess
 import tempfile
+import time
 from pathlib import Path
-from typing import AbstractSet, Any, Dict, List, Optional
+from typing import AbstractSet, Any, Callable, Dict, List, Optional
 
 from .core import (Store, RuntimeErrorBase, canonical, digest, file_digest, identifier,
                    json_pointer, now, object_fields, require)
@@ -758,7 +759,7 @@ def register_runner(store: Store, workspace: str, name: str, spec: Dict[str, Any
         if Path(arg).is_absolute() and Path(arg).is_file():
             pinned.append({"path": str(Path(arg).resolve()), "sha256": file_digest(Path(arg))})
     path = store.home / "runners.json"
-    runners = json.loads(path.read_text()) if path.exists() else {}
+    runners = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     runners[workspace + ":" + name] = dict(spec, pinned=pinned, workspace=workspace)
     path.write_text(canonical(runners), encoding="utf-8")
     safe_chmod(path, 0o600)
@@ -766,15 +767,19 @@ def register_runner(store: Store, workspace: str, name: str, spec: Dict[str, Any
 
 
 def run_registered(store: Store, workspace: str, runner: str, session: str, task: str,
-                   milestone: str) -> Dict[str, Any]:
+                   milestone: str, *, expected_sha: Optional[str] = None, stop: Optional[float] = None,
+                   guard: Optional[Callable[[], None]] = None) -> Dict[str, Any]:
     for name, value in (("runner", runner), ("session", session),
                         ("task", task), ("milestone", milestone)):
         identifier(value, name)
     load_policy(store, workspace)
     path = store.home / "runners.json"
-    runners = json.loads(path.read_text()) if path.exists() else {}
+    runners = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     require(workspace + ":" + runner in runners, "Runner not preauthorized")
     spec = runners[workspace + ":" + runner]
+    require(stop is None or time.monotonic() < stop, "Validator time budget exhausted")
+    if expected_sha is not None:
+        require(digest(canonical(spec).encode()) == expected_sha, "Runner authorization changed since approval")
     run_id = begin_task(store, workspace, session, task, spec["title"])
     event_id = digest(canonical([run_id, milestone]).encode())
     previous = store.db.execute("SELECT state FROM milestones WHERE id=?", (event_id,)).fetchone()
@@ -793,21 +798,31 @@ def run_registered(store: Store, workspace: str, runner: str, session: str, task
                       "uncertainties": ["Validator code changed or disappeared; no app action occurred."]})
         raise
     with store.transaction():
+        # Fingerprinting may take long enough for the user to suspend the
+        # mission, revoke the workspace, or replace the registered runner.
+        if guard is not None:
+            guard()
+        load_policy(store, workspace)
+        current = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        require(canonical(current.get(workspace + ":" + runner)) == canonical(spec),
+                "Runner authorization changed before launch")
         existing_invocation = store.db.execute("SELECT state FROM validator_invocations WHERE id=?",
                                               (event_id,)).fetchone()
         require(existing_invocation is None,
                 "Validator already started; outcome may be incomplete. Do not repeat an App operation "
                 "without reviewing task-status.")
+        timeout = 30 if stop is None else min(30, stop - time.monotonic())
+        require(timeout > 0, "Validator time budget exhausted before launch")
         store.db.execute("INSERT INTO validator_invocations VALUES (?,?,?,?)",
                          (event_id, run_id, "RUNNING", now()))
     uncertainties = ["Only the registered predicates and recorded runtime conditions."]
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         try:
             completed = subprocess.run(spec["argv"], cwd=store.workspace(workspace)["root"],
-                                       stdout=stdout, stderr=stderr, timeout=30)
+                                       stdout=stdout, stderr=stderr, timeout=timeout)
         except subprocess.TimeoutExpired:
             code, outcome = -1, "INCONCLUSIVE"
-            uncertainties.append("Validator timed out after 30 seconds.")
+            uncertainties.append(f"Validator timed out after {timeout:g} seconds.")
         else:
             code, outcome = completed.returncode, "PASS" if completed.returncode == 0 else "FAIL"
         stdout.seek(0)
@@ -902,7 +917,7 @@ def forget_workspace(store: Store, workspace: str, approve: bool, *,
                      delete_workspace_row: bool = False) -> Dict[str, Any]:
     require(approve, "Explicit approval required to forget private workspace knowledge")
     store.workspace(workspace)
-    require(store.db.execute("SELECT 1 FROM missions WHERE workspace=? AND state='RUNNING'",
+    require(store.db.execute("SELECT 1 FROM missions WHERE workspace=? AND state IN ('RUNNING','WAITING_AGENT')",
                              (workspace,)).fetchone() is None, "Pause/cancel active learning before deletion")
     require(store.db.execute("SELECT 1 FROM solution_runs WHERE workspace=? AND state='RUNNING'",
                              (workspace,)).fetchone() is None, "Review active/interrupted execution before deletion")
@@ -933,7 +948,8 @@ def forget_workspace(store: Store, workspace: str, approve: bool, *,
         store.db.execute("DELETE FROM solutions WHERE workspace=?", (workspace,))
         from .episodes import forget_episodes
         forget_episodes(store, workspace)
-        for table in ("study_events", "explanations", "strategy_events", "strategies"):
+        for table in ("study_events", "explanations", "strategy_events", "strategies",
+                      "repo_feedback", "repo_findings", "repo_files", "repo_indexes"):
             store.db.execute("DELETE FROM " + table + " WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM memo_versions WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM memos WHERE workspace=?", (workspace,))
@@ -1006,7 +1022,7 @@ def forget_workspace(store: Store, workspace: str, approve: bool, *,
 
 def prune_noise(store: Store, approve: bool, vacuum: bool = False) -> Dict[str, Any]:
     require(approve, "Explicit approval required to prune empty tool-transport milestones")
-    require(store.db.execute("SELECT 1 FROM missions WHERE state='RUNNING' LIMIT 1").fetchone() is None,
+    require(store.db.execute("SELECT 1 FROM missions WHERE state IN ('RUNNING','WAITING_AGENT') LIMIT 1").fetchone() is None,
             "Pause active learning missions before pruning")
     require(store.db.execute("SELECT 1 FROM solution_runs WHERE state='RUNNING' LIMIT 1").fetchone() is None,
             "Review active solution runs before pruning")

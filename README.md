@@ -382,6 +382,78 @@ flowchart TD
 
 ---
 
+## Learn a repository and prepare a PR
+
+Workspace registration and discovery report the available providers in `learning_capabilities`. The built-in `repository` provider recognizes Git checkouts and their subdirectories, common project markers, and supported source files in the workspace root. It interprets PR goals, plans exploration, selects approved checks, and builds the knowledge graph. NooMesh handles approval, budgets, scheduling and checkpoints. Workspaces without a matching provider can still run general learning tasks.
+
+Use a registered, authorized workspace and a new mission ID for each run. By default, NooMesh indexes the checkout locally and asks the **active Codex session** to choose what to study and explain the evidence. Use `--host copilot` for a Copilot session. Omit the goal to let the agent explore the architecture, or describe the feature and PR you have in mind. Learning saves workspace lessons and leaves the code and model weights unchanged.
+
+```sh
+llr repo-learn overview --workspace demo/generic --approve --run --wait
+llr repo-learn search-pr --workspace demo/generic --mode agent --host codex \
+  --goal "Learn the search architecture and conventions for a PR" --approve --run --wait
+llr repo-graph --workspace demo/generic --goal search --limit 8 --html "$HOME/search-graph.html"
+```
+
+In agent mode, `--wait` returns at `WAITING_AGENT`. Continue the mission in the selected agent session with the updated `local_learning` MCP server loaded. Each `local_repo_claim` returns a bounded evidence packet, candidate actions and a private lease. The agent submits its choice, tentative explanation, prediction and counterexample through `local_repo_submit`. On the final `finish` step, the agent can also submit a structured `narrative` (`repo_summary`, `capabilities`, `flows`, `architecture_notes`) grounded in indexed workspace files so the exported HTML report presents main features, concrete workflows, and the code architecture in human terms. While the result is `RUNNING`, it claims the next step. The runtime checks each choice and controls source reads and approved checks.
+
+| Mode | How planning works |
+|---|---|
+| `agent` (default) | The active Codex or Copilot session uses its own model and usage limits. NooMesh needs no model endpoint or gateway budget. Progress waits for a session to respond. |
+| `background` | The host calls a separately signed-in Codex or Copilot CLI. A dedicated profile and a positive call limit are required. The host indexes locally, sends bounded evidence for each lesson, then finishes any approved checks for lessons already studied. |
+| `static` | Local rules select topics and assemble source evidence with no model calls. Use `--mode static` for an offline run. |
+| `gateway` | For unattended model planning, authorize this workspace in `model-gateway.json` and set `--mode gateway`, `--max-model-calls` and `--max-spend-micro`. A positive call budget also selects this mode when mode is omitted. Local rules take over when the budget runs out. Uncertain billing pauses the mission for review. |
+
+For unattended CLI learning, use an absolute path to a clean profile outside the checkout. Optionally select a model with `--model`. Only `gateway` accepts a spending limit. Background calls use the signed-in account. If the CLI lacks required isolation controls, the mission pauses before sending evidence. Check the last item's reason in `llr mission-status`.
+
+```sh
+llr repo-learn nightly --workspace demo/generic --mode background --host codex \
+  --profile "$HOME/.noomesh-codex" --max-model-calls 4 --approve --run --wait
+```
+
+Agent integrations can also use the CLI. Keep the claim private. For each `CLAIMED` step, copy the single-use `lease` and choose a `next` key from `packet.actions`. Submit the following JSON shape through standard input. Repeat only while submission returns `RUNNING`.
+
+```sh
+llr repo-claim search-pr --workspace demo/generic --host codex
+llr repo-submit search-pr --workspace demo/generic --host codex < submission.json
+```
+
+```json
+{
+  "lease": "<lease from this claim>",
+  "report": {
+    "next": "<one offered action key>",
+    "inference": "Both search entry points appear to call the same normalizer.",
+    "expected": "Changing case preserves the matches for either entry point.",
+    "falsifier": "One entry point bypasses normalization for cached results."
+  }
+}
+```
+
+After learning, open the private HTML snapshot outside Git to explore callers, dependencies, nearby examples, tests, design hypotheses and checks. Source links open the cited lines in VS Code. Omit `--html` for JSON, or pass `--subject` with a symbol ID or unique name. Export again after learning to refresh the snapshot.
+
+* **Control a run.** Omit `--approve --run --wait` to draft a mission. Inspect it with `llr mission-status overview`, then use `llr mission-control overview approve --approve` and `llr mission-control overview start`. The host also supports `pause`, `resume --approve` and `cancel`. Completion describes the queue. Check the last step for its stop reason and any unchecked subjects.
+* **Check coverage.** Defaults allow 8 steps including indexing, 120 seconds, 250 file reads and 16 MiB of new reads. Use `--max-items`, `--max-seconds`, `--max-files` and `--max-bytes` to adjust them. Later runs resume unfinished directories, prioritize pending files for the new goal and reuse unchanged summaries. Check `coverage.pending`, `coverage.remaining_dirs`, `coverage.partial` and `coverage.formats` before generalizing. Python uses the AST, Kotlin and Java use structural heuristics, and other recognized languages have declaration or file summaries. Dynamic dispatch and unresolved references can leave gaps.
+* **Reuse a lesson.** Add `--share` at mission creation to make current lessons available to future local agent sessions in this workspace. `STATIC` describes the source evidence, even when a model explained it. New evidence can invalidate a lesson (`STALE`), and a correction, exception or counterexample can hold it for review (`REVIEW`). Record feedback with `llr repo-feedback <finding-id> --workspace demo/generic --kind correct --note "Explain the exception"`. Optionally cite a workspace-relative `--path` and `--line` together. Other kinds are `exception`, `adopted` and `helpful`.
+
+### Check a prediction against a running app
+
+When the workspace already has an approved validator, pass `--checks /path/to/checks.json` to `repo-learn`. Supply one prediction per runner. Replace these sample values with the indexed symbol, registered observation pointer and actual build conditions.
+
+```json
+[
+  {
+    "subject": "search.find_results",
+    "runner": "check-results",
+    "pointer": "/ready",
+    "expected": true,
+    "conditions": {"artifact_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+  }
+]
+```
+
+Approval binds the runner configuration. The mission studies the subject first, then checks the prediction against a signed observation under matching conditions. A result of `SUPPORTED` or `REFUTED` applies only to that prediction. A counterexample prioritizes related code for further study within the remaining budget. Missing evidence or mismatched conditions yield `INCONCLUSIVE`. Without checks the mission performs source analysis only.
+
 ## Essential CLI & MCP Reference
 
 ### Everyday CLI Commands
@@ -467,6 +539,10 @@ llr teams-network --auto-pause-private-ip --approve  # Restore default private-I
 
 | MCP Tool | Purpose |
 |---|---|
+| `local_repo_learn` | Draft a repository mission with an optional goal for human approval. |
+| `local_repo_claim` | Claim one evidence packet for an approved, started mission on the selected host. |
+| `local_repo_submit` | Submit a single-use lease and a report with `next`, `inference`, `expected` and `falsifier`. |
+| `local_repo_graph` | Read current lessons explicitly shared with this workspace, filtered by goal or symbol. |
 | `local_learning_search` | Salience-gated search across `Memo`, `Claim`, and candidate milestones for the discovered workspace. |
 | `local_experience_context` | Progressive `L0 / L1 / L2 / L3` memory packets with pinned knowledge revisions and byte-bounded pagination. |
 | `local_experience_route` | Deterministic check whether an approved `P/R/Q` contract covers the exact request and parameter enum. |
