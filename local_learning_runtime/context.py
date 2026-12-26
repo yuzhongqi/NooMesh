@@ -21,23 +21,25 @@ PLATFORM_ANCHORS = {
         re.I,
     ),
 }
-DERIVED_THEME_IDS = {"claim", "solution", "memo", "legacy", "candidate"}
+DERIVED_THEME_IDS = {"claim", "solution", "memo", "reference", "legacy", "candidate"}
 
 
 def kind_tier(card: Dict[str, Any]) -> int:
     kind = card["kind"]
     reuse = card.get("reuse")
     if reuse == "BLOCKED":
-        return 3
+        return 4
     if kind == "solution":
         return 0
     if kind == "memo":
         return 1
     if kind == "claim":
         return 2 if reuse == "SOFT_DRIFT" else 1
+    if kind == "reference":
+        return 3
     if kind == "legacy":
-        return 4
-    return 5
+        return 5
+    return 6
 
 
 def _theme_anchor_bytes(store: Store, workspace: str, members: List[str]) -> int:
@@ -127,8 +129,16 @@ def knowledge_revision(store: Store) -> str:
         "SELECT * FROM memory_policies ORDER BY workspace,kind,subject")]
     rulepacks = [list(row) for row in store.db.execute(
         "SELECT workspace,id,version,lifecycle,fingerprint FROM rulepacks ORDER BY workspace,id")]
+    repo_refs = [list(row) for row in store.db.execute(
+        "SELECT workspace,id,kind,created_at FROM repo_findings "
+        "WHERE kind IN ('lesson','narrative') AND json_extract(body,'$.share')=1 ORDER BY workspace,id")]
+    repo_idx = [list(row) for row in store.db.execute(
+        "SELECT workspace,revision,updated_at FROM repo_indexes ORDER BY workspace")]
+    repo_fb = [list(row) for row in store.db.execute(
+        "SELECT workspace,finding,id,kind FROM repo_feedback ORDER BY workspace,finding,id")]
     return digest(canonical([store.revision(), solutions, memos, themes, legacy,
-                             milestones, preferences, cases, policies, rulepacks]).encode())
+                             milestones, preferences, cases, policies, rulepacks,
+                             repo_refs, repo_idx, repo_fb]).encode())
 
 
 def build_view(store: Store) -> Dict[str, Any]:
@@ -191,14 +201,31 @@ def build_view(store: Store) -> Dict[str, Any]:
                           "title": event["title"], "summary": preview[:2000],
                           "summary_truncated": len(preview) > 2000,
                           "conditions": event["conditions"], "status": row["state"], "detail": event}
+    from .repo_graph import shared_references
+    for ws_row in store.db.execute("SELECT id FROM workspaces ORDER BY id"):
+        ws_id = ws_row["id"]
+        try:
+            ref_items = shared_references(store, ws_id)
+        except (RuntimeErrorBase, OSError, ValueError):
+            ref_items = []
+        for ref in ref_items:
+            node_id = "reference:" + ws_id + ":" + ref["id"]
+            nodes[node_id] = {
+                "id": node_id, "workspace": ws_id, "kind": "reference",
+                "ref_kind": ref["ref_kind"], "title": ref["title"], "summary": ref["summary"],
+                "conditions": {"verification": "static_only", "revision": ref["revision"],
+                               "anchors": ref["anchors"]},
+                "status": "UNVERIFIED_REFERENCE", "not_runtime_verified": True,
+                "detail": ref["detail"],
+            }
     themes = {}
     for row in store.db.execute("SELECT * FROM themes"):
         themes[row["workspace"] + ":" + row["id"]] = dict(
             json.loads(row["body"]), workspace=row["workspace"])
     for workspace in [row["id"] for row in store.db.execute("SELECT id FROM workspaces")]:
         for kind, title in (("claim", "运行观察"), ("solution", "解决流程"),
-                            ("memo", "规则与避坑"), ("legacy", "历史线索"),
-                            ("candidate", "待验证记录")):
+                            ("memo", "规则与避坑"), ("reference", "参考待验证"),
+                            ("legacy", "历史线索"), ("candidate", "待验证记录")):
             members = [node_id for node_id, node in nodes.items()
                        if node["workspace"] == workspace and node["kind"] == kind]
             themes.setdefault(workspace + ":" + kind, {
@@ -321,6 +348,16 @@ def packet(store: Store, cwd: Path, query: str, session: str, level: int = 2,
                             card["anchor_drift"] = ver["anchor_drift"]
                     except (RuntimeErrorBase, OSError, ValueError) as exc:
                         card["reuse"], card["reason"] = "BLOCKED", str(exc)
+                elif item["kind"] == "reference":
+                    from .repo_graph import verify_reference_live
+                    try:
+                        verify_reference_live(store, node_ws, item["detail"]["id"])
+                        card["reuse"] = "UNVERIFIED_REFERENCE"
+                        card["not_runtime_verified"] = True
+                        card["reason"] = ("Static source-bound reference; not runtime-verified. "
+                                          "Prefer verified Memos/Claims if conflicting.")
+                    except (RuntimeErrorBase, OSError, ValueError) as exc:
+                        card["reuse"], card["reason"] = "BLOCKED", str(exc)
                 if item["kind"] in ("claim", "solution", "memo"):
                     detail = item["detail"]
                     subject = detail["spec"]["id"]
@@ -379,6 +416,19 @@ def packet(store: Store, cwd: Path, query: str, session: str, level: int = 2,
                     candidate["reuse"] = reuse
                 candidate["memory"] = {"status": health["status"], "last_verified_at": health["last_verified_at"],
                                        "revalidate_by": health["revalidate_by"], "reasons": health["reasons"]}
+        elif item["kind"] == "reference":
+            from .repo_graph import verify_reference_live
+            try:
+                verify_reference_live(store, node_ws, detail["id"])
+                ref_reuse = "UNVERIFIED_REFERENCE"
+                ref_reason = ("Static source-bound reference; not runtime-verified. "
+                              "Prefer verified Memos/Claims if conflicting.")
+            except (RuntimeErrorBase, OSError, ValueError) as exc:
+                ref_reuse, ref_reason = "BLOCKED", str(exc)
+            for candidate in candidates:
+                candidate["reuse"] = ref_reuse
+                candidate["not_runtime_verified"] = True
+                candidate["reason"] = ref_reason
     result = {"schema": "llr.context.v1", "workspace": workspace,
               "execution_pid": os.getpid(),
               "revision": view["revision"], "current_revision": knowledge_revision(store),
