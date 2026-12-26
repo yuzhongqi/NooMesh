@@ -395,7 +395,7 @@ llr repo-learn search-pr --workspace demo/generic --mode agent --host codex \
 llr repo-graph --workspace demo/generic --goal search --limit 8 --html "$HOME/search-graph.html"
 ```
 
-In agent mode, `--wait` returns at `WAITING_AGENT`. Continue the mission in the selected agent session with the updated `local_learning` MCP server loaded. Each `local_repo_claim` returns a bounded evidence packet, candidate actions and a private lease. The agent submits its choice, tentative explanation, prediction and counterexample through `local_repo_submit`. While the result is `RUNNING`, it claims the next step. The runtime checks each choice and controls source reads and approved checks.
+In agent mode, `--wait` returns at `WAITING_AGENT`. Continue the mission in the selected agent session with the updated `local_learning` MCP server loaded. Each `local_repo_claim` returns a bounded evidence packet, candidate actions and a private lease. The agent submits its choice, tentative explanation, prediction and counterexample through `local_repo_submit`. On the final `finish` step, the agent can also submit a structured `narrative` (`repo_summary`, `capabilities`, `flows`, `architecture_notes`) grounded in indexed workspace files so the exported HTML report presents main features, concrete workflows, and the code architecture in human terms. While the result is `RUNNING`, it claims the next step. The runtime checks each choice and controls source reads and approved checks.
 
 | Mode | How planning works |
 |---|---|

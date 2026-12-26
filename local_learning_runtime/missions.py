@@ -576,7 +576,9 @@ def submit_agent(store, workspace, host, mission, lease, report, *, capability):
             return provider.response(mission_status(store, mission))
         store.db.execute("RELEASE agent_submit")
         _checkpoint(store, current, item, result, "DONE", "RUNNING", next_item, planned=True)
-        return provider.response(mission_status(store, mission), next=result["next"], finding=result.get("finding"))
+        extra = {"narrative": result["narrative"]} if result.get("narrative") else {}
+        return provider.response(mission_status(store, mission), next=result["next"],
+                                 finding=result.get("finding"), **extra)
 
 
 def expire_waiting(store):

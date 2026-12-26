@@ -22,7 +22,7 @@ from .platform_compat import (IS_POSIX, detached_popen_kwargs, is_lock_held,
 from . import __version__
 
 MAX_FRAME = 256_000
-REPO_AGENT_PROTOCOL = 1
+REPO_AGENT_PROTOCOL = 2
 
 
 def endpoint(home: Path) -> Path:

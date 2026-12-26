@@ -35,6 +35,7 @@ For a started mission offered to this host, call `local_repo_claim` with its wor
 - `inference` explains the current evidence in the reader's language, citing source locations when available.
 - `expected` predicts an observable outcome.
 - `falsifier` describes what would contradict the explanation.
+- When `next` is `"finish"`, include `narrative` (`repo_summary`, `capabilities`, `flows`, `architecture_notes`) summarizing for humans what main features the repository builds, how each works as a concrete flowchart, and how the code architecture carries them, citing indexed workspace paths.
 
 While submission returns `RUNNING`, claim the next step. Leave checks to the runtime and distinguish source evidence, hypotheses and observed results in the recap. Use `local_repo_graph` to retrieve current lessons shared with this workspace for a later PR.
 

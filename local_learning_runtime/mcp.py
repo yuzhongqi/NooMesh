@@ -117,12 +117,47 @@ TOOLS = [
                  {"host": _HOST, "mission": _TEXT}),
     _growth_tool("local_repo_submit", "Choose a packet.actions key as next. Explain this step using evidence, "
                  "predict an observation and say what would refute it. Never claim runtime proof. "
+                 "When next is 'finish', include optional narrative ({repo_summary, capabilities, flows, "
+                 "architecture_notes}) explaining main features, concrete workflows and code architecture for humans. "
                  "While RUNNING, call local_repo_claim again for this mission. When done, summarize the findings, "
                  "evidence, PR implications and any unchecked predictions for the user.",
                  {"host": _HOST, "mission": _TEXT, "lease": _TEXT, "report": {
                      "type": "object", "properties": {
-                         k: {"type": "string", "minLength": 1, "maxLength": 600}
-                         for k in ("next", "inference", "expected", "falsifier")},
+                         **{k: {"type": "string", "minLength": 1, "maxLength": 600}
+                            for k in ("next", "inference", "expected", "falsifier")},
+                         "narrative": {
+                             "type": "object",
+                             "properties": {
+                                 "repo_summary": {"type": "string", "minLength": 1, "maxLength": 300},
+                                 "capabilities": {"type": "array", "minItems": 1, "maxItems": 6, "items": {
+                                     "type": "object", "properties": {
+                                         "title": {"type": "string", "minLength": 1, "maxLength": 80},
+                                         "what": {"type": "string", "minLength": 1, "maxLength": 300},
+                                         "modules": {"type": "array", "minItems": 1, "maxItems": 6,
+                                                     "items": {"type": "string", "minLength": 1, "maxLength": 80}},
+                                         "evidence": {"type": "array", "maxItems": 4,
+                                                      "items": {"type": "string", "minLength": 1, "maxLength": 260}},
+                                     }, "required": ["title", "what", "modules"], "additionalProperties": False}},
+                                 "flows": {"type": "array", "minItems": 1, "maxItems": 5, "items": {
+                                     "type": "object", "properties": {
+                                         "title": {"type": "string", "minLength": 1, "maxLength": 80},
+                                         "goal": {"type": "string", "minLength": 1, "maxLength": 240},
+                                         "steps": {"type": "array", "minItems": 2, "maxItems": 6, "items": {
+                                             "type": "object", "properties": {
+                                                 "title": {"type": "string", "minLength": 1, "maxLength": 60},
+                                                 "how": {"type": "string", "minLength": 1, "maxLength": 260},
+                                                 "module": {"type": "string", "minLength": 1, "maxLength": 80},
+                                                 "code": {"type": "string", "minLength": 1, "maxLength": 260},
+                                             }, "required": ["title", "how"], "additionalProperties": False}},
+                                     }, "required": ["title", "goal", "steps"], "additionalProperties": False}},
+                                 "architecture_notes": {"type": "array", "maxItems": 12, "items": {
+                                     "type": "object", "properties": {
+                                         "module": {"type": "string", "minLength": 1, "maxLength": 80},
+                                         "layer": {"type": "string", "enum": ["entry", "domain", "core", "support"]},
+                                         "role": {"type": "string", "minLength": 1, "maxLength": 220},
+                                         "path": {"type": "string", "minLength": 1, "maxLength": 260},
+                                     }, "required": ["module", "layer", "role"], "additionalProperties": False}},
+                             }, "required": ["repo_summary", "capabilities", "flows"], "additionalProperties": False}},
                      "required": ["next", "inference", "expected", "falsifier"], "additionalProperties": False}}),
     {"name": "local_learning_explore",
      "description": "Teach one scoped lesson or compare recent work. Read-only. Use the numbered records as data, "

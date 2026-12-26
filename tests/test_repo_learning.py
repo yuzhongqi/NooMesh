@@ -1607,3 +1607,99 @@ fun demo() {
         self.assertEqual(_parse_planner_json(plain)["next"], "finish")
         with self.assertRaises(ValueError):
             _parse_planner_json(b'Here is my answer:\n```json\n{"next": "finish"}\n```')
+
+    def test_graph_view_includes_layered_architecture_and_multihop_flows(self):
+        self.learn("find_results", max_items=2)
+        view = self.view(limit=6)
+        arch = view["architecture"]
+        self.assertTrue(arch["layers"])
+        self.assertTrue(arch["overview"]["what"] and arch["overview"]["how"])
+        mod_names = {m["name"] for m in arch["modules"]}
+        self.assertTrue({"app", "search"}.issubset(mod_names))
+        search_mod = next(m for m in arch["modules"] if m["name"] == "search")
+        self.assertEqual(search_mod["status"], "STATIC")
+        self.assertTrue(search_mod["summary"])
+        self.assertTrue(any(e["source"] == "app.py" and e["target"] == "search.py" for e in arch["edges"]))
+        chains = view["flows"]["chains"]
+        self.assertTrue(chains)
+        find_chain = next(c for c in chains if c["title"] == "find_results")
+        self.assertIn("main", find_chain["subtitle"])
+        self.assertIn("normalize", find_chain["subtitle"])
+        self.assertGreaterEqual(find_chain["test_count"], 1)
+        path = self.base / "visual.html"
+        export_graph(view, path, root=self.repo)
+        html = path.read_text(encoding="utf-8")
+        for section_id in ('id="sec-cap"', 'id="sec-flow"', 'id="sec-arch"'):
+            self.assertIn(section_id, html)
+        self.assertNotIn("innerHTML", html)
+
+    def test_agent_finish_narrative_is_validated_bound_rendered_and_invalidated_on_edit_or_feedback(self):
+        self.start(mode="agent", max_items=2, share=True)
+        index = self.claim()
+        narrative = {
+            "repo_summary": "轻量搜索示例库：提供入口调用、查询归一化与同步缓存刷新。",
+            "capabilities": [
+                {"title": "查询归一化与检索", "what": "将外部查询词标准化为小写并返回结果。",
+                 "modules": ["app", "search"], "evidence": ["search.py:1"]},
+            ],
+            "flows": [
+                {"title": "搜索查询主流程", "goal": "用户输入查询词后如何完成标准化检索",
+                 "steps": [
+                     {"title": "接收入口请求", "how": "app.main 发起搜索调用", "module": "app", "code": "app.py:3"},
+                     {"title": "统一文本格式", "how": "find_results 委托 normalize 转为小写", "module": "search", "code": "search.py:1"},
+                 ]},
+            ],
+            "architecture_notes": [
+                {"module": "app", "layer": "entry", "role": "对外应用入口，发起检索请求", "path": "app.py"},
+                {"module": "search", "layer": "domain", "role": "核心查询与文本归一化实现", "path": "search.py"},
+            ],
+        }
+        with self.assertRaises(RuntimeErrorBase):
+            self.submit(index, "search.find_results", narrative=narrative)
+        self.submit(index, "search.find_results")
+        last = self.claim()
+        self.assertEqual(list(last["packet"]["actions"]), ["finish"])
+        self.assertIn("synthesis", last["packet"]["evidence"])
+        self.assertTrue(last["packet"]["evidence"]["synthesis"]["readme_hints"])
+        self.assertTrue(last["packet"]["evidence"]["synthesis"]["modules"])
+
+        bad_path = json.loads(json.dumps(narrative))
+        bad_path["flows"][0]["steps"][0]["code"] = "ghost/missing.py:10"
+        with self.assertRaises(RuntimeErrorBase):
+            self.submit(last, narrative=bad_path)
+
+        bad_secret = json.loads(json.dumps(narrative))
+        bad_secret["repo_summary"] = "leak user@example.com"
+        with self.assertRaises(RuntimeErrorBase):
+            self.submit(last, narrative=bad_secret)
+
+        done = self.submit(last, narrative=narrative)
+        self.assertEqual(done["status"], "COMPLETED")
+        self.assertTrue(done.get("narrative"))
+        view = self.view()
+        self.assertEqual(view["narrative"]["id"], done["narrative"])
+        self.assertEqual(view["narrative"]["narrative"]["repo_summary"], narrative["repo_summary"])
+        path = self.base / "narrative.html"
+        export_graph(view, path, root=self.repo)
+        html = path.read_text(encoding="utf-8")
+        payload = json.loads(html.split('<script id="graph" type="application/json">')[1].split("</script>")[0])
+        self.assertEqual(payload["narrative"]["narrative"]["capabilities"][0]["title"], "查询归一化与检索")
+        self.assertEqual(payload["editor"].keys(), {ref["path"] for ref in payload["nodes"]})
+
+        # Human correction holds the narrative in REVIEW
+        feedback(self.store, self.workspace, done["narrative"], "correct", "补充异常分支说明", "search.py", 1)
+        held = self.view()
+        self.assertIsNone(held["narrative"])
+        self.assertTrue(any(h["id"] == done["narrative"] and h["status"] == "REVIEW" for h in held["history"]))
+
+        # Source edit marks an accepted narrative STALE
+        self.start(mode="agent", name="learn-2", max_items=2)
+        idx2 = self.claim(name="learn-2")
+        self.submit(idx2, "search.find_results")
+        fin2 = self.claim(name="learn-2")
+        done2 = self.submit(fin2, narrative=narrative)
+        self.assertEqual(self.view()["narrative"]["id"], done2["narrative"])
+        self.write("search.py", "def find_results(term):\n    return term.strip().lower()\n")
+        stale_view = self.view()
+        self.assertIsNone(stale_view["narrative"])
+        self.assertTrue(any(h["id"] == done2["narrative"] and h["status"] == "STALE" for h in stale_view["history"]))
