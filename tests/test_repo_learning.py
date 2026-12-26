@@ -1703,3 +1703,88 @@ fun demo() {
         stale_view = self.view()
         self.assertIsNone(stale_view["narrative"])
         self.assertTrue(any(h["id"] == done2["narrative"] and h["status"] == "STALE" for h in stale_view["history"]))
+
+    def test_shared_repo_knowledge_enters_unified_taxonomy_as_unverified_reference_below_verified_memos(self):
+        from local_learning_runtime.context import packet
+        from local_learning_runtime.learning import search
+        from local_learning_runtime.memos import propose_memo
+
+        # 1) Unshared repo findings never leak into unified search or experience context.
+        self.learn("find_results", name="private-run", max_items=2, share=False)
+        self.assertFalse([m for m in search(self.store, self.repo, "find_results", "s-priv")["matches"]
+                          if m["kind"] == "reference"])
+        ctx_priv = packet(self.store, self.repo, "find_results", "s-priv", level=2)
+        self.assertFalse([i for i in ctx_priv["items"] if i["kind"] == "reference"])
+
+        # 2) Shared lesson + narrative enter search & context L0/L1/L2/L3 as UNVERIFIED_REFERENCE.
+        self.start(mode="agent", name="shared-run", max_items=2, share=True)
+        idx = self.claim(name="shared-run")
+        self.submit(idx, "search.find_results")
+        fin = self.claim(name="shared-run")
+        narrative = {
+            "repo_summary": "示例检索仓库：负责 find_results 归一化搜索。",
+            "capabilities": [
+                {"title": "查询归一化", "what": "将 find_results 输入转小写。",
+                 "modules": ["app", "search"], "evidence": ["search.py:1"]},
+            ],
+            "flows": [
+                {"title": "检索主流程", "goal": "执行 find_results 查询",
+                 "steps": [
+                     {"title": "入口调用", "how": "app.main 发起检索", "module": "app", "code": "app.py:3"},
+                     {"title": "规范化处理", "how": "search.find_results 转小写", "module": "search", "code": "search.py:1"},
+                 ]},
+            ],
+            "architecture_notes": [
+                {"module": "search", "layer": "domain", "role": "核心搜索与归一化", "path": "search.py"},
+            ],
+        }
+        done = self.submit(fin, narrative=narrative)
+        self.assertEqual(done["status"], "COMPLETED")
+
+        # 3) Verified Memo strictly outranks UNVERIFIED_REFERENCE on the same query.
+        memo_spec = {
+            "schema": "llr.memo.v2", "id": "memo-search-rule", "workspace": self.workspace,
+            "kind": "rule", "title": "find_results 必须先做输入归一化",
+            "when": "修改 search.find_results 时", "rule": "所有入口统一经 normalize 处理",
+            "trap": "绕过 normalize 会导致大小写不敏感失效",
+            "lesson": {"basis": "observed", "why": "单测验证了大写输入转小写", "transfer": "新增入口沿用 normalize"},
+            "verification": {"method": "test_case", "summary": "tests/test_search.py 通过",
+                             "anchors": [{"path": "search.py", "sha256": file_digest(self.repo / "search.py"),
+                                          "symbols": ["find_results"]}]},
+        }
+        propose_memo(self.store, memo_spec, 0, True)
+
+        sr = search(self.store, self.repo, "find_results", "s-rank")["matches"]
+        kinds = [m["kind"] for m in sr]
+        self.assertIn("memo", kinds)
+        self.assertIn("reference", kinds)
+        self.assertLess(kinds.index("memo"), kinds.index("reference"))
+        ref_cards = [m for m in sr if m["kind"] == "reference"]
+        self.assertTrue(all(r["status"] == "UNVERIFIED_REFERENCE" and r["not_runtime_verified"] for r in ref_cards))
+        self.assertIn("narrative", {r["ref_kind"] for r in ref_cards})
+        self.assertIn("lesson", {r["ref_kind"] for r in ref_cards})
+
+        l0 = packet(self.store, self.repo, "find_results", "s-l0", level=0)
+        ref_theme = next(t for t in l0["items"] if t["id"] == "reference")
+        self.assertEqual(ref_theme["title"], "参考待验证")
+        self.assertGreaterEqual(ref_theme["count"], 2)
+
+        l2 = packet(self.store, self.repo, "find_results", "s-l2", level=2)
+        l2_kinds = [i["kind"] for i in l2["items"]]
+        self.assertLess(l2_kinds.index("memo"), l2_kinds.index("reference"))
+        ref_node = next(i for i in l2["items"] if i["kind"] == "reference")
+        self.assertEqual(ref_node["reuse"], "UNVERIFIED_REFERENCE")
+        self.assertTrue(ref_node["not_runtime_verified"])
+
+        l3 = packet(self.store, self.repo, "find_results", "s-l3", level=3,
+                    node=ref_node["id"], revision=l2["revision"])
+        self.assertTrue(l3["items"])
+        self.assertEqual(l3["items"][0]["reuse"], "UNVERIFIED_REFERENCE")
+
+        # 4) Source edit live-blocks pinned L2/L3 reference and hides it from fresh search.
+        self.write("search.py", "def find_results(term):\n    return term.strip().lower()\n")
+        l3_stale = packet(self.store, self.repo, "find_results", "s-l3-stale", level=3,
+                          node=ref_node["id"], revision=l2["revision"])
+        self.assertEqual(l3_stale["items"][0]["reuse"], "BLOCKED")
+        sr_stale = search(self.store, self.repo, "find_results", "s-stale")["matches"]
+        self.assertFalse([m for m in sr_stale if m["kind"] == "reference"])

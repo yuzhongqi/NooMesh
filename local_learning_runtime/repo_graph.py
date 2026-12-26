@@ -1019,6 +1019,88 @@ def shared_brief(store, workspace, goal="", subject=None, limit=6, *, budget=MAX
     return result
 
 
+def shared_references(store, workspace, *, limit=48):
+    """Return explicitly shared, current, non-disputed repository knowledge as UNVERIFIED_REFERENCE entries."""
+    if not store.db.execute("SELECT 1 FROM repo_indexes WHERE workspace=?", (workspace,)).fetchone():
+        return []
+    load_policy(store, workspace)
+    graph = RepoGraph(store, workspace)
+    review = disputed_versions(store, workspace)
+    refs = []
+    # Include latest valid shared repo narrative first (if any).
+    narr_rows = store.db.execute(
+        "SELECT * FROM repo_findings WHERE workspace=? AND kind='narrative' "
+        "AND json_extract(body,'$.share')=1 ORDER BY rowid DESC LIMIT 4",
+        (workspace,)).fetchall()
+    for row in narr_rows:
+        record = dict(json.loads(row["body"]), id=row["id"], kind=row["kind"], created_at=row["created_at"])
+        if not graph.matches(record) or record["id"] in review:
+            continue
+        narr = record.get("narrative") or {}
+        cap_titles = [c["title"] for c in narr.get("capabilities", ())[:4]]
+        flow_titles = [f["title"] for f in narr.get("flows", ())[:4]]
+        summary_parts = [narr.get("repo_summary", "")]
+        if cap_titles:
+            summary_parts.append("核心功能: " + "、".join(cap_titles))
+        if flow_titles:
+            summary_parts.append("核心流程: " + "、".join(flow_titles))
+        anchors = [r["path"] for r in record.get("evidence", ())[:8]]
+        refs.append({
+            "id": record["id"], "ref_kind": "narrative", "workspace": workspace,
+            "title": f"仓库架构与流程综述 · {workspace}",
+            "summary": " | ".join(p for p in summary_parts if p)[:800],
+            "anchors": anchors, "revision": record.get("revision", graph.revision),
+            "commit": record.get("commit"), "created_at": record["created_at"],
+            "detail": {"id": record["id"], "ref_kind": "narrative", "status": "UNVERIFIED_REFERENCE",
+                       "not_runtime_verified": True, "narrative": narr, "anchors": anchors,
+                       "revision": record.get("revision", graph.revision), "commit": record.get("commit")},
+        })
+        break
+
+    # Include deduplicated shared per-symbol lessons.
+    items, _ = findings(store, workspace, graph, limit=limit, share_only=True, review=review)
+    seen_subjects = set()
+    for item in items:
+        if item["subject"] in seen_subjects:
+            continue
+        seen_subjects.add(item["subject"])
+        focus = item["focus"]
+        interp = item.get("interpretation", {})
+        lead = interp.get("inference") or item.get("inference") or ""
+        facts = " ".join(item.get("facts", ())[:2])
+        summary_text = (lead + (" " + facts if facts else "")).strip()[:600]
+        anchor = f"{focus['path']}:{focus['line']}"
+        brief = _brief_lesson(item)
+        brief.update(ref_kind="lesson", status="UNVERIFIED_REFERENCE", not_runtime_verified=True)
+        refs.append({
+            "id": item["id"], "ref_kind": "lesson", "workspace": workspace,
+            "subject": focus["name"], "title": f"{focus['name']} ({anchor})",
+            "summary": summary_text, "anchors": [anchor],
+            "revision": item.get("revision", graph.revision), "commit": item.get("commit"),
+            "created_at": item["created_at"], "detail": brief,
+        })
+        if len(refs) >= limit:
+            break
+    return refs
+
+
+def verify_reference_live(store, workspace, finding_id):
+    """Live-verify a shared reference against disk stamps, graph relations, and human feedback."""
+    load_policy(store, workspace)
+    row = store.db.execute(
+        "SELECT * FROM repo_findings WHERE workspace=? AND id=? AND kind IN ('lesson','narrative') "
+        "AND json_extract(body,'$.share')=1",
+        (workspace, finding_id)).fetchone()
+    require(row is not None, "Shared repository reference unavailable or revoked")
+    graph = RepoGraph(store, workspace)
+    record = dict(json.loads(row["body"]), id=row["id"], kind=row["kind"], created_at=row["created_at"])
+    require(graph.matches(record), "Repository source changed; reference is stale")
+    require(record["id"] not in disputed_versions(store, workspace),
+            "Repository reference held for review due to correction or counterexample")
+    return {"id": record["id"], "kind": record["kind"], "status": "UNVERIFIED_REFERENCE",
+            "not_runtime_verified": True}
+
+
 def home_summary(store, workspace):
     index = store.db.execute("SELECT revision FROM repo_indexes WHERE workspace=?", (workspace,)).fetchone()
     if not index:

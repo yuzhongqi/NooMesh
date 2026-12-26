@@ -652,6 +652,37 @@ def search(store: Store, cwd: Path, query: str, session: str,
                                        "summary": canonical(body["observation"])[:1500],
                                        "reuse": row["state"], "reason": row["reason"],
                                        "conditions": body["conditions"]}))
+    from .repo_graph import shared_references
+    seen_ref_ids = set()
+    for ws_item in scope_workspaces:
+        try:
+            ref_items = shared_references(store, ws_item)
+        except (RuntimeErrorBase, OSError, ValueError):
+            ref_items = []
+        for ref in ref_items:
+            if ref["id"] in seen_ref_ids:
+                continue
+            header_str = " ".join((ref["id"], ref["title"], " ".join(ref["anchors"])))
+            score = relevance_score(
+                terms,
+                tokenize(" ".join((header_str, ref["summary"]))),
+                tokenize(header_str),
+            )
+            if score == 0:
+                continue
+            seen_ref_ids.add(ref["id"])
+            ref_card = {
+                "id": ref["id"], "kind": "reference", "ref_kind": ref["ref_kind"],
+                "title": ref["title"], "summary": ref["summary"],
+                "anchors": ref["anchors"], "revision": ref["revision"],
+                "status": "UNVERIFIED_REFERENCE", "reuse": "UNVERIFIED_REFERENCE",
+                "not_runtime_verified": True,
+                "reason": ("Static source-bound reference; not runtime-verified. "
+                           "Prefer verified Memos/Claims if conflicting."),
+            }
+            if ws_item != workspace:
+                ref_card["workspace"] = ws_item
+            candidates.append((score, ref_card))
     def _search_rank(entry):
         score, card = entry
         kind = card["kind"]
@@ -662,10 +693,12 @@ def search(store: Store, cwd: Path, query: str, session: str,
             tier = 0
         elif kind == "published" and reuse == "SOFT_DRIFT":
             tier = 1
-        elif kind in ("published", "memo"):
+        elif kind == "reference" and reuse == "UNVERIFIED_REFERENCE":
             tier = 2
-        else:
+        elif kind in ("published", "memo"):
             tier = 3
+        else:
+            tier = 4
         successes = card.get("memory", {}).get("usage", {}).get("counts", {}).get("verified_success", 0)
         return (tier, -score, -min(3, successes), card["id"])
     candidates.sort(key=_search_rank)
