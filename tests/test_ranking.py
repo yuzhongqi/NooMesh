@@ -2,11 +2,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from local_learning_runtime.activity import activity_cooccurrences, record_artifacts
 from local_learning_runtime.context import packet
 from local_learning_runtime.core import Store, file_digest
-from local_learning_runtime.learning import authorize, search
+from local_learning_runtime.learning import authorize, forget_workspace, search
 from local_learning_runtime.memos import propose_memo
-from local_learning_runtime.ranking import compute_cooccurrence, cooccurrence_score, term_doc_stats
+from local_learning_runtime.ranking import (compute_cooccurrence, cooccurrence_score, merge_cooccurrence,
+                                            select_balanced_by_bucket, term_doc_stats)
 
 
 class RankingAndCooccurrenceTests(unittest.TestCase):
@@ -94,6 +96,56 @@ class RankingAndCooccurrenceTests(unittest.TestCase):
 
                 l2 = packet(store, docs, query, "s-noncode-l2", level=2)
                 self.assertEqual(l2["items"][0]["id"], f"memo:{ws}:memo-travel-reimburse")
+            finally:
+                store.close()
+
+    def test_select_balanced_by_bucket_prevents_single_directory_monopoly(self):
+        # 50 high-scoring noise items in bucket "big", followed by items in "small_a" and "small_b".
+        items = [("big", i) for i in range(50)] + [("small_a", i) for i in range(6)] + [("small_b", i) for i in range(6)]
+        selected = select_balanced_by_bucket(items, lambda x: x[0], limit=30, soft_cap_ratio=0.2, min_bucket_cap=10)
+        self.assertEqual(len(selected), 30)
+        buckets = [b for b, _ in selected]
+        self.assertEqual(buckets.count("small_a"), 6)
+        self.assertEqual(buckets.count("small_b"), 6)
+        self.assertEqual(buckets.count("big"), 18)
+
+    def test_merge_cooccurrence_fuses_sources_and_ranks_dual_confirmed_pairs_first(self):
+        git_g = {"a.py": [{"path": "b.py", "count": 2, "confidence": 0.5},
+                          {"path": "c.py", "count": 3, "confidence": 0.75}]}
+        act_g = {"a.py": [{"path": "b.py", "count": 2, "confidence": 0.67},
+                          {"path": "d.md", "count": 2, "confidence": 0.8}]}
+        merged = merge_cooccurrence(("git", git_g), ("activity", act_g))
+        self.assertEqual(merged["a.py"][0]["path"], "b.py")
+        self.assertEqual(merged["a.py"][0]["source"], "git+activity")
+        self.assertEqual(merged["a.py"][0]["count"], 4)
+        self.assertIn("d.md", [e["path"] for e in merged["a.py"]])
+
+    def test_core_activity_artifacts_builds_cooccurrence_in_non_code_workspace_and_filters_secrets(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            docs = base / "product_docs"
+            docs.mkdir()
+            (docs / "prd.md").write_text("# PRD\n", encoding="utf-8")
+            (docs / "metrics.md").write_text("# Metrics\n", encoding="utf-8")
+            (docs / "secret.env").write_text("TOKEN=abc\n", encoding="utf-8")
+            store = Store(base / "state")
+            try:
+                ws = "product_docs/generic"
+                reg = store.register(ws, docs, "generic")
+                self.assertEqual(reg["learning_capabilities"], [])  # Non-code workspace!
+                authorize(store, [ws], True)
+
+                for sess in ("sess-1", "sess-2", "sess-3"):
+                    added = record_artifacts(store, ws, sess, [docs / "prd.md", docs / "metrics.md", docs / "secret.env"])
+                    self.assertEqual(added, 2)  # secret.env excluded
+
+                graph = activity_cooccurrences(store, ws)
+                self.assertEqual([e["path"] for e in graph["prd.md"]], ["metrics.md"])
+                self.assertEqual(graph["prd.md"][0]["source"], "activity")
+                self.assertNotIn("secret.env", graph)
+
+                forget_workspace(store, ws, True)
+                self.assertEqual(activity_cooccurrences(store, ws), {})
             finally:
                 store.close()
 

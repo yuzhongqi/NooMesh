@@ -353,6 +353,7 @@ def parser() -> argparse.ArgumentParser:
     graph.add_argument("--workspace", required=True)
     graph.add_argument("--goal", default="")
     graph.add_argument("--subject", help="Indexed symbol name or ID")
+    graph.add_argument("--scope", help="Workspace-relative file or directory prefix for on-demand drilldown")
     graph.add_argument("--limit", type=int, default=8)
     graph.add_argument("--html", type=Path)
     review = commands.add_parser("repo-feedback")
@@ -802,7 +803,9 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
     if args.command in ("repo-learn", "repo-graph", "repo-feedback"):
         provider = learning_capabilities.require_capability(store, args.workspace, "repository")
         if args.command == "repo-graph":
-            return provider.graph_view(store, args.workspace, args.goal, args.limit, args.subject, html=args.html)
+            extra = {"scope": args.scope} if args.scope else {}
+            return provider.graph_view(store, args.workspace, args.goal, args.limit, args.subject,
+                                       html=args.html, **extra)
         if args.command == "repo-feedback":
             return provider.feedback(store, args.workspace, args.finding, args.kind, args.note, args.path, args.line)
         require(not args.run or args.approve, "--run requires --approve")
