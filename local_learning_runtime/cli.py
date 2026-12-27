@@ -372,6 +372,13 @@ def parser() -> argparse.ArgumentParser:
     rev_eval.add_argument("--prefix", default="")
     rev_eval.add_argument("--split", type=int)
     rev_eval.add_argument("--cutoff")
+    rev_aud = commands.add_parser("review-audit", help="Run zero-model pre-review readiness check on changed files")
+    rev_aud.add_argument("--workspace", required=True)
+    rev_aud.add_argument("--files", nargs="+", required=True)
+    rev_aud.add_argument("--diff-file", type=Path)
+    rev_prom = commands.add_parser("review-promote", help="Suggest Memo/review rules eligible for structural gate rulepacks")
+    rev_prom.add_argument("--workspace", required=True)
+    rev_prom.add_argument("--min-recurrence", type=int, default=1)
     review = commands.add_parser("repo-feedback")
     review.add_argument("finding")
     review.add_argument("--workspace", required=True)
@@ -831,6 +838,13 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
         raw = read_json(args.file)
         batch = normalize_pr_bundle(raw, fmt=args.format, path_prefix=args.prefix)
         return evaluate_walk_forward(store, args.workspace, batch, split_index=args.split, cutoff=args.cutoff)
+    if args.command == "review-audit":
+        from .review_distill import audit_change_readiness
+        diff_text = args.diff_file.read_text(encoding="utf-8", errors="replace") if args.diff_file else ""
+        return audit_change_readiness(store, args.workspace, args.files, diff_text=diff_text)
+    if args.command == "review-promote":
+        from .review_distill import suggest_rulepack_promotions
+        return suggest_rulepack_promotions(store, args.workspace, min_recurrence=args.min_recurrence)
     if args.command in ("repo-learn", "repo-graph", "repo-feedback"):
         provider = learning_capabilities.require_capability(store, args.workspace, "repository")
         if args.command == "repo-graph":
@@ -1223,7 +1237,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                               "menubar-snapshot", "menubar-hits", "menubar-list", "menubar-item", "menubar-status",
                               "learning-digest", "memo-feedback", "lesson-draft", "learning-home",
                               "repo-graph", "repo-feedback",
-                              "review-ingest", "review-distill", "review-eval",
+                              "review-ingest", "review-distill", "review-eval", "review-audit", "review-promote",
                               "learning-open", "learning-explore", "learning-generate", "learning-model", "learning-save",
                               "menubar-time", "time-start", "time-pause", "time-record",
                               "menubar-start", "menubar-stop", "menubar-update", "menubar-open-portal",

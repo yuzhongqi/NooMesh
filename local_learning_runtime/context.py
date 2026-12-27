@@ -10,7 +10,7 @@ from .core import Store, RuntimeErrorBase, canonical, digest, identifier, now, o
 from .discovery import discover, federated_workspaces, infer_platform
 from .learning import is_empty_tool_milestone, matching_theme_members, relevance_score, tokenize
 from .lifecycle import assess, reference as memory_reference, record as record_usage
-from .ranking import term_doc_stats
+from .ranking import extract_intent_facets, term_doc_stats
 
 PLATFORM_ANCHORS = {
     "android": re.compile(
@@ -312,15 +312,22 @@ def packet(store: Store, cwd: Path, query: str, session: str, level: int = 2,
                     if neighbor:
                         selected_ids.update(neighbor["members"])
         ranked = []
+        query_facets = extract_intent_facets(query)
         node_tokens = {
             node_id: (tokenize(node_id + " " + item["title"] + " " + item["summary"]),
-                      tokenize(node_id + " " + item["title"]))
+                      tokenize(node_id + " " + item["title"]),
+                      extract_intent_facets(item["title"]))
             for node_id, item in workspace_nodes.items()
         }
-        idf, df_ratios = term_doc_stats(terms, [pair[0] for pair in node_tokens.values()])
+        idf, df_ratios = term_doc_stats(terms, [triple[0] for triple in node_tokens.values()])
         for node_id, item in workspace_nodes.items():
-            doc_t, hdr_t = node_tokens[node_id]
+            doc_t, hdr_t, doc_f = node_tokens[node_id]
             score = relevance_score(terms, doc_t, hdr_t, idf=idf, df_ratios=df_ratios)
+            shared_facets = query_facets & doc_f
+            if score > 0 and shared_facets:
+                score += 2.0 * len(shared_facets)
+            elif score == 0 and len(shared_facets) >= 2 and item["kind"] in ("memo", "claim", "solution"):
+                score = 2.5 * len(shared_facets)
             if node_id in selected_ids:
                 score += 3.0
             if score:

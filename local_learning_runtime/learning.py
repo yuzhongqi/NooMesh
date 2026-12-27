@@ -18,7 +18,7 @@ from .core import (Store, RuntimeErrorBase, canonical, digest, file_digest, iden
 from .discovery import discover, federated_workspaces, infer_platform
 from .platform_compat import safe_chmod
 from .privacy import sanitize
-from .ranking import cooccurrence_score, term_doc_stats
+from .ranking import cooccurrence_score, extract_intent_facets, term_doc_stats
 
 MAX_EVENT_BYTES = 128_000
 HISTORY = "HISTORICAL_UNVERIFIED"
@@ -532,6 +532,7 @@ def search(store: Store, cwd: Path, query: str, session: str,
     candidates = []
     owner_by_key: Dict[Any, str] = {}
     from .lifecycle import assess as assess_memory, record as record_usage
+    query_facets = extract_intent_facets(query)
     snapshot = store.snapshot()
     claim_entries = []
     for claim_id, claim in snapshot.items():
@@ -540,8 +541,9 @@ def search(store: Store, cwd: Path, query: str, session: str,
             continue
         spec = claim["spec"]
         header_str = claim_id + " " + spec["task_type"] + " " + spec.get("provenance", {}).get("title", "")
+        full_text = header_str + " " + spec["statement"]
         claim_entries.append((claim_id, claim, claim_ws,
-                              tokenize(header_str + " " + spec["statement"]), tokenize(header_str)))
+                              tokenize(full_text), tokenize(header_str), extract_intent_facets(full_text)))
 
     memo_entries = []
     seen_memo_ids = set()
@@ -559,9 +561,10 @@ def search(store: Store, cwd: Path, query: str, session: str,
             prec_role_text = " ".join(p["role"] for p in spec.get("precedents", []))
             tag_text = " ".join(spec.get("tags", []))
             header_str = " ".join((row["id"], spec["title"], tag_text, symbol_text, prec_role_text))
+            full_text = " ".join((header_str, spec["when"], spec["rule"], spec["trap"]))
+            primary_facets = extract_intent_facets(" ".join((row["id"], spec["title"], tag_text))) or extract_intent_facets(spec["when"])
             memo_entries.append((ws_item, row, spec,
-                                 tokenize(" ".join((header_str, spec["when"], spec["rule"], spec["trap"]))),
-                                 tokenize(header_str)))
+                                 tokenize(full_text), tokenize(header_str), primary_facets))
 
     milestone_entries = []
     for ws_item in scope_workspaces:
@@ -599,9 +602,14 @@ def search(store: Store, cwd: Path, query: str, session: str,
     )
     idf, df_ratios = term_doc_stats(terms, corpus_terms)
 
-    for claim_id, claim, claim_ws, doc_terms, header_terms in claim_entries:
+    for claim_id, claim, claim_ws, doc_terms, header_terms, doc_facets in claim_entries:
         spec = claim["spec"]
         score = relevance_score(terms, doc_terms, header_terms, idf=idf, df_ratios=df_ratios)
+        shared_facets = query_facets & doc_facets
+        if score > 0 and shared_facets:
+            score += 2.0 * len(shared_facets)
+        elif score == 0 and len(shared_facets) >= 2:
+            score = 2.5 * len(shared_facets)
         if ("claim:" + claim_id) in theme_members:
             score += 6.0
         if score == 0:
@@ -642,8 +650,13 @@ def search(store: Store, cwd: Path, query: str, session: str,
         owner_by_key[("published", claim_id)] = claim_ws
         candidates.append((score, card))
     from .memos import verify_memo_live
-    for ws_item, row, spec, doc_terms, header_terms in memo_entries:
+    for ws_item, row, spec, doc_terms, header_terms, doc_facets in memo_entries:
         score = relevance_score(terms, doc_terms, header_terms, idf=idf, df_ratios=df_ratios)
+        shared_facets = query_facets & doc_facets
+        if score > 0 and shared_facets:
+            score += 2.0 * len(shared_facets)
+        elif score == 0 and len(shared_facets) >= 2:
+            score = 2.5 * len(shared_facets)
         if ("memo:" + ws_item + ":" + row["id"]) in theme_members:
             score += 7.5
         if score == 0:

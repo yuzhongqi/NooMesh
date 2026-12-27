@@ -7,8 +7,8 @@ from local_learning_runtime.context import packet
 from local_learning_runtime.core import Store, file_digest
 from local_learning_runtime.learning import authorize, forget_workspace, search
 from local_learning_runtime.memos import propose_memo
-from local_learning_runtime.ranking import (compute_cooccurrence, cooccurrence_score, merge_cooccurrence,
-                                            select_balanced_by_bucket, term_doc_stats)
+from local_learning_runtime.ranking import (compute_cooccurrence, cooccurrence_score, extract_intent_facets,
+                                            merge_cooccurrence, select_balanced_by_bucket, term_doc_stats)
 
 
 class RankingAndCooccurrenceTests(unittest.TestCase):
@@ -146,6 +146,41 @@ class RankingAndCooccurrenceTests(unittest.TestCase):
 
                 forget_workspace(store, ws, True)
                 self.assertEqual(activity_cooccurrences(store, ws), {})
+            finally:
+                store.close()
+
+    def test_bilingual_intent_facets_bridge_english_query_to_chinese_memo_in_non_code_workspace(self):
+        facets_en = extract_intent_facets("Keep readable contrast without alpha fade for accessibility focus")
+        facets_zh = extract_intent_facets("无障碍与对比度规范：保底热区与焦点播报")
+        self.assertIn("a11y_and_ux_contrast", facets_en)
+        self.assertIn("a11y_and_ux_contrast", facets_zh)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            docs = base / "design_guidelines"
+            docs.mkdir()
+            guide = docs / "guidelines.md"
+            guide.write_text("# Design Checklist\nContrast and telemetry rules.\n", encoding="utf-8")
+            store = Store(base / "state")
+            try:
+                ws = "design_guidelines/generic"
+                self.assertEqual(store.register(ws, docs, "generic")["learning_capabilities"], [])
+                authorize(store, [ws], True)
+                propose_memo(store, {
+                    "schema": "llr.memo.v2", "id": "memo-zh-a11y-privacy", "workspace": ws,
+                    "kind": "rule", "title": "无障碍对比度与隐私脱敏红线：保底大字号热区且禁打日志原文",
+                    "when": "评审页面对比度或埋点日志时",
+                    "rule": "保底对比度并做好隐私脱敏",
+                    "trap": "透明叠加会破坏对比度，原文日志会泄露隐私",
+                    "lesson": {"basis": "observed", "why": "两次设计评审均指出该问题", "transfer": "上线前逐项核对"},
+                    "verification": {"method": "source_symbol_contract", "summary": "Checked",
+                                     "anchors": [{"path": "guidelines.md", "sha256": file_digest(guide),
+                                                  "symbols": ["Design Checklist"]}]},
+                }, 0, True)
+                # Pure English query with zero Chinese characters recalls the Chinese Verified Memo via dual facets!
+                sr = search(store, docs, "accessibility contrast alpha fade privacy redact logging", "s-bilingual")
+                self.assertEqual(sr["status"], "FOUND")
+                self.assertEqual(sr["matches"][0]["id"], "memo-zh-a11y-privacy")
             finally:
                 store.close()
 
