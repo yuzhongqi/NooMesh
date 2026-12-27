@@ -52,48 +52,50 @@ class RankingAndCooccurrenceTests(unittest.TestCase):
                 "# Travel Reimbursement\nHotel receipt and mileage rules.\n", encoding="utf-8"
             )
             store = Store(base / "state")
-            self.addCleanup(store.close)
-            ws = "finance_notes/generic"
-            reg = store.register(ws, docs, "generic")
-            self.assertEqual(reg["learning_capabilities"], [])  # Non-code workspace!
-            authorize(store, [ws], True)
+            try:
+                ws = "finance_notes/generic"
+                reg = store.register(ws, docs, "generic")
+                self.assertEqual(reg["learning_capabilities"], [])  # Non-code workspace!
+                authorize(store, [ws], True)
 
-            for i in range(8):
-                p = docs / f"policy_{i}.md"
+                for i in range(8):
+                    p = docs / f"policy_{i}.md"
+                    propose_memo(store, {
+                        "schema": "llr.memo.v2", "id": f"memo-policy-{i}", "workspace": ws,
+                        "kind": "rule", "title": f"Corporate policy section {i}",
+                        "when": "Reviewing general corporate policy handbook",
+                        "rule": f"Follow corporate policy handbook section {i}",
+                        "trap": "Ignoring corporate policy handbook updates",
+                        "lesson": {"basis": "observed", "why": "Standard handbook clause",
+                                   "transfer": "Review section before sign-off"},
+                        "verification": {"method": "source_symbol_contract", "summary": "Handbook checked",
+                                         "anchors": [{"path": p.name, "sha256": file_digest(p),
+                                                      "symbols": [f"Corporate Policy {i}"]}]},
+                    }, 0, True)
+
+                target_file = docs / "travel_reimbursement.md"
                 propose_memo(store, {
-                    "schema": "llr.memo.v2", "id": f"memo-policy-{i}", "workspace": ws,
-                    "kind": "rule", "title": f"Corporate policy section {i}",
-                    "when": "Reviewing general corporate policy handbook",
-                    "rule": f"Follow corporate policy handbook section {i}",
-                    "trap": "Ignoring corporate policy handbook updates",
-                    "lesson": {"basis": "observed", "why": "Standard handbook clause",
-                               "transfer": "Review section before sign-off"},
-                    "verification": {"method": "source_symbol_contract", "summary": "Handbook checked",
-                                     "anchors": [{"path": p.name, "sha256": file_digest(p),
-                                                  "symbols": [f"Corporate Policy {i}"]}]},
+                    "schema": "llr.memo.v2", "id": "memo-travel-reimburse", "workspace": ws,
+                    "kind": "rule", "title": "Travel hotel reimbursement policy",
+                    "when": "Submitting hotel reimbursement receipts under corporate policy",
+                    "rule": "Attach itemized hotel receipt for travel reimbursement approval",
+                    "trap": "Missing itemized hotel receipt rejects reimbursement",
+                    "lesson": {"basis": "observed", "why": "Finance rejects lump-sum hotel charges",
+                               "transfer": "Always attach itemized hotel folio"},
+                    "verification": {"method": "source_symbol_contract", "summary": "Finance SOP checked",
+                                     "anchors": [{"path": target_file.name, "sha256": file_digest(target_file),
+                                                  "symbols": ["Travel Reimbursement"]}]},
                 }, 0, True)
 
-            target_file = docs / "travel_reimbursement.md"
-            propose_memo(store, {
-                "schema": "llr.memo.v2", "id": "memo-travel-reimburse", "workspace": ws,
-                "kind": "rule", "title": "Travel hotel reimbursement policy",
-                "when": "Submitting hotel reimbursement receipts under corporate policy",
-                "rule": "Attach itemized hotel receipt for travel reimbursement approval",
-                "trap": "Missing itemized hotel receipt rejects reimbursement",
-                "lesson": {"basis": "observed", "why": "Finance rejects lump-sum hotel charges",
-                           "transfer": "Always attach itemized hotel folio"},
-                "verification": {"method": "source_symbol_contract", "summary": "Finance SOP checked",
-                                 "anchors": [{"path": target_file.name, "sha256": file_digest(target_file),
-                                              "symbols": ["Travel Reimbursement"]}]},
-            }, 0, True)
+                query = "corporate policy handbook hotel reimbursement receipt"
+                sr = search(store, docs, query, "s-noncode")
+                self.assertEqual(sr["status"], "FOUND")
+                self.assertEqual(sr["matches"][0]["id"], "memo-travel-reimburse")
 
-            query = "corporate policy handbook hotel reimbursement receipt"
-            sr = search(store, docs, query, "s-noncode")
-            self.assertEqual(sr["status"], "FOUND")
-            self.assertEqual(sr["matches"][0]["id"], "memo-travel-reimburse")
-
-            l2 = packet(store, docs, query, "s-noncode-l2", level=2)
-            self.assertEqual(l2["items"][0]["id"], f"memo:{ws}:memo-travel-reimburse")
+                l2 = packet(store, docs, query, "s-noncode-l2", level=2)
+                self.assertEqual(l2["items"][0]["id"], f"memo:{ws}:memo-travel-reimburse")
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":
