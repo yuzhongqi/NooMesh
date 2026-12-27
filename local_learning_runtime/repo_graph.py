@@ -9,6 +9,7 @@ from pathlib import Path
 from .core import MAX_PACKET_BYTES, RuntimeErrorBase, canonical, digest, now, require
 from .learning import load_policy, privacy_key
 from .privacy import sanitize
+from .ranking import cooccurrence_score, term_doc_stats
 from .repo_index import FORMAT, MAX_FILE, checked_path, goal_terms, read_file, stamp, terms
 
 
@@ -53,6 +54,9 @@ class RepoGraph:
         self.edges = {}
         self.incident, self._signatures = defaultdict(list), {}
         self.incoming, self.outgoing = defaultdict(dict), defaultdict(dict)
+        self.implementors, self.supertypes = defaultdict(dict), defaultdict(dict)
+        self.short_types = defaultdict(list)
+        self.co_changes = self.snapshot.get("co_changes") or {}
         self.assertions = defaultdict(list)
         self.distance, self.unresolved = {}, Counter()
         self._load()
@@ -71,6 +75,8 @@ class RepoGraph:
                            "role": self.files[path]["role"], "kind": "symbol" if name else "file"}
         self.names[qualified].append(key)
         self.flags[key] = flags
+        if name and (flags.get("class") or flags.get("declaration") in ("class", "interface", "struct", "enum")):
+            self.short_types[name.rsplit(".", 1)[-1]].append(key)
         return key
 
     def _load(self):
@@ -107,6 +113,9 @@ class RepoGraph:
         if kind in ("calls", "tests", "entry"):
             self.outgoing[src][dest] = edge
             self.incoming[dest][src] = edge
+        elif kind == "implements":
+            self.supertypes[src][dest] = edge
+            self.implementors[dest][src] = edge
 
     def _link(self):
         queue = deque()
@@ -138,6 +147,20 @@ class RepoGraph:
                 self._edge(file_id, dest, "imports", line)
             for scope, line in body["assertions"]:
                 self.assertions[self._unique(prefix + scope) if scope else file_id].append(line)
+            for scope, target, line in body.get("bases", ()):
+                src = self._unique(prefix + scope) if scope else None
+                if not src:
+                    continue
+                dest = self._unique(target)
+                if not dest and not jvm and "." not in target:
+                    dest = self._unique(prefix + target)
+                if not dest:
+                    short = target.rsplit(".", 1)[-1]
+                    cands = self.short_types.get(short, ())
+                    if len(cands) == 1:
+                        dest = cands[0]
+                if dest and dest != src:
+                    self._edge(src, dest, "implements", line)
             for scope, target, line in body["calls"]:
                 src = self._unique(prefix + scope) if scope else file_id
                 if jvm or ("." in target and target in self.names):
@@ -163,6 +186,24 @@ class RepoGraph:
     def related(self, key, kind):
         return [src for src, edge in self.incoming[key].items() if edge["kind"] == kind]
 
+    def implementations_of(self, key):
+        """Return direct implementations/subclasses of a type, or of its enclosing type for methods."""
+        direct = self.implementors.get(key)
+        if direct:
+            return dict(direct)
+        node = self.nodes.get(key)
+        flags = self.flags.get(key, {})
+        is_type = bool(flags.get("class") or flags.get("declaration") in ("class", "interface", "struct", "enum"))
+        if node and node["kind"] == "symbol" and not is_type and "." in node["name"]:
+            parent_name = node["name"].rpartition(".")[0]
+            parent_id = self._unique(parent_name)
+            if parent_id and self.implementors.get(parent_id):
+                return dict(self.implementors[parent_id])
+        return {}
+
+    def co_changes_for(self, path, limit=6):
+        return list(self.co_changes.get(path, ()))[:limit]
+
     def topics(self, goal="", limit=8, skip=(), *, browsing=False):
         target, skipped = goal_terms(goal), set(skip)
         studied = Counter(self.nodes[k]["path"] for k in skipped if k in self.nodes)
@@ -174,7 +215,9 @@ class RepoGraph:
             if self.matches(json.loads(row["body"])):
                 (disputed if row["id"] in review else learned).add(row["subject"])
         disputed -= learned
-        ranked = []
+
+        eligible = []
+        node_terms, local_terms = {}, {}
         for key, node in self.nodes.items():
             path = node["path"]
             if node["role"] != "source" or key in skipped:
@@ -182,17 +225,58 @@ class RepoGraph:
             if (node["kind"] == "file" and self.files[path]["definitions"]
                     and not (self.files[path]["entry"] and self.outgoing[key])):
                 continue
+            eligible.append((key, node))
+            if target:
+                node_terms[key] = terms(node["name"] + " " + path)
+                local_terms[key] = terms(node["name"].split(".")[-1])
+
+        idf, df_ratios = (
+            term_doc_stats(target, list(node_terms.values())) if target and node_terms else ({}, {})
+        )
+        goal_scores = {}
+        if target:
+            for key, _ in eligible:
+                goal_scores[key] = 32.0 * cooccurrence_score(
+                    target, node_terms[key], idf,
+                    header_terms=local_terms[key], df_ratios=df_ratios,
+                )
+
+        # Propagate one-hop Git co-change companion signal from top goal-matched files.
+        companion_boost = {}
+        if target and self.co_changes and goal_scores:
+            path_best = {}
+            for key, node in eligible:
+                gs = goal_scores.get(key, 0.0)
+                if gs > path_best.get(node["path"], 0.0):
+                    path_best[node["path"]] = gs
+            for seed_path, seed_score in sorted(path_best.items(), key=lambda pair: -pair[1])[:12]:
+                for comp in self.co_changes_for(seed_path, limit=6):
+                    boost = min(36.0, 0.35 * seed_score * comp["confidence"])
+                    if boost > companion_boost.get(comp["path"], 0.0):
+                        companion_boost[comp["path"]] = boost
+
+        ranked = []
+        for key, node in eligible:
+            path = node["path"]
             callers = self.related(key, "calls")
             tests = self.related(key, "tests")
+            impls = self.implementors.get(key, {})
+            cross_impl_files = len({self.nodes[k]["path"] for k in impls if self.nodes[k]["role"] == "source"} - {path})
+            supers = self.supertypes.get(key, {})
             shared = len({self.nodes[k]["path"] for k in callers})
             modules = len({self.nodes[k]["path"] for k in self.outgoing[key]} - {path})
-            matches = target & terms(node["name"] + " " + path)
-            local = target & terms(node["name"].split(".")[-1])
-            adjacent = [self.nodes[n]["name"].split(".")[-1] for n in list(self.outgoing[key]) + tests]
+            matches = (target & node_terms[key]) if target else set()
+            adjacent = [self.nodes[n]["name"].split(".")[-1]
+                        for n in list(self.outgoing[key]) + tests + list(impls) + list(supers)]
             nearby = (terms(" ".join(adjacent)) & target) - matches if target else set()
             depth = self.distance.get(key)
-            score = 40 * len(matches) + 15 * len(local) + 12 * len(nearby)
+            score = goal_scores.get(key, 0.0)
+            if nearby:
+                score += 10.0 * sum(idf.get(t, 1.0) for t in nearby)
+            co_boost = companion_boost.get(path, 0.0) if not matches else 0.0
+            score += co_boost
             score += 2 * min(3, len(tests)) + 3 * min(4, shared) + 4 * min(5, modules)
+            score += 4 * min(4, cross_impl_files) + min(3, len(impls))
             score += min(6, len(self.outgoing[key])) - 18 * studied[path]
             score += (30 - 3 * depth) if depth is not None else 0
             score += 14 if path in changed else 0
@@ -200,10 +284,14 @@ class RepoGraph:
                 score += 12
             elif key in learned:
                 # Prefer gaps for the next exploration and relevant saved work for readers.
-                score += 80 if browsing and (not target or matches or nearby) else -16
+                score += 80 if browsing and (not target or matches or nearby or co_boost > 0) else -16
             reasons = []
             if matches or nearby:
                 reasons.append("目标词 " + ", ".join(sorted(matches | nearby)[:6]))
+            if co_boost >= 6.0:
+                reasons.append("与高相关文件高频共改")
+            if impls:
+                reasons.append(f"{len(impls)} 个实现/子类")
             if shared:
                 reasons.append(f"{shared} 个调用方文件")
             if modules:
@@ -220,11 +308,12 @@ class RepoGraph:
                 reasons.append("已学习当前版本")
             elif key not in learned:
                 reasons.append("缺少当前版本的解释")
-            ranked.append(dict(node, score=score, reasons=reasons, tests=len(tests), callers=len(callers)))
+            ranked.append(dict(node, score=round(score, 3), reasons=reasons,
+                               tests=len(tests), callers=len(callers)))
         # Spread a reading list across files, while retaining exact feature matches.
         occurrences = Counter()
         for row in sorted(ranked, key=lambda n: (-n["score"], n["name"], n["line"])):
-            row["score"] -= 12 * occurrences[row["path"]]
+            row["score"] = round(row["score"] - 12 * occurrences[row["path"]], 3)
             occurrences[row["path"]] += 1
         return sorted(ranked, key=lambda n: (-n["score"], n["name"], n["line"]))[:limit]
 
@@ -282,7 +371,8 @@ class RepoGraph:
                 relevant.append((score, dict(ref, hint=hints[0][0] if hints else "")))
         return [ref for _, ref in sorted(relevant, key=lambda x: -x[0])[:4]]
 
-    def _explain(self, focus, upstream, downstream, checks, precedents):
+    def _explain(self, focus, upstream, downstream, checks, precedents,
+                 implementations=(), supertypes=(), companions=()):
         """Use the cited locations, keeping static references separate from hypotheses."""
         name, path, key = focus["name"], focus["path"], focus["id"]
 
@@ -290,17 +380,39 @@ class RepoGraph:
             return f"{ref['name']}（{ref['path']}:{ref['line']}）"
 
         if self.files[path]["parsed"] not in ("ast", "jvm"):
-            return {"facts": [f"{at(focus)} 仅有声明或文件级信息，调用关系尚未解析。"],
+            facts = [f"{at(focus)} 仅有声明或文件级信息，调用关系尚未解析。"]
+            pr_guidance = {"scope": f"先在编辑器中查找 {name} 的引用，核对真实入口与调用方。",
+                           "regression": f"为 {name} 找到一个可观察的行为，再设计回归用例。"}
+            if implementations:
+                sample = "、".join(r["name"].split(".")[-1] for r in implementations[:4])
+                facts.append(f"{name} 在当前索引中有 {len(implementations)} 个实现或子类（如 {sample}）。")
+                pr_guidance["implementations"] = f"改动契约时核对实现方：{sample}。"
+            if companions:
+                sample = "、".join(f"{c['path']}({c['count']}次)" for c in companions[:3])
+                facts.append(f"Git 历史中，修改 {path} 时常同步变更：{sample}。")
+                pr_guidance["companions"] = f"历史共改伴生文件：{sample}，提 PR 前核对是否需要联动更新。"
+            return {"facts": facts,
                     "inference": "现有证据不足以推断职责边界。",
                     "exercise": f"从 {path}:{focus['line']} 出发，能找到哪个使用 {name} 的入口和对应测试？",
-                    "pr_guidance": {"scope": f"先在编辑器中查找 {name} 的引用，核对真实入口与调用方。",
-                                    "regression": f"为 {name} 找到一个可观察的行为，再设计回归用例。"}}
+                    "pr_guidance": pr_guidance}
 
         calls = self.related(key, "calls")
         facts = [f"{at(focus)} 在当前索引中有 {len(calls)} 个直接调用来源，"
                  f"另有 {len(self.related(key, 'tests'))} 个测试作用域直接调用。"]
         guidance = {}
         origin = name
+        if supertypes:
+            sup_sample = "、".join(at(r) for r in supertypes[:3])
+            facts.append(f"{name} 实现或继承自 {sup_sample}。")
+        if implementations:
+            impl_sample = "、".join(at(r) for r in implementations[:4])
+            facts.append(f"{name} 在当前索引中有 {len(implementations)} 个实现或子类（如 {impl_sample}）。")
+            guidance["implementations"] = f"改动 {name} 的接口或基类契约时，需同步核对实现方：{impl_sample}。"
+        if companions:
+            comp_sample = "、".join(f"{c['path']}({c['count']}次/{int(c['confidence'] * 100)}%)"
+                                    for c in companions[:3])
+            facts.append(f"Git 历史中，修改 {path} 时常同步变更：{comp_sample}。")
+            guidance["companions"] = f"历史共改伴生文件：{comp_sample}，提 PR 前核对是否需要联动更新。"
         if upstream:
             src = upstream[0]
             if src["relation"] == "entry":
@@ -393,11 +505,27 @@ class RepoGraph:
             seen.add(other)
             if len(precedents) >= 5:
                 break
+        impl_map = self.implementations_of(subject)
+        implementations = [
+            dict(self.ref(k, edge["lines"][0]), relation="implements")
+            for k, edge in sorted(impl_map.items(), key=lambda pair: (
+                self.nodes[pair[0]]["role"] != "source",
+                self.nodes[pair[0]]["path"] == path,
+                self.nodes[pair[0]]["name"],
+            ))[:12]
+        ]
+        supertypes = [
+            dict(self.ref(k), relation="implements", decl_line=edge["lines"][0])
+            for k, edge in sorted(self.supertypes[subject].items(),
+                                  key=lambda pair: self.nodes[pair[0]]["name"])[:8]
+        ]
+        companions = self.co_changes_for(path, limit=6)
         materials = self._materials(subject, goal)
         markers = self.flags[subject].get("structure", {})
         structure = [{"kind": kind, "line": line}
                      for kind, line in sorted(markers.items(), key=lambda pair: (pair[1], pair[0]))]
-        evidence = [focus] + upstream + downstream + checks + precedents + materials
+        evidence = ([focus] + upstream + downstream + checks + precedents + materials
+                    + implementations + supertypes)
         unknowns = ["设计动机需要文档或维护者确认。", "运行行为需要在对应构建和环境下单独验证。"]
         if not tests:
             unknowns.append("未定位直接测试，需要查找间接测试或补充回归用例。")
@@ -405,9 +533,11 @@ class RepoGraph:
             unknowns.append("文件中存在动态调用、外部依赖或无法唯一定位的引用。")
         return {"subject": subject, "focus": focus, "relations": self._signature(subject),
                 "callers": upstream, "dependencies": downstream, "structure": structure,
+                "implementations": implementations, "supertypes": supertypes, "companions": companions,
                 "tests": checks, "precedents": precedents, "materials": materials, "style": self._style(path),
                 "unknowns": unknowns, "evidence": evidence,
-                **self._explain(focus, upstream, downstream, checks, precedents)}
+                **self._explain(focus, upstream, downstream, checks, precedents,
+                                implementations=implementations, supertypes=supertypes, companions=companions)}
 
     def _module_grouping(self):
         source_paths = [p for p, b in self.files.items() if b["role"] == "source"]
@@ -480,7 +610,7 @@ class RepoGraph:
                 bucket["symbol_nodes"].append(nid)
 
         raw_edges = {}
-        kind_rank = {"entry": 4, "calls": 3, "tests": 2, "imports": 1}
+        kind_rank = {"entry": 4, "calls": 3, "implements": 3, "tests": 2, "imports": 1}
         for (src, dest, kind), edge in self.edges.items():
             if kind not in kind_rank:
                 continue
@@ -863,6 +993,19 @@ class RepoGraph:
                         selected.add(self.files[ref["path"]]["id"])
         edges = [dict(e, sha256=self.snapshot["paths"][e["path"]]) for e in self.edges.values()
                  if e["source"] in selected and e["target"] in selected]
+        co_changes_view = []
+        seen_co = set()
+        for topic in topics:
+            src_path = topic["path"]
+            for comp in self.co_changes_for(src_path, limit=4):
+                pair = (src_path, comp["path"])
+                if pair not in seen_co:
+                    seen_co.add(pair)
+                    co_changes_view.append({"source": src_path, **comp})
+                if len(co_changes_view) >= 16:
+                    break
+            if len(co_changes_view) >= 16:
+                break
         counts = self.snapshot["counts"]
         stale = len(self.snapshot["paths"]) - len(self.files)
         return {"schema": "llr.repo_graph.v1", "workspace": self.workspace, "goal": goal,
@@ -870,9 +1013,10 @@ class RepoGraph:
                 "coverage": dict(counts, indexed=len(self.files), stale=stale,
                                  partial=bool(stale or counts.get("limited") or counts.get("unavailable")),
                                  symbols=len(self.nodes) - len(self.files), edges=len(self.edges),
+                                 co_change_paths=len(self.co_changes),
                                  formats=dict(Counter(f["parsed"] for f in self.files.values()))),
                 "topics": topics, "nodes": [self.ref(k) for k in sorted(selected) if k in self.nodes],
-                "edges": edges, "lessons": lessons, "history": history,
+                "edges": edges, "co_changes": co_changes_view, "lessons": lessons, "history": history,
                 "architecture": architecture, "flows": flows, "narrative": narrative,
                 "checks": [r for r in current if r["kind"] == "check"],
                 "learned": [summary(r) for r in current if r["kind"] == "lesson"]}
@@ -984,7 +1128,16 @@ def _brief_lesson(item):
     fields = ("path", "line", "name", "via", "shared", "call_line", "relation", "assertions")
     for category in ("callers", "dependencies", "tests", "precedents", "materials"):
         entry[category] = [{k: ref[k] for k in fields if k in ref}
-                           for ref in item[category][:2]]
+                           for ref in item.get(category, ())[:2]]
+    if item.get("implementations"):
+        entry["implementations"] = [{k: ref[k] for k in ("path", "line", "name", "relation") if k in ref}
+                                    for ref in item["implementations"][:6]]
+    if item.get("supertypes"):
+        entry["supertypes"] = [{k: ref[k] for k in ("path", "line", "name", "relation") if k in ref}
+                               for ref in item["supertypes"][:4]]
+    if item.get("companions"):
+        entry["companions"] = [{k: c[k] for k in ("path", "count", "confidence") if k in c}
+                               for c in item["companions"][:4]]
     return entry
 
 
@@ -995,14 +1148,29 @@ def shared_brief(store, workspace, goal="", subject=None, limit=6, *, budget=MAX
     load_policy(store, workspace)
     items, _ = findings(store, workspace, limit=64, share_only=True, subject=subject)
     target = goal_terms(goal)
-    ranked = []
+    deduped = []
     seen = set()
     for item in items:
         if item["subject"] in seen:
             continue
         seen.add(item["subject"])
+        deduped.append(item)
+
+    def item_terms(item):
         focus = item["focus"]
-        score = len(target & terms(focus["name"] + " " + focus["path"]))
+        extras = [r["name"] for r in item.get("implementations", ())[:6]]
+        extras.extend(c["path"] for c in item.get("companions", ())[:4])
+        return terms(" ".join([focus["name"], focus["path"], *extras])), terms(focus["name"].split(".")[-1])
+
+    doc_terms = [item_terms(it) for it in deduped] if target else []
+    idf, df_ratios = term_doc_stats(target, [pair[0] for pair in doc_terms]) if target and doc_terms else ({}, {})
+    ranked = []
+    for index, item in enumerate(deduped):
+        if target:
+            dt, ht = doc_terms[index]
+            score = cooccurrence_score(target, dt, idf, header_terms=ht, df_ratios=df_ratios)
+        else:
+            score = 0.0
         if score or subject or not target:
             ranked.append((score, item))
     result = {"schema": "llr.repo_brief.v1", "workspace": workspace, "lessons": [], "omitted": len(ranked),
@@ -1068,7 +1236,12 @@ def shared_references(store, workspace, *, limit=48):
         interp = item.get("interpretation", {})
         lead = interp.get("inference") or item.get("inference") or ""
         facts = " ".join(item.get("facts", ())[:2])
-        summary_text = (lead + (" " + facts if facts else "")).strip()[:600]
+        extras = []
+        if item.get("implementations"):
+            extras.append("实现: " + "、".join(r["name"].split(".")[-1] for r in item["implementations"][:4]))
+        if item.get("companions"):
+            extras.append("共改: " + "、".join(c["path"] for c in item["companions"][:3]))
+        summary_text = " ".join(p for p in (lead, facts, " | ".join(extras)) if p).strip()[:600]
         anchor = f"{focus['path']}:{focus['line']}"
         brief = _brief_lesson(item)
         brief.update(ref_kind="lesson", status="UNVERIFIED_REFERENCE", not_runtime_verified=True)

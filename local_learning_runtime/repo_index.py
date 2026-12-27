@@ -5,6 +5,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import time
 from collections import Counter, deque
 from pathlib import Path
@@ -13,8 +14,9 @@ from . import repo_jvm
 from .core import RuntimeErrorBase, canonical, digest, now, require, workspace_file
 from .history import _git
 from .privacy import EMAIL, JWT, redact_text
+from .ranking import compute_cooccurrence, cooccurrence_score, term_doc_stats
 
-FORMAT = 6
+FORMAT = 7
 MAX_FILE = 1024 * 1024
 MAX_BYTES = 32 * MAX_FILE
 MAX_ENTRIES = 25000
@@ -262,12 +264,21 @@ class PythonSymbols(ast.NodeVisitor):
     def define(self, node):
         previous, owner, structure = self.scope, self.owner, self.structure
         self.structure = {}
-        self.scope = (self.scope + "." + node.name).lstrip(".")
         cls = isinstance(node, ast.ClassDef)
+        resolved_bases = []
+        if cls and node.bases:
+            self.structure["base"] = node.bases[0].lineno
+            for base in node.bases:
+                raw = dotted(base)
+                if raw:
+                    resolved = self.resolve(raw)
+                    if resolved:
+                        resolved_bases.append((resolved, base.lineno))
+        self.scope = (self.scope + "." + node.name).lstrip(".")
         if cls:
             self.owner = self.scope
-            if node.bases:
-                self.structure["base"] = node.bases[0].lineno
+            for resolved, lineno in resolved_bases:
+                self.result["bases"].append([self.scope, resolved, lineno])
         flags = {"class": cls}
         if not cls:
             args = node.args.posonlyargs + node.args.args + node.args.kwonlyargs
@@ -356,7 +367,7 @@ class PythonSymbols(ast.NodeVisitor):
 def summarize(path, data, key):
     result = {"format": FORMAT, "role": role(path), "module": module_name(path),
               "entry": path.stem.lower() in ENTRY, "definitions": [], "imports": [], "calls": [],
-              "assertions": [], "hints": [], "scripts": [], "dynamic": 0, "parsed": "metadata"}
+              "bases": [], "assertions": [], "hints": [], "scripts": [], "dynamic": 0, "parsed": "metadata"}
     try:
         text = data.decode("utf-8-sig")
         if "\0" in text or re.search(r"(?i)(@generated|auto[- ]generated|generated .*do not edit)", text[:300]):
@@ -377,6 +388,18 @@ def summarize(path, data, key):
                     kind, name = match.groups()
                     result["definitions"].append([name, line, line, {"declaration": kind}])
                     result["entry"] |= name == "main"
+                    if kind in ("class", "interface", "struct", "enum"):
+                        tail = content[match.end():].split("{", 1)[0]
+                        tail = re.sub(r"<[^>]*>", "", tail)
+                        if path.suffix in (".ts", ".tsx", ".js"):
+                            for clause in re.findall(r"\b(?:extends|implements)\s+([\w.,\s]+)", tail):
+                                for base in re.findall(r"[A-Za-z_][\w.]*", clause):
+                                    if base not in ("extends", "implements"):
+                                        result["bases"].append([name, base, line])
+                        elif path.suffix == ".swift" and ":" in tail:
+                            clause = tail.split(":", 1)[1].split("where", 1)[0]
+                            for base in re.findall(r"[A-Za-z_][\w.]*", clause):
+                                result["bases"].append([name, base, line])
         elif result["role"] in ("config", "schema", "doc"):
             scripts = False
             fence = None
@@ -416,9 +439,9 @@ def summarize(path, data, key):
                     hint = match[0]
                 result["hints"].append([hint, line])
     except (SyntaxError, RecursionError, UnicodeError, ValueError, OverflowError):
-        result.update(parsed="unparsed", definitions=[], calls=[], imports=[], assertions=[])
+        result.update(parsed="unparsed", definitions=[], calls=[], bases=[], imports=[], assertions=[])
     if len(canonical(result).encode()) > MAX_FILE:
-        result.update(parsed="limited", definitions=[], calls=[], imports=[], assertions=[], scripts=[])
+        result.update(parsed="limited", definitions=[], calls=[], bases=[], imports=[], assertions=[], scripts=[])
     return result
 
 
@@ -439,6 +462,82 @@ def inspect_symbol(root, relative, symbol, remaining, key):
             "definitions": definitions[:32], "references": references[:128],
             "partial": len(definitions) > 32 or len(references) > 128,
             "meaning": "Static definitions and same-name references in one file only"}
+
+
+def _collect_git_cochanges(root, toplevel, head, previous, stop, *, max_commits=300):
+    """Build a bounded file co-change companion graph from read-only local Git history."""
+    if not head or toplevel is None:
+        return {}, False
+    if (previous.get("co_changes_commit") == head
+            and isinstance(previous.get("co_changes"), dict)):
+        return previous["co_changes"], True
+    if stop - time.monotonic() <= 6:
+        return {}, False
+    try:
+        rel_root = root.resolve().relative_to(toplevel.resolve()).as_posix()
+    except (OSError, ValueError):
+        return {}, False
+    prefix = "" if rel_root in ("", ".") else rel_root + "/"
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(GIT_ALLOW_PROTOCOL="", GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0")
+    try:
+        proc = subprocess.run(
+            ["git", "--no-pager", "--no-replace-objects",
+             "-c", "core.quotepath=false", "-c", "core.usegvfshelper=false", "-c", "core.gvfs=0",
+             "log", "--no-show-signature", "--no-notes", "--first-parent", "-m",
+             "--name-only", "--pretty=format:__COMMIT__%H",
+             f"--max-count={max_commits}", "HEAD", "--", "."],
+            cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=8,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}, False
+    if proc.returncode != 0 and not proc.stdout:
+        return {}, False
+    raw = proc.stdout.decode("utf-8", "replace")
+    exists_cache = {}
+
+    def valid_rel(git_path):
+        if prefix:
+            if not git_path.startswith(prefix):
+                return None
+            rel = git_path[len(prefix):]
+        else:
+            rel = git_path
+        if not rel:
+            return None
+        cached = exists_cache.get(rel)
+        if cached is not None:
+            return rel if cached else None
+        ok = False
+        try:
+            if permitted(Path(rel)):
+                candidate = checked_path(root, rel)
+                ok = candidate.is_file() and not candidate.is_symlink()
+        except (OSError, RuntimeErrorBase, ValueError):
+            ok = False
+        exists_cache[rel] = ok
+        return rel if ok else None
+
+    groups = []
+    current = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("__COMMIT__"):
+            if len(current) >= 2:
+                groups.append(current)
+            current = []
+            continue
+        rel = valid_rel(line)
+        if rel:
+            current.append(rel)
+    if len(current) >= 2:
+        groups.append(current)
+    return compute_cooccurrence(
+        groups, min_count=2, min_confidence=0.25, max_group_size=35,
+        max_neighbors=6, max_items=1500, target_key="path",
+    ), True
 
 
 def scan(store, workspace, goal, max_files, max_bytes, stop, key, guard):
@@ -482,12 +581,43 @@ def scan(store, workspace, goal, max_files, max_bytes, stop, key, guard):
     pending.difference_update(selected, excluded)
     counts["candidates"] = len(pending)
 
+    head = None
+    from .discovery import _git_toplevel
+    toplevel = _git_toplevel(root)
+    if toplevel is not None and stop - time.monotonic() > 8:
+        try:
+            head = _git(root, "rev-parse", "--verify", "HEAD").decode().strip()
+        except (RuntimeErrorBase, UnicodeError):
+            pass
+    co_changes, co_done = _collect_git_cochanges(root, toplevel, head, snapshot, stop)
+
+    pending_terms = {rel: terms(rel) for rel in pending} if target and pending else {}
+    path_idf, path_df_ratios = (
+        term_doc_stats(target, list(pending_terms.values())) if pending_terms else ({}, {})
+    )
+    path_goal_scores = {
+        rel: 6.0 * cooccurrence_score(
+            target, pending_terms[rel], path_idf,
+            header_terms=terms(Path(rel).stem), df_ratios=path_df_ratios,
+        )
+        for rel in pending_terms
+    }
+    scan_co_boost = {}
+    if co_changes and path_goal_scores:
+        for seed_rel, seed_score in sorted(path_goal_scores.items(), key=lambda p: -p[1])[:24]:
+            if seed_score <= 0:
+                break
+            for comp in co_changes.get(seed_rel, ()):
+                boost = min(24.0, 0.5 * seed_score * comp["confidence"])
+                if boost > scan_co_boost.get(comp["path"], 0.0):
+                    scan_co_boost[comp["path"]] = boost
+
     def priority(path):
         relative = path.as_posix()
         old = known.get(relative)
         kind = role(path)
         is_root = len(path.parts) == 1
-        score = 4 * len(terms(relative) & target) + 8 * len(terms(path.stem) & target)
+        score = path_goal_scores.get(relative, 0.0) + scan_co_boost.get(relative, 0.0)
         if kind == "source":
             score += 5 if path.stem.lower() in ENTRY else 3
         elif kind == "test":
@@ -540,16 +670,10 @@ def scan(store, workspace, goal, max_files, max_bytes, stop, key, guard):
     counts["pending"] = len(pending)
     if pending or counts["remaining_dirs"]:
         counts["limited"] = 1
-    head = None
-    from .discovery import _git_toplevel
-    if _git_toplevel(root) is not None and stop - time.monotonic() > 8:
-        try:
-            head = _git(root, "rev-parse", "--verify", "HEAD").decode().strip()
-        except (RuntimeErrorBase, UnicodeError):
-            pass
     revision = digest(canonical([workspace, FORMAT, selected]).encode())
     snapshot = {"format": FORMAT, "commit": head, "counts": dict(counts), "paths": selected,
-                "changed": changed, "cursor": cursor}
+                "changed": changed, "cursor": cursor,
+                "co_changes": co_changes, "co_changes_commit": head if co_done else None}
     with store.transaction():
         guard()
         current = store.db.execute("SELECT updated_at FROM repo_indexes WHERE workspace=?", (workspace,)).fetchone()

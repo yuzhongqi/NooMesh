@@ -112,10 +112,44 @@ def _bindings(words, i, kotlin, types):
     return None
 
 
+def _read_supertype_list(words, lines, pairs, types, i, end, kotlin, stops):
+    """Parse comma-separated supertype names until a stop token or declaration end."""
+    refs = []
+    while i <= end and words[i] not in stops:
+        while i <= end and words[i] == "@":
+            i += 1
+            while i <= end and (words[i].isidentifier() or words[i] == "."):
+                i += 1
+            if i <= end and words[i] == "(" and i in pairs:
+                i = pairs[i] + 1
+        if i > end or words[i] in stops:
+            break
+        if words[i].isidentifier() and words[i] not in _NO_CALL:
+            base_line = lines[i]
+            parts = [words[i]]
+            i += 1
+            while i + 1 <= end and words[i] == "." and words[i + 1].isidentifier():
+                parts.append(words[i + 1])
+                i += 2
+            refs.append((".".join(parts), base_line))
+        # Skip generic arguments, constructor calls, and Kotlin `by delegate` clauses.
+        while i <= end and words[i] not in stops and words[i] != ",":
+            if words[i] == "(" and i in pairs:
+                i = pairs[i] + 1
+            elif words[i] == "<" and i in types:
+                i = types[i] + 1
+            else:
+                i += 1
+        if i <= end and words[i] == ",":
+            i += 1
+    return refs, i
+
+
 def _bases(words, lines, pairs, types, start, end, kotlin):
     # Skip constructor parameters and generic bounds so their colons and
     # extends clauses cannot be mistaken for a class's own supertypes.
     structure = {}
+    refs = []
     i = start
     while i <= end and words[i] not in ("{", "where"):
         token = words[i]
@@ -123,13 +157,22 @@ def _bases(words, lines, pairs, types, start, end, kotlin):
             i = pairs[i] + 1
         elif token == "<" and i in types:
             i = types[i] + 1
+        elif kotlin and token == ":":
+            structure.setdefault("base", lines[i])
+            found, i = _read_supertype_list(
+                words, lines, pairs, types, i + 1, end, True, ("{", "where", "}", ";", ""),
+            )
+            refs.extend(found)
+        elif not kotlin and token in ("extends", "implements"):
+            structure.setdefault("base" if token == "extends" else "implements", lines[i])
+            found, i = _read_supertype_list(
+                words, lines, pairs, types, i + 1, end, False,
+                ("{", "where", "extends", "implements", "permits", "}", ";", ""),
+            )
+            refs.extend(found)
         else:
-            if token == (":" if kotlin else "extends"):
-                structure.setdefault("base", lines[i])
-            elif not kotlin and token == "implements":
-                structure.setdefault("implements", lines[i])
             i += 1
-    return structure
+    return structure, refs
 
 
 def parse(text, result, *, kotlin):
@@ -140,6 +183,7 @@ def parse(text, result, *, kotlin):
     # The stack tracks the nearest named type and method, including parameters.
     scopes, owners, declared = [], [], set()
     bindings, definitions = {}, result["definitions"]
+    raw_bases = []
     stack = [(size, "", "", {})]
     synchronized_line = None
     for i in range(size):
@@ -171,7 +215,9 @@ def parse(text, result, *, kotlin):
             owner = scope = (owner + "." + after).lstrip(".")
             declared.add(i+1)
             end = _header(words, lines, pairs, i+2, kotlin, False)
-            structure = _bases(words, lines, pairs, types, i+2, end, kotlin)
+            structure, base_refs = _bases(words, lines, pairs, types, i+2, end, kotlin)
+            for base_name, base_line in base_refs:
+                raw_bases.append((scope, base_name, base_line))
             stack.append((end, owner, scope, structure))
             definitions.append([scope, lines[i], lines[end], {"class": True, "structure": structure}])
         elif owner == scope and token.isidentifier() and token not in _NO_CALL and after == "(":
@@ -207,6 +253,23 @@ def parse(text, result, *, kotlin):
 
     def qualify(name):
         return (package + "." + name).lstrip(".")
+
+    for scope, raw_name, base_line in raw_bases:
+        first, dot, rest = raw_name.partition(".")
+        enclosing = scope.rpartition(".")[0]
+        if raw_name in imports and imports[raw_name]:
+            resolved = imports[raw_name]
+        elif first in imports and imports[first]:
+            resolved = imports[first] + dot + rest
+        elif raw_name in members:
+            resolved = qualify(raw_name)
+        elif enclosing and (enclosing + "." + raw_name) in members:
+            resolved = qualify(enclosing + "." + raw_name)
+        elif dot and first[:1].islower():
+            resolved = raw_name
+        else:
+            resolved = qualify(raw_name)
+        result["bases"].append([scope, resolved, base_line])
 
     def target(i, owner, scope):
         name = words[i]
