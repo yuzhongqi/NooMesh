@@ -379,6 +379,15 @@ def parser() -> argparse.ArgumentParser:
     rev_prom = commands.add_parser("review-promote", help="Suggest Memo/review rules eligible for structural gate rulepacks")
     rev_prom.add_argument("--workspace", required=True)
     rev_prom.add_argument("--min-recurrence", type=int, default=1)
+    rev_chk = commands.add_parser("review-checklist", help="Build unified falsifiable pre-submission adversarial checklist")
+    rev_chk.add_argument("--workspace", required=True)
+    rev_chk.add_argument("--files", nargs="+", required=True)
+    rev_chk.add_argument("--diff-file", type=Path)
+    rev_chk.add_argument("--cwd", type=Path)
+    rev_chk.add_argument("--max-items", type=int, default=12)
+    rev_ver = commands.add_parser("review-verify", help="Verify evidence-backed verdicts against a review checklist")
+    rev_ver.add_argument("--checklist", required=True, type=Path)
+    rev_ver.add_argument("--attestation", required=True, type=Path)
     review = commands.add_parser("repo-feedback")
     review.add_argument("finding")
     review.add_argument("--workspace", required=True)
@@ -845,6 +854,16 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
     if args.command == "review-promote":
         from .review_distill import suggest_rulepack_promotions
         return suggest_rulepack_promotions(store, args.workspace, min_recurrence=args.min_recurrence)
+    if args.command == "review-checklist":
+        from .review_distill import build_review_checklist
+        diff_text = args.diff_file.read_text(encoding="utf-8", errors="replace") if args.diff_file else ""
+        return build_review_checklist(
+            store, args.workspace, args.files, diff_text=diff_text,
+            cwd=args.cwd, max_items=args.max_items,
+        )
+    if args.command == "review-verify":
+        from .review_distill import verify_checklist_attestation
+        return verify_checklist_attestation(read_json(args.checklist), read_json(args.attestation))
     if args.command in ("repo-learn", "repo-graph", "repo-feedback"):
         provider = learning_capabilities.require_capability(store, args.workspace, "repository")
         if args.command == "repo-graph":
@@ -1238,6 +1257,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                               "learning-digest", "memo-feedback", "lesson-draft", "learning-home",
                               "repo-graph", "repo-feedback",
                               "review-ingest", "review-distill", "review-eval", "review-audit", "review-promote",
+                              "review-checklist", "review-verify",
                               "learning-open", "learning-explore", "learning-generate", "learning-model", "learning-save",
                               "menubar-time", "time-start", "time-pause", "time-record",
                               "menubar-start", "menubar-stop", "menubar-update", "menubar-open-portal",

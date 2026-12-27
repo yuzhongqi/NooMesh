@@ -12,13 +12,16 @@ from local_learning_runtime.repo_reviews import normalize_ado_pr, normalize_gith
 from local_learning_runtime.review_distill import (
     REVIEW_BATCH_SCHEMA,
     audit_change_readiness,
+    build_review_checklist,
     classify_review_comment,
     distill_review_lessons,
     evaluate_diff_replay,
     evaluate_walk_forward,
     ingest_review_batch,
     suggest_rulepack_promotions,
+    verify_checklist_attestation,
 )
+from local_learning_runtime.rulepacks import RULEPACK_SCHEMA, set_rulepack
 
 
 class ReviewDistillTests(unittest.TestCase):
@@ -309,6 +312,107 @@ class ReviewDistillTests(unittest.TestCase):
                 self.assertEqual(replay["metrics"]["iter1_comment_intercept_rate"], 1.0)
                 self.assertEqual(replay["metrics"]["iter1_companion_confirmed_added_in_final"], 1)
                 self.assertEqual(replay["metrics"]["final_residual_companion_alerts"], 0)
+            finally:
+                store.close()
+
+    def test_unified_review_checklist_and_strict_attestation_gate(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = base / "repo"
+            repo.mkdir()
+            (repo / "ui/src/main").mkdir(parents=True)
+            (repo / "ui/src/main/AlertBanner.kt").write_text(
+                "package demo.ui\nfun AlertBanner(avail: Flow<Boolean> = flowOf(true)) {}\n",
+                encoding="utf-8",
+            )
+            store = Store(base / "state")
+            try:
+                ws = "demo/generic"
+                store.register(ws, repo, "generic")
+                authorize(store, [ws], True)
+                set_rulepack(store, {
+                    "schema": RULEPACK_SCHEMA,
+                    "id": "demo-gates",
+                    "workspace": ws,
+                    "layers": [{"name": "ui_layer", "path_any_contains": ["ui/src/main/"]}],
+                    "rules": [{
+                        "id": "no_alpha_fade",
+                        "kind": "forbidden_pattern_in_layer",
+                        "severity": "ERROR",
+                        "layer": "ui_layer",
+                        "forbidden_regex": r"Modifier\.alpha\(",
+                        "file_extensions": [".kt"],
+                        "message": "Do not fade entire card with Modifier.alpha().",
+                    }],
+                }, approve=True, expected_version=0)
+
+                bad_diff = (
+                    "diff --git a/ui/src/main/AlertBanner.kt b/ui/src/main/AlertBanner.kt\n"
+                    "+++ b/ui/src/main/AlertBanner.kt\n"
+                    "@@ -1,2 +1,3 @@\n"
+                    "+fun AlertBanner(avail: Flow<Boolean> = flowOf(true)) {\n"
+                    "+    Box(Modifier.alpha(0.6f))\n"
+                    "+}\n"
+                )
+                chk = build_review_checklist(store, ws, ["ui/src/main/AlertBanner.kt"], diff_text=bad_diff, cwd=repo)
+                self.assertEqual(chk["schema"], "llr.review_checklist.v1")
+                sources = [it["source"] for it in chk["items"]]
+                self.assertEqual(sources[0], "STRUCTURAL_GATE")
+                self.assertTrue(chk["items"][0]["blocking"])
+                self.assertIn("DIFF_INVARIANT", sources)
+
+                # MCP local_review_checklist matches
+                mcp_chk = json.loads(respond(store, {"method": "tools/call", "params": {
+                    "name": "local_review_checklist",
+                    "arguments": {"workspace": ws, "changed_files": ["ui/src/main/AlertBanner.kt"],
+                                  "diff_text": bad_diff, "cwd": str(repo)},
+                }})["content"][0]["text"])
+                self.assertEqual(mcp_chk["checklist_id"], chk["checklist_id"])
+
+                # Verbal waiver of a blocking ERROR structural gate MUST fail verification!
+                waive_attempt = {
+                    "checklist_id": chk["checklist_id"],
+                    "verdicts": [
+                        {"item_id": it["item_id"], "verdict": "PASS",
+                         "proof": "ui/src/main/AlertBanner.kt:2 checked manually"}
+                        for it in chk["items"]
+                    ],
+                }
+                v_fail = verify_checklist_attestation(chk, waive_attempt)
+                self.assertEqual(v_fail["verdict"], "FAIL")
+                self.assertTrue(any("cannot waive" in r for r in v_fail["blocking_reasons"]))
+
+                # After fixing the diff (removing Modifier.alpha), structural gate clears; vague PASS still fails!
+                clean_diff = (
+                    "diff --git a/ui/src/main/AlertBanner.kt b/ui/src/main/AlertBanner.kt\n"
+                    "+++ b/ui/src/main/AlertBanner.kt\n"
+                    "@@ -1,2 +1,3 @@\n"
+                    "+fun AlertBanner(avail: Flow<Boolean> = flowOf(true)) {\n"
+                    "+    Box(Modifier.padding(8.dp))\n"
+                    "+}\n"
+                )
+                chk_clean = build_review_checklist(store, ws, ["ui/src/main/AlertBanner.kt"], diff_text=clean_diff, cwd=repo)
+                self.assertFalse(any(it["blocking"] for it in chk_clean["items"]))
+
+                vague = {
+                    "checklist_id": chk_clean["checklist_id"],
+                    "verdicts": [{"item_id": it["item_id"], "verdict": "PASS", "proof": "looks good"}
+                                 for it in chk_clean["items"]],
+                }
+                self.assertEqual(verify_checklist_attestation(chk_clean, vague)["verdict"], "FAIL")
+
+                # Concrete path:line evidence passes cleanly!
+                solid = {
+                    "checklist_id": chk_clean["checklist_id"],
+                    "verdicts": [
+                        {"item_id": it["item_id"], "verdict": "PASS",
+                         "proof": "ui/src/main/AlertBanner.kt:2 verified dismiss button >=48dp and initial state matches flowOf(true)"}
+                        for it in chk_clean["items"]
+                    ],
+                }
+                v_ok = verify_checklist_attestation(chk_clean, solid)
+                self.assertEqual(v_ok["verdict"], "PASS")
+                self.assertEqual(v_ok["passed"], len(chk_clean["items"]))
             finally:
                 store.close()
 
