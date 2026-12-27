@@ -18,6 +18,7 @@ from .core import (Store, RuntimeErrorBase, canonical, digest, file_digest, iden
 from .discovery import discover, federated_workspaces, infer_platform
 from .platform_compat import safe_chmod
 from .privacy import sanitize
+from .ranking import cooccurrence_score, term_doc_stats
 
 MAX_EVENT_BYTES = 128_000
 HISTORY = "HISTORICAL_UNVERIFIED"
@@ -450,7 +451,9 @@ def tokenize(text: str, extra_stopwords: Optional[AbstractSet[str]] = None) -> s
 
 
 def relevance_score(query_terms: set, doc_terms: set,
-                    header_terms: Optional[set] = None) -> int:
+                    header_terms: Optional[set] = None,
+                    *, idf: Optional[Dict[str, float]] = None,
+                    df_ratios: Optional[Dict[str, float]] = None) -> float:
     overlap = query_terms & doc_terms
     if not overlap:
         return 0
@@ -463,6 +466,13 @@ def relevance_score(query_terms: set, doc_terms: set,
         is_identifier = len(sole) >= 9 or "_" in sole
         if not is_identifier:
             return 0
+    if idf is not None:
+        return cooccurrence_score(
+            query_terms, doc_terms, idf,
+            header_terms=header_terms,
+            specific_terms=specific_query or query_terms,
+            df_ratios=df_ratios,
+        )
     header_bonus = len(specific_overlap & header_terms) if header_terms else 0
     return len(overlap) + header_bonus
 
@@ -523,19 +533,77 @@ def search(store: Store, cwd: Path, query: str, session: str,
     owner_by_key: Dict[Any, str] = {}
     from .lifecycle import assess as assess_memory, record as record_usage
     snapshot = store.snapshot()
+    claim_entries = []
     for claim_id, claim in snapshot.items():
         claim_ws = claim["spec"]["workspace"]
         if claim_ws not in scope_set:
             continue
         spec = claim["spec"]
         header_str = claim_id + " " + spec["task_type"] + " " + spec.get("provenance", {}).get("title", "")
-        score = relevance_score(
-            terms,
-            tokenize(header_str + " " + spec["statement"]),
-            tokenize(header_str),
-        )
+        claim_entries.append((claim_id, claim, claim_ws,
+                              tokenize(header_str + " " + spec["statement"]), tokenize(header_str)))
+
+    memo_entries = []
+    seen_memo_ids = set()
+    for ws_item in scope_workspaces:
+        for row in store.db.execute("SELECT * FROM memos WHERE workspace=? ORDER BY id", (ws_item,)):
+            if row["id"] in seen_memo_ids:
+                continue
+            seen_memo_ids.add(row["id"])
+            spec = json.loads(row["body"])
+            symbol_text = " ".join(
+                sym for anchor_item in (
+                    spec["verification"]["anchors"] + spec.get("precedents", [])
+                )
+                for sym in anchor_item.get("symbols", []))
+            prec_role_text = " ".join(p["role"] for p in spec.get("precedents", []))
+            tag_text = " ".join(spec.get("tags", []))
+            header_str = " ".join((row["id"], spec["title"], tag_text, symbol_text, prec_role_text))
+            memo_entries.append((ws_item, row, spec,
+                                 tokenize(" ".join((header_str, spec["when"], spec["rule"], spec["trap"]))),
+                                 tokenize(header_str)))
+
+    milestone_entries = []
+    for ws_item in scope_workspaces:
+        for row in store.db.execute("SELECT m.* FROM milestones m JOIN task_runs t ON t.id=m.task_run "
+                                   "WHERE t.workspace=? AND m.state!='PUBLISHED'", (ws_item,)):
+            body = json.loads(row["body"])
+            if is_empty_tool_milestone(body):
+                continue
+            milestone_entries.append((row, body,
+                                      tokenize(body["title"] + " " + canonical(body["observation"])),
+                                      tokenize(body["title"])))
+
+    from .repo_graph import shared_references
+    ref_entries = []
+    seen_ref_ids = set()
+    for ws_item in scope_workspaces:
+        try:
+            ref_items = shared_references(store, ws_item)
+        except (RuntimeErrorBase, OSError, ValueError):
+            ref_items = []
+        for ref in ref_items:
+            if ref["id"] in seen_ref_ids:
+                continue
+            seen_ref_ids.add(ref["id"])
+            header_str = " ".join((ref["id"], ref["title"], " ".join(ref["anchors"])))
+            ref_entries.append((ws_item, ref,
+                                tokenize(" ".join((header_str, ref["summary"]))),
+                                tokenize(header_str)))
+
+    corpus_terms = (
+        [e[3] for e in claim_entries]
+        + [e[3] for e in memo_entries]
+        + [e[2] for e in milestone_entries]
+        + [e[2] for e in ref_entries]
+    )
+    idf, df_ratios = term_doc_stats(terms, corpus_terms)
+
+    for claim_id, claim, claim_ws, doc_terms, header_terms in claim_entries:
+        spec = claim["spec"]
+        score = relevance_score(terms, doc_terms, header_terms, idf=idf, df_ratios=df_ratios)
         if ("claim:" + claim_id) in theme_members:
-            score += 4
+            score += 6.0
         if score == 0:
             continue
         reuse = "CONDITIONS_UNKNOWN"
@@ -574,115 +642,73 @@ def search(store: Store, cwd: Path, query: str, session: str,
         owner_by_key[("published", claim_id)] = claim_ws
         candidates.append((score, card))
     from .memos import verify_memo_live
-    seen_memo_ids = set()
-    for ws_item in scope_workspaces:
-        for row in store.db.execute("SELECT * FROM memos WHERE workspace=? ORDER BY id", (ws_item,)):
-            if row["id"] in seen_memo_ids:
-                continue
-            spec = json.loads(row["body"])
-            symbol_text = " ".join(
-                sym for anchor_item in (
-                    spec["verification"]["anchors"] + spec.get("precedents", [])
-                )
-                for sym in anchor_item.get("symbols", []))
-            prec_role_text = " ".join(p["role"] for p in spec.get("precedents", []))
-            tag_text = " ".join(spec.get("tags", []))
-            header_str = " ".join((row["id"], spec["title"], tag_text, symbol_text, prec_role_text))
-            score = relevance_score(
-                terms,
-                tokenize(" ".join((header_str, spec["when"], spec["rule"], spec["trap"]))),
-                tokenize(header_str),
-            )
-            if ("memo:" + ws_item + ":" + row["id"]) in theme_members:
-                score += 5
-            if score == 0:
-                continue
-            reuse, reason, drift = "APPLICABLE", "Source/symbol anchors verified on current checkout.", []
-            try:
-                ver = verify_memo_live(store, ws_item, row["id"])
-                drift = ver["anchor_drift"]
-                if drift:
-                    reuse = "SOFT_DRIFT"
-                    reason = "File SHA256 drifted; declared anchor symbols still match."
-            except (RuntimeErrorBase, OSError, ValueError) as exc:
-                reuse, reason = "BLOCKED", str(exc)
-            seen_memo_ids.add(row["id"])
-            compact_ver = {
-                "method": spec["verification"]["method"],
-                "summary": spec["verification"]["summary"],
-                "anchors": [
-                    {"path": a["path"], "symbols": a.get("symbols", [])}
-                    for a in spec["verification"]["anchors"]
-                ],
-            }
-            memo_card = {
-                "id": row["id"], "kind": "memo", "memo_kind": spec["kind"],
-                "title": spec["title"], "when": spec["when"],
-                "summary": spec["rule"], "trap": spec["trap"],
-                "verification": compact_ver, "version": row["version"],
-                "memory": _compact_memory(assess_memory(store, ws_item, "memo", row["id"])),
-                "reuse": reuse, "reason": reason,
-            }
-            if "lesson" in spec:
-                memo_card["lesson"] = spec["lesson"]
-            if spec.get("precedents"):
-                memo_card["precedents"] = [
-                    {"role": p["role"], "path": p["path"], "symbols": p.get("symbols", [])}
-                    for p in spec["precedents"]
-                ]
-            if ws_item != workspace:
-                memo_card["workspace"] = ws_item
-            if drift:
-                memo_card["anchor_drift"] = drift
-            owner_by_key[("memo", row["id"])] = ws_item
-            candidates.append((score, memo_card))
-    for ws_item in scope_workspaces:
-        for row in store.db.execute("SELECT m.* FROM milestones m JOIN task_runs t ON t.id=m.task_run "
-                                   "WHERE t.workspace=? AND m.state!='PUBLISHED'", (ws_item,)):
-            body = json.loads(row["body"])
-            if is_empty_tool_milestone(body):
-                continue
-            score = relevance_score(
-                terms,
-                tokenize(body["title"] + " " + canonical(body["observation"])),
-                tokenize(body["title"]),
-            )
-            if score:
-                candidates.append((score, {"id": row["id"], "kind": body["kind"], "title": body["title"],
-                                       "summary": canonical(body["observation"])[:1500],
-                                       "reuse": row["state"], "reason": row["reason"],
-                                       "conditions": body["conditions"]}))
-    from .repo_graph import shared_references
-    seen_ref_ids = set()
-    for ws_item in scope_workspaces:
+    for ws_item, row, spec, doc_terms, header_terms in memo_entries:
+        score = relevance_score(terms, doc_terms, header_terms, idf=idf, df_ratios=df_ratios)
+        if ("memo:" + ws_item + ":" + row["id"]) in theme_members:
+            score += 7.5
+        if score == 0:
+            continue
+        reuse, reason, drift = "APPLICABLE", "Source/symbol anchors verified on current checkout.", []
         try:
-            ref_items = shared_references(store, ws_item)
-        except (RuntimeErrorBase, OSError, ValueError):
-            ref_items = []
-        for ref in ref_items:
-            if ref["id"] in seen_ref_ids:
-                continue
-            header_str = " ".join((ref["id"], ref["title"], " ".join(ref["anchors"])))
-            score = relevance_score(
-                terms,
-                tokenize(" ".join((header_str, ref["summary"]))),
-                tokenize(header_str),
-            )
-            if score == 0:
-                continue
-            seen_ref_ids.add(ref["id"])
-            ref_card = {
-                "id": ref["id"], "kind": "reference", "ref_kind": ref["ref_kind"],
-                "title": ref["title"], "summary": ref["summary"],
-                "anchors": ref["anchors"], "revision": ref["revision"],
-                "status": "UNVERIFIED_REFERENCE", "reuse": "UNVERIFIED_REFERENCE",
-                "not_runtime_verified": True,
-                "reason": ("Static source-bound reference; not runtime-verified. "
-                           "Prefer verified Memos/Claims if conflicting."),
-            }
-            if ws_item != workspace:
-                ref_card["workspace"] = ws_item
-            candidates.append((score, ref_card))
+            ver = verify_memo_live(store, ws_item, row["id"])
+            drift = ver["anchor_drift"]
+            if drift:
+                reuse = "SOFT_DRIFT"
+                reason = "File SHA256 drifted; declared anchor symbols still match."
+        except (RuntimeErrorBase, OSError, ValueError) as exc:
+            reuse, reason = "BLOCKED", str(exc)
+        compact_ver = {
+            "method": spec["verification"]["method"],
+            "summary": spec["verification"]["summary"],
+            "anchors": [
+                {"path": a["path"], "symbols": a.get("symbols", [])}
+                for a in spec["verification"]["anchors"]
+            ],
+        }
+        memo_card = {
+            "id": row["id"], "kind": "memo", "memo_kind": spec["kind"],
+            "title": spec["title"], "when": spec["when"],
+            "summary": spec["rule"], "trap": spec["trap"],
+            "verification": compact_ver, "version": row["version"],
+            "memory": _compact_memory(assess_memory(store, ws_item, "memo", row["id"])),
+            "reuse": reuse, "reason": reason,
+        }
+        if "lesson" in spec:
+            memo_card["lesson"] = spec["lesson"]
+        if spec.get("precedents"):
+            memo_card["precedents"] = [
+                {"role": p["role"], "path": p["path"], "symbols": p.get("symbols", [])}
+                for p in spec["precedents"]
+            ]
+        if ws_item != workspace:
+            memo_card["workspace"] = ws_item
+        if drift:
+            memo_card["anchor_drift"] = drift
+        owner_by_key[("memo", row["id"])] = ws_item
+        candidates.append((score, memo_card))
+    for row, body, doc_terms, header_terms in milestone_entries:
+        score = relevance_score(terms, doc_terms, header_terms, idf=idf, df_ratios=df_ratios)
+        if score:
+            candidates.append((score, {"id": row["id"], "kind": body["kind"], "title": body["title"],
+                                   "summary": canonical(body["observation"])[:1500],
+                                   "reuse": row["state"], "reason": row["reason"],
+                                   "conditions": body["conditions"]}))
+    for ws_item, ref, doc_terms, header_terms in ref_entries:
+        score = relevance_score(terms, doc_terms, header_terms, idf=idf, df_ratios=df_ratios)
+        if score == 0:
+            continue
+        ref_card = {
+            "id": ref["id"], "kind": "reference", "ref_kind": ref["ref_kind"],
+            "title": ref["title"], "summary": ref["summary"],
+            "anchors": ref["anchors"], "revision": ref["revision"],
+            "status": "UNVERIFIED_REFERENCE", "reuse": "UNVERIFIED_REFERENCE",
+            "not_runtime_verified": True,
+            "reason": ("Static source-bound reference; not runtime-verified. "
+                       "Prefer verified Memos/Claims if conflicting."),
+        }
+        if ws_item != workspace:
+            ref_card["workspace"] = ws_item
+        candidates.append((score, ref_card))
     def _search_rank(entry):
         score, card = entry
         kind = card["kind"]

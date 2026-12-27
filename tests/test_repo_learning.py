@@ -1788,3 +1788,116 @@ fun demo() {
         self.assertEqual(l3_stale["items"][0]["reuse"], "BLOCKED")
         sr_stale = search(self.store, self.repo, "find_results", "s-stale")["matches"]
         self.assertFalse([m for m in sr_stale if m["kind"] == "reference"])
+
+    def test_cross_language_implements_reverse_index_and_invalidation(self):
+        # Python inheritance
+        self.write("contracts.py", "class Reporter:\n    def send(self, event):\n        pass\n")
+        self.write("metrics.py", "from contracts import Reporter\n\nclass MetricsReporter(Reporter):\n"
+                                 "    def send(self, event):\n        return event\n")
+        # Kotlin interface, sealed hierarchy, delegation, and wildcard import
+        self.write("telemetry/Logger.kt",
+                   "package acme.telemetry\n\ninterface EventLogger {\n    fun log(name: String)\n}\n"
+                   "sealed interface TelemetryEvent {\n    data class Click(val id: String) : TelemetryEvent()\n}\n")
+        self.write("telemetry/AppLogger.kt",
+                   "package acme.app\nimport acme.telemetry.*\n\n"
+                   "class AppEventLogger(private val d: EventLogger) : EventLogger by d {\n"
+                   "    override fun log(name: String) {}\n}\n")
+        # Java extends + implements
+        self.write("telemetry/JavaLogger.java",
+                   "package acme.javaapp;\nimport acme.telemetry.EventLogger;\n\n"
+                   "public class JavaEventLogger implements EventLogger {\n"
+                   "    public void log(String name) {}\n}\n")
+        # TypeScript declaration implements
+        self.write("web/logger.ts",
+                   "export interface WebSink { emit(x: string): void }\n"
+                   "export class ConsoleSink implements WebSink { emit(x: string) {} }\n")
+
+        self.learn("EventLogger Reporter WebSink", name="impl-pass", max_items=6, share=True)
+        graph = RepoGraph(self.store, self.workspace)
+
+        py_lesson = graph.lesson(graph._unique("contracts.Reporter"))
+        self.assertEqual([r["name"] for r in py_lesson["implementations"]], ["metrics.MetricsReporter"])
+        py_sub = graph.lesson(graph._unique("metrics.MetricsReporter"))
+        self.assertEqual([r["name"] for r in py_sub["supertypes"]], ["contracts.Reporter"])
+
+        kt_lesson = graph.lesson(graph._unique("acme.telemetry.EventLogger"))
+        self.assertEqual({r["name"] for r in kt_lesson["implementations"]},
+                         {"acme.app.AppEventLogger", "acme.javaapp.JavaEventLogger"})
+        # Method on interface also surfaces enclosing interface's concrete implementations.
+        kt_method = graph.lesson(graph._unique("acme.telemetry.EventLogger.log"))
+        self.assertEqual({r["name"] for r in kt_method["implementations"]},
+                         {"acme.app.AppEventLogger", "acme.javaapp.JavaEventLogger"})
+        # Nested sealed subclass links to sealed interface, and does not list siblings as its own implementations.
+        sealed_lesson = graph.lesson(graph._unique("acme.telemetry.TelemetryEvent"))
+        self.assertEqual([r["name"] for r in sealed_lesson["implementations"]],
+                         ["acme.telemetry.TelemetryEvent.Click"])
+        nested_sub = graph.lesson(graph._unique("acme.telemetry.TelemetryEvent.Click"))
+        self.assertEqual(nested_sub["implementations"], [])
+        self.assertEqual([r["name"] for r in nested_sub["supertypes"]], ["acme.telemetry.TelemetryEvent"])
+        # TypeScript implements edge works too.
+        ts_lesson = graph.lesson(graph._unique("web.logger.WebSink"))
+        self.assertEqual([r["name"] for r in ts_lesson["implementations"]], ["web.logger.ConsoleSink"])
+
+        # Adding a new implementation invalidates the interface's cached lesson signature.
+        before_sig = graph._signature(graph._unique("acme.telemetry.EventLogger"))
+        self.write("telemetry/ExtraLogger.kt",
+                   "package acme.extra\nimport acme.telemetry.EventLogger\n\n"
+                   "class ExtraEventLogger : EventLogger {\n    override fun log(name: String) {}\n}\n")
+        self.learn("ExtraEventLogger", name="impl-refresh", max_items=2, share=True)
+        graph2 = RepoGraph(self.store, self.workspace)
+        after_sig = graph2._signature(graph2._unique("acme.telemetry.EventLogger"))
+        self.assertNotEqual(before_sig, after_sig)
+        self.assertEqual(len(graph2.implementations_of(graph2._unique("acme.telemetry.EventLogger"))), 3)
+
+    def test_git_cochange_companion_graph_surfaces_non_code_companions_and_filters_secrets(self):
+        git_env = dict(os.environ, GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.com",
+                       GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.com")
+
+        def git(*args):
+            subprocess.run(["git", "-c", "commit.gpgsign=false", *args], cwd=self.repo, env=git_env, check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        git("init", "-b", "main")
+        self.write("gates.py", "def enable_billing(): return False\n")
+        self.write("generated-gates.json", '{"gates": []}\n')
+        self.write("docs/gates.md", "# Gates\n")
+        self.write("secret.env", "API_KEY=dummy\n")
+        git("add", ".")
+        git("commit", "-m", "initial")
+
+        # 3 commits where gates.py co-changes with generated-gates.json and docs/gates.md (and secret.env).
+        for idx in range(1, 4):
+            self.write("gates.py", f"def enable_billing(): return {idx}\n")
+            self.write("generated-gates.json", f'{{"gates": [{idx}]}}\n')
+            self.write("docs/gates.md", f"# Gates v{idx}\n")
+            self.write("secret.env", f"API_KEY=dummy{idx}\n")
+            git("add", ".")
+            git("commit", "-m", f"update gates {idx}")
+
+        self.learn("enable_billing", name="cochange-run", max_items=3, share=True)
+        graph = RepoGraph(self.store, self.workspace)
+        companions = graph.co_changes_for("gates.py")
+        comp_paths = [c["path"] for c in companions]
+        self.assertIn("generated-gates.json", comp_paths)
+        self.assertIn("docs/gates.md", comp_paths)
+        # Privacy boundary: private/env files never enter co-change companions.
+        self.assertNotIn("secret.env", comp_paths)
+
+        # Shared brief exposes companions & PR guidance cleanly.
+        brief = shared_brief(self.store, self.workspace, goal="enable_billing")
+        self.assertTrue(brief["lessons"])
+        first_companions = [c["path"] for c in brief["lessons"][0].get("companions", [])]
+        self.assertIn("generated-gates.json", first_companions)
+        self.assertIn("companions", brief["lessons"][0].get("pr_guidance", {}))
+
+    def test_repo_topics_idf_denoises_ubiquitous_term_in_multi_term_goal(self):
+        # Create 15 generic "*telemetry*.py" noise files plus 1 specific multi-term target.
+        for i in range(15):
+            self.write(f"telemetry_noise_{i}.py", f"def log_telemetry_{i}(): return {i}\n")
+        self.write("billing_gas_gauge_telemetry.py", "def log_gas_gauge_telemetry(): return 1\n")
+
+        self.learn("telemetry gas gauge billing", name="idf-topics", max_items=3)
+        graph = RepoGraph(self.store, self.workspace)
+        top = graph.topics("telemetry gas gauge billing", limit=3)
+        self.assertEqual(top[0]["path"], "billing_gas_gauge_telemetry.py")
+

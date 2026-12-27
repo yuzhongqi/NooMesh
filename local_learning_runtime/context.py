@@ -10,6 +10,7 @@ from .core import Store, RuntimeErrorBase, canonical, digest, identifier, now, o
 from .discovery import discover, federated_workspaces, infer_platform
 from .learning import is_empty_tool_milestone, matching_theme_members, relevance_score, tokenize
 from .lifecycle import assess, reference as memory_reference, record as record_usage
+from .ranking import term_doc_stats
 
 PLATFORM_ANCHORS = {
     "android": re.compile(
@@ -311,14 +312,17 @@ def packet(store: Store, cwd: Path, query: str, session: str, level: int = 2,
                     if neighbor:
                         selected_ids.update(neighbor["members"])
         ranked = []
+        node_tokens = {
+            node_id: (tokenize(node_id + " " + item["title"] + " " + item["summary"]),
+                      tokenize(node_id + " " + item["title"]))
+            for node_id, item in workspace_nodes.items()
+        }
+        idf, df_ratios = term_doc_stats(terms, [pair[0] for pair in node_tokens.values()])
         for node_id, item in workspace_nodes.items():
-            score = relevance_score(
-                terms,
-                tokenize(node_id + " " + item["title"] + " " + item["summary"]),
-                tokenize(node_id + " " + item["title"]),
-            )
+            doc_t, hdr_t = node_tokens[node_id]
+            score = relevance_score(terms, doc_t, hdr_t, idf=idf, df_ratios=df_ratios)
             if node_id in selected_ids:
-                score += 2
+                score += 3.0
             if score:
                 node_ws = item["workspace"]
                 card = {
