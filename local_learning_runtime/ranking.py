@@ -120,3 +120,89 @@ def compute_cooccurrence(
                 for conf, count, _, other in top
             ]
     return result
+
+
+def select_balanced_by_bucket(
+    items: Sequence[Any],
+    bucket_of: Any,
+    limit: int,
+    *,
+    soft_cap_ratio: float = 0.18,
+    min_bucket_cap: int = 24,
+) -> List[Any]:
+    """Select up to `limit` items from an already-prioritized sequence without letting one bucket monopolize.
+
+    Pass 1 caps each bucket at `max(min_bucket_cap, int(limit * soft_cap_ratio))` so secondary
+    subsystems/folders receive coverage; Pass 2 fills any remaining budget from deferred items
+    in their original priority order.
+    """
+    if limit <= 0 or not items:
+        return []
+    if len(items) <= limit:
+        return list(items)
+    cap = max(min_bucket_cap, int(limit * soft_cap_ratio))
+    chosen: List[Any] = []
+    overflow: List[Any] = []
+    counts: Counter = Counter()
+    for item in items:
+        bucket = bucket_of(item)
+        if counts[bucket] < cap:
+            chosen.append(item)
+            counts[bucket] += 1
+            if len(chosen) >= limit:
+                return chosen
+        else:
+            overflow.append(item)
+    if len(chosen) < limit and overflow:
+        chosen.extend(overflow[: limit - len(chosen)])
+    return chosen
+
+
+def merge_cooccurrence(
+    *tagged_sources: Tuple[str, Dict[str, List[Dict[str, Any]]]],
+    target_key: str = "path",
+    max_neighbors: int = 6,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Fuse multiple companion graphs (e.g. Git history + Core cross-session activity)."""
+    merged: Dict[str, Dict[str, Dict[str, Any]]] = defaultdict(dict)
+    for source_name, graph in tagged_sources:
+        if not graph:
+            continue
+        for item, edges in graph.items():
+            bucket = merged[item]
+            for edge in edges:
+                other = edge.get(target_key)
+                if not other or other == item:
+                    continue
+                cnt = int(edge.get("count", 0))
+                conf = float(edge.get("confidence", 0.0))
+                existing = bucket.get(other)
+                if existing is None:
+                    bucket[other] = {
+                        target_key: other,
+                        "count": cnt,
+                        "confidence": round(conf, 3),
+                        "sources": [source_name],
+                    }
+                else:
+                    existing["count"] += cnt
+                    existing["confidence"] = round(max(existing["confidence"], conf), 3)
+                    if source_name not in existing["sources"]:
+                        existing["sources"].append(source_name)
+
+    result: Dict[str, List[Dict[str, Any]]] = {}
+    for item, targets in merged.items():
+        ranked = sorted(
+            targets.values(),
+            key=lambda e: (-len(e["sources"]), -e["confidence"], -e["count"], e[target_key]),
+        )[:max_neighbors]
+        result[item] = [
+            {
+                target_key: e[target_key],
+                "count": e["count"],
+                "confidence": e["confidence"],
+                "source": "+".join(e["sources"]),
+            }
+            for e in ranked
+        ]
+    return result

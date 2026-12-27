@@ -11,10 +11,12 @@ from collections import Counter, deque
 from pathlib import Path
 
 from . import repo_jvm
+from .activity import activity_cooccurrences
 from .core import RuntimeErrorBase, canonical, digest, now, require, workspace_file
 from .history import _git
 from .privacy import EMAIL, JWT, redact_text
-from .ranking import compute_cooccurrence, cooccurrence_score, term_doc_stats
+from .ranking import (compute_cooccurrence, cooccurrence_score, merge_cooccurrence,
+                      select_balanced_by_bucket, term_doc_stats)
 
 FORMAT = 7
 MAX_FILE = 1024 * 1024
@@ -146,9 +148,17 @@ def _dir_code_descent(rel):
     return parts[-1] in SOURCE_DIRS or "kotlin" in parts[:-1] or "java" in parts[:-1]
 
 
-def candidates(root, goal, stop, counts, guard, cursor):
-    """Resume a bounded directory pass, diving into goal and source subtrees first."""
-    queue = deque(cursor.pop("folders", None) or ["."])
+def candidates(root, goal, stop, counts, guard, cursor, *, seed_dirs=()):
+    """Resume a bounded directory pass, diving into seeded modules, goal and source subtrees first."""
+    initial = cursor.pop("folders", None)
+    if initial:
+        queue = deque(initial)
+    else:
+        ordered = ["."]
+        for d in seed_dirs:
+            if d and d != "." and d not in ordered and (root / d).is_dir():
+                ordered.append(d)
+        queue = deque(ordered)
     queued = set(queue)
     files = set(cursor.pop("pending", ()))
     target = goal_terms(goal)
@@ -464,6 +474,195 @@ def inspect_symbol(root, relative, symbol, remaining, key):
             "meaning": "Static definitions and same-name references in one file only"}
 
 
+def _read_small_text(root, relative, max_bytes=262144):
+    try:
+        path = checked_path(root, relative)
+        if not path.is_file() or path.is_symlink() or path.stat().st_size > max_bytes:
+            return None
+        return path.read_text(encoding="utf-8", errors="replace")
+    except (OSError, RuntimeErrorBase, ValueError):
+        return None
+
+
+def _safe_subdir(root, rel_str):
+    rel = rel_str.strip().strip("/").replace("\\", "/")
+    if not rel or rel == ".":
+        return None
+    p = Path(rel)
+    if not permitted(p):
+        return None
+    try:
+        full = (root / p).resolve()
+        if not full.is_relative_to(root.resolve()) or (root / p).is_symlink() or not full.is_dir():
+            return None
+        return p.as_posix()
+    except (OSError, ValueError):
+        return None
+
+
+def _norm_mod_key(name):
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+def extract_topology(root):
+    """Read tiny declarative workspace/build manifests first to map L1 modules and export files."""
+    manifests, modules, export_files = [], [], []
+    kind = "directory"
+    for marker in ("gradle/libs.versions.toml", "CMakeLists.txt", "INTEGRATION_GUIDE.md",
+                   "README.md", "STRINGS.md", "DESIGN.md"):
+        if (root / marker).is_file() and not (root / marker).is_symlink() and permitted(Path(marker)):
+            export_files.append(marker)
+
+    # 1. Gradle multi-module workspace (settings.gradle.kts / settings.gradle)
+    gradle_name = next((n for n in ("settings.gradle.kts", "settings.gradle") if (root / n).is_file()), None)
+    if gradle_name:
+        text = _read_small_text(root, gradle_name)
+        if text:
+            kind = "gradle"
+            manifests.append(gradle_name)
+            overrides = {}
+            for m in re.finditer(
+                r'''project\(\s*["'](:[^"']+)["']\s*\)\.projectDir\s*=\s*(?:file|File)\(\s*(?:rootDir\s*,\s*)?["']([^"']+)["']\s*\)''',
+                text,
+            ):
+                overrides[m.group(1)] = m.group(2)
+            seen_names = []
+            for inc in re.finditer(r"\binclude\s*(?:\(([^)]*)\)|([^\n;]+))", text):
+                chunk = inc.group(1) or inc.group(2) or ""
+                for raw in re.findall(r'''["'](:?[A-Za-z0-9_.:/-]+)["']''', chunk):
+                    mod_name = raw if raw.startswith(":") else ":" + raw
+                    if mod_name not in seen_names:
+                        seen_names.append(mod_name)
+            mod_by_norm = {}
+            for mod_name in seen_names[:160]:
+                raw_dir = overrides.get(mod_name, mod_name.lstrip(":").replace(":", "/"))
+                rel_dir = _safe_subdir(root, raw_dir)
+                if not rel_dir:
+                    continue
+                rec = {"name": mod_name, "path": rel_dir, "deps": []}
+                modules.append(rec)
+                mod_by_norm[_norm_mod_key(mod_name)] = mod_name
+            # Parse bounded inter-module dependencies from build.gradle(.kts)
+            for rec in modules[:80]:
+                for bf in ("build.gradle.kts", "build.gradle"):
+                    btxt = _read_small_text(root, rec["path"] + "/" + bf, max_bytes=65536)
+                    if not btxt:
+                        continue
+                    deps = []
+                    for dm in re.finditer(r'''project\(\s*["'](:[^"']+)["']\s*\)''', btxt):
+                        dep = dm.group(1)
+                        if dep != rec["name"] and dep not in deps:
+                            deps.append(dep)
+                    for am in re.finditer(r"\bprojects\.([a-zA-Z0-9_.]+)", btxt):
+                        dep = mod_by_norm.get(_norm_mod_key(am.group(1)))
+                        if dep and dep != rec["name"] and dep not in deps:
+                            deps.append(dep)
+                    rec["deps"] = deps[:16]
+                    break
+
+    # 2. Cargo workspace (Cargo.toml)
+    if not modules and (root / "Cargo.toml").is_file():
+        text = _read_small_text(root, "Cargo.toml")
+        if text and "[workspace]" in text:
+            kind = "cargo"
+            manifests.append("Cargo.toml")
+            m = re.search(r"members\s*=\s*\[([^\]]*)\]", text, re.S)
+            if m:
+                for pat in re.findall(r'''["']([^"']+)["']''', m.group(1))[:64]:
+                    candidates_dirs = (
+                        [p.relative_to(root).as_posix() for p in sorted(root.glob(pat)) if p.is_dir()]
+                        if "*" in pat else [pat]
+                    )
+                    for d in candidates_dirs[:32]:
+                        rel = _safe_subdir(root, d)
+                        if rel:
+                            modules.append({"name": rel, "path": rel, "deps": []})
+
+    # 3. Node / TypeScript workspaces (package.json)
+    if not modules and (root / "package.json").is_file():
+        text = _read_small_text(root, "package.json")
+        if text:
+            try:
+                pkg = json.loads(text)
+            except ValueError:
+                pkg = {}
+            ws = pkg.get("workspaces")
+            pats = ws if isinstance(ws, list) else (ws.get("packages", []) if isinstance(ws, dict) else [])
+            if pats:
+                kind = "npm"
+                manifests.append("package.json")
+                for pat in pats[:32]:
+                    if not isinstance(pat, str) or pat.startswith("!"):
+                        continue
+                    hits = ([p.relative_to(root).as_posix() for p in sorted(root.glob(pat)) if p.is_dir()]
+                            if "*" in pat else [pat])
+                    for d in hits[:32]:
+                        rel = _safe_subdir(root, d)
+                        if rel:
+                            modules.append({"name": rel, "path": rel, "deps": []})
+
+    # 4. Go workspace (go.work)
+    if not modules and (root / "go.work").is_file():
+        text = _read_small_text(root, "go.work")
+        if text:
+            kind = "go"
+            manifests.append("go.work")
+            for m in re.finditer(r"(?:^|\s)\./([A-Za-z0-9_./-]+)", text):
+                rel = _safe_subdir(root, m.group(1))
+                if rel:
+                    modules.append({"name": rel, "path": rel, "deps": []})
+
+    # 5. Directory-level L1 fallback (works for Python, non-manifest repos, and docs trees)
+    if not modules:
+        try:
+            for entry in sorted(os.scandir(root), key=lambda e: e.name):
+                if entry.is_dir(follow_symlinks=False) and not entry.is_symlink():
+                    rel = _safe_subdir(root, entry.name)
+                    if rel:
+                        modules.append({"name": rel, "path": rel, "deps": []})
+        except OSError:
+            pass
+        if (root / "pyproject.toml").is_file():
+            manifests.append("pyproject.toml")
+
+    return {"kind": kind, "manifests": manifests[:8], "modules": modules[:160], "export_files": export_files[:12]}
+
+
+def _module_matcher(topology):
+    """Map any relative path to its deepest declared module path, or its top 2 directory segments."""
+    mod_paths = sorted((m["path"] for m in topology.get("modules", ())), key=len, reverse=True)
+
+    def owner(relative):
+        for mp in mod_paths:
+            if relative == mp or relative.startswith(mp + "/"):
+                return mp
+        parts = Path(relative).parts
+        if len(parts) <= 1:
+            return "."
+        return "/".join(parts[:min(2, len(parts) - 1)])
+
+    return owner
+
+
+def _rank_topology_modules(topology, target):
+    """Score declared workspace modules against goal terms using IDF + co-occurrence."""
+    mods = topology.get("modules", ())
+    if not mods or not target:
+        return {}
+    mod_terms = [terms(m["name"] + " " + m["path"]) for m in mods]
+    idf, ratios = term_doc_stats(target, mod_terms)
+    scores = {}
+    for mod, m_terms in zip(mods, mod_terms):
+        score = cooccurrence_score(
+            target, m_terms, idf,
+            header_terms=terms(mod["name"].split(":")[-1].split("/")[-1]),
+            df_ratios=ratios,
+        )
+        if score > 0:
+            scores[mod["path"]] = score
+    return scores
+
+
 def _collect_git_cochanges(root, toplevel, head, previous, stop, *, max_commits=300):
     """Build a bounded file co-change companion graph from read-only local Git history."""
     if not head or toplevel is None:
@@ -551,8 +750,11 @@ def scan(store, workspace, goal, max_files, max_bytes, stop, key, guard):
     known = {row["path"]: row for row in store.db.execute(
         "SELECT path,stamp,sha256,updated_at FROM repo_files WHERE workspace=? AND json_extract(body,'$.format')=?",
         (workspace, FORMAT))}
-    pending = candidates(root, goal, stop, counts, guard, cursor)
     target = goal_terms(goal)
+    topology = extract_topology(root)
+    mod_scores = _rank_topology_modules(topology, target)
+    seed_dirs = [p for p, _ in sorted(mod_scores.items(), key=lambda x: (-x[1], x[0]))[:16]]
+    pending = candidates(root, goal, stop, counts, guard, cursor, seed_dirs=seed_dirs)
     selected = {p: sha for p, sha in snapshot.get("paths", {}).items() if p in known and known[p]["sha256"] == sha}
     updates, changed = [], []
     # Keep unchecked paths on timeout. Graph readers independently verify every
@@ -590,6 +792,9 @@ def scan(store, workspace, goal, max_files, max_bytes, stop, key, guard):
         except (RuntimeErrorBase, UnicodeError):
             pass
     co_changes, co_done = _collect_git_cochanges(root, toplevel, head, snapshot, stop)
+    act_co = activity_cooccurrences(store, workspace)
+    combined_co = merge_cooccurrence(("git", co_changes), ("activity", act_co)) if (co_changes or act_co) else {}
+    bucket_of = _module_matcher(topology)
 
     pending_terms = {rel: terms(rel) for rel in pending} if target and pending else {}
     path_idf, path_df_ratios = (
@@ -603,11 +808,11 @@ def scan(store, workspace, goal, max_files, max_bytes, stop, key, guard):
         for rel in pending_terms
     }
     scan_co_boost = {}
-    if co_changes and path_goal_scores:
+    if combined_co and path_goal_scores:
         for seed_rel, seed_score in sorted(path_goal_scores.items(), key=lambda p: -p[1])[:24]:
             if seed_score <= 0:
                 break
-            for comp in co_changes.get(seed_rel, ()):
+            for comp in combined_co.get(seed_rel, ()):
                 boost = min(24.0, 0.5 * seed_score * comp["confidence"])
                 if boost > scan_co_boost.get(comp["path"], 0.0):
                     scan_co_boost[comp["path"]] = boost
@@ -617,7 +822,8 @@ def scan(store, workspace, goal, max_files, max_bytes, stop, key, guard):
         old = known.get(relative)
         kind = role(path)
         is_root = len(path.parts) == 1
-        score = path_goal_scores.get(relative, 0.0) + scan_co_boost.get(relative, 0.0)
+        mod_boost = 4.0 * mod_scores.get(bucket_of(relative), 0.0) if mod_scores else 0.0
+        score = path_goal_scores.get(relative, 0.0) + scan_co_boost.get(relative, 0.0) + mod_boost
         if kind == "source":
             score += 5 if path.stem.lower() in ENTRY else 3
         elif kind == "test":
@@ -629,7 +835,14 @@ def scan(store, workspace, goal, max_files, max_bytes, stop, key, guard):
         return -score, old["updated_at"] if old else "", len(path.parts), relative
 
     saved_at = now()
-    paths = sorted(map(Path, pending), key=priority) if time.monotonic() < stop else ()
+    ordered_paths = sorted(map(Path, pending), key=priority) if time.monotonic() < stop else []
+    paths = (
+        select_balanced_by_bucket(
+            ordered_paths, lambda p: bucket_of(p.as_posix()),
+            max_files * 2, soft_cap_ratio=0.14, min_bucket_cap=20,
+        )
+        if len(ordered_paths) > max_files else ordered_paths
+    )
     for path in paths:
         if counts["files"] >= max_files or time.monotonic() >= stop or counts["bytes"] >= max_bytes:
             break
@@ -672,7 +885,7 @@ def scan(store, workspace, goal, max_files, max_bytes, stop, key, guard):
         counts["limited"] = 1
     revision = digest(canonical([workspace, FORMAT, selected]).encode())
     snapshot = {"format": FORMAT, "commit": head, "counts": dict(counts), "paths": selected,
-                "changed": changed, "cursor": cursor,
+                "changed": changed, "cursor": cursor, "topology": topology,
                 "co_changes": co_changes, "co_changes_commit": head if co_done else None}
     with store.transaction():
         guard()
@@ -685,3 +898,117 @@ def scan(store, workspace, goal, max_files, max_bytes, stop, key, guard):
                          (workspace, revision, canonical(snapshot), saved_at))
     return {"kind": "repo_index", "revision": revision, "commit": head, "counts": dict(counts),
             "indexed": len(selected), "changed": len(changed), "partial": bool(counts["limited"] or counts["unavailable"])}
+
+
+def scan_scope(store, workspace, scope, *, goal="", max_files=60,
+               max_bytes=4 * 1024 * 1024, max_seconds=8, key=None):
+    """On-demand bounded incremental scan for one workspace-relative file or directory prefix."""
+    require(isinstance(scope, str) and 0 < len(scope.strip()) <= 400, "Scope must be a bounded relative path")
+    clean = scope.strip().strip("/").replace("\\", "/")
+    rel_scope = Path(clean)
+    require(permitted(rel_scope), "Excluded or invalid drilldown scope")
+    root = Path(store.workspace(workspace)["root"]).resolve()
+    require(root.is_dir(), "Workspace root unavailable")
+    raw_anchor = root / clean
+    require(not raw_anchor.is_symlink() and raw_anchor.exists(), "Drilldown scope does not exist")
+    anchor = raw_anchor.resolve()
+    require(anchor == raw_anchor and anchor.is_relative_to(root) and (anchor.is_file() or anchor.is_dir()),
+            "Source links or out-of-workspace scopes are excluded")
+
+    from .learning import load_policy, privacy_key
+    load_policy(store, workspace)
+    key = key or privacy_key(store)
+    stop = time.monotonic() + max_seconds
+    row = store.db.execute("SELECT body,updated_at FROM repo_indexes WHERE workspace=?", (workspace,)).fetchone()
+    snapshot = json.loads(row["body"]) if row else {"format": FORMAT, "commit": None, "counts": {},
+                                                    "paths": {}, "changed": [], "cursor": {}}
+    known = {r["path"]: r for r in store.db.execute(
+        "SELECT path,stamp,sha256,updated_at FROM repo_files WHERE workspace=? AND json_extract(body,'$.format')=?",
+        (workspace, FORMAT))}
+    selected = {p: sha for p, sha in snapshot.get("paths", {}).items() if p in known and known[p]["sha256"] == sha}
+
+    discovered = set()
+    if anchor.is_file():
+        if role(rel_scope):
+            discovered.add(clean)
+    else:
+        queue = deque([clean])
+        entries = 0
+        while queue and entries < 4000 and time.monotonic() < stop:
+            rel_dir = queue.popleft()
+            folder = root / rel_dir
+            try:
+                if folder.resolve() != folder:
+                    continue
+                with os.scandir(folder) as listing:
+                    for entry in listing:
+                        entries += 1
+                        if entries >= 4000 or time.monotonic() >= stop:
+                            break
+                        rel = Path(entry.path).relative_to(root)
+                        if not permitted(rel) or entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if not _dir_deferred(rel):
+                                queue.appendleft(rel.as_posix())
+                            else:
+                                queue.append(rel.as_posix())
+                        elif role(rel) and entry.is_file(follow_symlinks=False):
+                            discovered.add(rel.as_posix())
+            except (OSError, RuntimeError):
+                continue
+
+    target = goal_terms(goal)
+    to_parse = []
+    reused = 0
+    for rel in sorted(discovered):
+        old = known.get(rel)
+        try:
+            p = checked_path(root, rel)
+            if old and stamp(p.stat()) == old["stamp"]:
+                selected[rel] = old["sha256"]
+                reused += 1
+                continue
+        except (OSError, RuntimeErrorBase, RuntimeError):
+            continue
+        to_parse.append(Path(rel))
+
+    if target and to_parse:
+        p_terms = {p.as_posix(): terms(p.as_posix()) for p in to_parse}
+        idf, ratios = term_doc_stats(target, list(p_terms.values()))
+        to_parse.sort(key=lambda p: (
+            -cooccurrence_score(target, p_terms[p.as_posix()], idf, header_terms=terms(p.stem), df_ratios=ratios),
+            role(p) != "source", len(p.parts), p.as_posix(),
+        ))
+    else:
+        to_parse.sort(key=lambda p: (role(p) != "source", len(p.parts), p.as_posix()))
+
+    saved_at = now()
+    updates, new_count, used_bytes = [], 0, 0
+    for p in to_parse:
+        if new_count >= max_files or used_bytes >= max_bytes or time.monotonic() >= stop:
+            break
+        rel = p.as_posix()
+        try:
+            data, fp = read_file(root, rel, max_bytes - used_bytes)
+        except (OSError, RuntimeErrorBase, RuntimeError):
+            continue
+        sha = digest(data)
+        summary = summarize(p, data, key)
+        if not summary:
+            continue
+        selected[rel] = sha
+        updates.append((workspace, rel, sha, fp, canonical(summary), saved_at))
+        new_count += 1
+        used_bytes += len(data)
+
+    if updates or selected != snapshot.get("paths"):
+        topology = snapshot.get("topology") or extract_topology(root)
+        revision = digest(canonical([workspace, FORMAT, selected]).encode())
+        new_snap = dict(snapshot, format=FORMAT, paths=selected, topology=topology)
+        with store.transaction():
+            store.db.executemany("INSERT OR REPLACE INTO repo_files VALUES (?,?,?,?,?,?)", updates)
+            store.db.execute("INSERT OR REPLACE INTO repo_indexes VALUES (?,?,?,?)",
+                             (workspace, revision, canonical(new_snap), saved_at))
+    in_scope = sum(1 for p in selected if p == clean or p.startswith(clean + "/"))
+    return {"scope": clean, "indexed_new": new_count, "reused": reused, "total_in_scope": in_scope}

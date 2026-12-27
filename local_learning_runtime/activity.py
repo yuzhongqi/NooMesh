@@ -1,17 +1,125 @@
 """Attribute work to the checkout a tool targeted, without rebinding its chat."""
 
 import json
+import re
+from collections import defaultdict
 from pathlib import Path
 
-from .core import RuntimeErrorBase, canonical, digest, identifier, now, require
+from .core import RuntimeErrorBase, canonical, digest, identifier, now, require, workspace_file
 from .discovery import (_git_toplevel, _load_automation_data, federated_workspaces,
                         match_workspace, observe_active_repo)
 from .learning import load_policy, privacy_key, record_tool_trace, task_key
-from .privacy import sanitize
+from .privacy import EMAIL, JWT, sanitize
+from .ranking import compute_cooccurrence
 from .tool_targets import tool_kind, tool_name, tool_targets
 
 
 _ACTIONS = {"read": "查看项目文件", "edit": "修改项目文件", "command": "运行项目命令"}
+_ARTIFACT_IGNORED = frozenset(("node_modules", "build", "dist", "target", "out", "__pycache__",
+                               "vendor", ".git", ".svn", ".hg", ".venv", "venv"))
+_ARTIFACT_PRIVATE = re.compile(
+    r"secret|credential|password|private[-_.]?key|keystore|id_rsa|api[-_.]?key|"
+    r"(?:^|[._-])(?:token|tokens|auth|env|cookie|cert)(?:$|[._-])", re.I,
+)
+
+
+def _permitted_artifact(rel: Path) -> bool:
+    posix = rel.as_posix()
+    if (rel.drive or rel.root or not rel.parts or len(rel.parts) > 32 or len(posix) > 400
+            or not posix.isprintable() or "\\" in posix or EMAIL.search(posix) or JWT.search(posix)):
+        return False
+    return all(
+        part.lower() not in _ARTIFACT_IGNORED
+        and not _ARTIFACT_PRIVATE.search(part)
+        and part not in (".", "..")
+        and not (part.startswith(".") and part.lower() not in (".editorconfig", ".gitignore"))
+        for part in rel.parts
+    )
+
+
+def record_artifacts(store, workspace: str, session: str, paths, *, action: str = "edit") -> int:
+    """Record permitted workspace-relative artifact touches for cross-session co-occurrence."""
+    if not paths or action not in ("edit", "read"):
+        return 0
+    identifier(workspace, "Workspace")
+    identifier(session, "Session")
+    load_policy(store, workspace)
+    root = Path(store.workspace(workspace)["root"]).resolve()
+    rows = []
+    stamp = now()
+    for raw in paths:
+        try:
+            candidate = Path(raw)
+            if not candidate.is_absolute():
+                candidate = workspace_file(root, str(raw))
+            resolved = candidate.resolve()
+            if not resolved.is_relative_to(root) or candidate.is_symlink() or not resolved.is_file():
+                continue
+            rel = resolved.relative_to(root)
+            if not _permitted_artifact(rel):
+                continue
+            rows.append((workspace, session, rel.as_posix(), action, stamp))
+        except (OSError, RuntimeErrorBase, ValueError):
+            continue
+    if not rows:
+        return 0
+    with store.transaction():
+        store.db.executemany(
+            "INSERT INTO activity_artifacts (workspace,session,path,action,updated_at) VALUES (?,?,?,?,?) "
+            "ON CONFLICT(workspace,session,path) DO UPDATE SET "
+            "action=CASE WHEN activity_artifacts.action='edit' OR excluded.action='edit' THEN 'edit' ELSE excluded.action END, "
+            "updated_at=excluded.updated_at",
+            rows,
+        )
+    return len(rows)
+
+
+def activity_cooccurrences(store, workspace: str, *, min_count: int = 2,
+                           min_confidence: float = 0.25, actions=("edit",),
+                           max_sessions: int = 500, verify_exists: bool = True) -> dict:
+    """Compute domain-agnostic artifact companion graph from recorded local sessions."""
+    if not actions:
+        return {}
+    root = Path(store.workspace(workspace)["root"]).resolve()
+    placeholders = ",".join("?" for _ in actions)
+    session_rows = store.db.execute(
+        f"SELECT session FROM activity_artifacts WHERE workspace=? AND action IN ({placeholders}) "
+        "GROUP BY session ORDER BY max(updated_at) DESC LIMIT ?",
+        (workspace, *actions, max_sessions),
+    ).fetchall()
+    if not session_rows:
+        return {}
+    sessions = [row["session"] for row in session_rows]
+    s_placeholders = ",".join("?" for _ in sessions)
+    artifact_rows = store.db.execute(
+        f"SELECT session, path FROM activity_artifacts "
+        f"WHERE workspace=? AND action IN ({placeholders}) AND session IN ({s_placeholders})",
+        (workspace, *actions, *sessions),
+    ).fetchall()
+    grouped = defaultdict(list)
+    exists_cache = {}
+    for row in artifact_rows:
+        rel = row["path"]
+        if verify_exists:
+            ok = exists_cache.get(rel)
+            if ok is None:
+                try:
+                    p = workspace_file(root, rel)
+                    ok = _permitted_artifact(Path(rel)) and p.is_file() and not p.is_symlink()
+                except (OSError, RuntimeErrorBase, ValueError):
+                    ok = False
+                exists_cache[rel] = ok
+            if not ok:
+                continue
+        grouped[row["session"]].append(rel)
+    graph = compute_cooccurrence(
+        grouped.values(), min_count=min_count, min_confidence=min_confidence,
+        max_group_size=35, max_neighbors=6, max_items=1500, target_key="path",
+    )
+    for edges in graph.values():
+        for edge in edges:
+            edge["source"] = "activity"
+    return graph
 
 
 def _scope(store, path):
@@ -140,6 +248,11 @@ def route_tool(store, cwd, session, payload, primary):
         turn = _turn(store, session, payload)
         if primary and (workspace == primary or workspace in federated_workspaces(store, primary)):
             if not any(row["workspace"] == workspace for row in turn_runs(store, session, turn)):
+                if kind == "edit" and result == "success":
+                    try:
+                        record_artifacts(store, workspace, scope_session(session), targets, action="edit")
+                    except (OSError, RuntimeErrorBase, ValueError):
+                        pass
                 return None  # Preserve the regular hook for local tasks and porting checks.
         if kind != "command" and result == "failure":
             return skipped
@@ -158,6 +271,8 @@ def route_tool(store, cwd, session, payload, primary):
             turn = "call:" + str(call)
         activity = _record(store, workspace, session, turn, _ACTIONS[kind], kind=kind,
                            trace=(name, result, call))
+        if kind == "edit" and result == "success":
+            record_artifacts(store, workspace, scope_session(session), targets, action="edit")
         # File stems are ranking input only. Never copy a cross-project prompt or command.
         query = " ".join(path.stem for path in targets if path.is_file())
         return dict(activity, turn=turn, query=query[:1000])

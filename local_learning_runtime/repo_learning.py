@@ -19,7 +19,7 @@ from .learning_capabilities import BackgroundSubmission
 from .privacy import SENSITIVE_KEY, marker, sanitize
 from .repo_graph import (RepoGraph, annotate_check, feedback, home_summary, repo_tip as tip,
                          save_finding, shared_brief as graph_brief)
-from .repo_index import CODE, inspect_symbol, scan
+from .repo_index import CODE, inspect_symbol, scan, scan_scope
 
 
 NAME = "repository"
@@ -84,8 +84,14 @@ def shared_brief(store, workspace, *, budget):
     return brief if brief["lessons"] else None
 
 
-def graph_view(store, workspace, goal, limit, subject, *, html=None):
-    snapshot = RepoGraph(store, workspace).view(goal, limit, subject)
+def graph_view(store, workspace, goal, limit, subject, *, html=None, scope=None):
+    drill_info = scan_scope(store, workspace, scope, goal=goal) if scope else None
+    graph = RepoGraph(store, workspace)
+    snapshot = graph.view(goal, limit, subject)
+    if scope:
+        drill = graph.drilldown(scope, goal=goal, limit=min(limit, 12))
+        drill["scan"] = drill_info
+        snapshot["drilldown"] = drill
     if html:
         from .repo_page import export_graph
         return export_graph(snapshot, html, root=store.workspace(workspace)["root"])

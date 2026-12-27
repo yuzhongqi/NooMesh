@@ -14,7 +14,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 MAX_EVIDENCE_BYTES = 16 * 1024 * 1024
 MAX_PACKET_BYTES = 12_000
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}\Z")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -449,6 +449,15 @@ class Store:
                 body TEXT NOT NULL,
                 fingerprint TEXT NOT NULL,
                 PRIMARY KEY(workspace, id, version));
+            CREATE TABLE IF NOT EXISTS activity_artifacts (
+                workspace TEXT NOT NULL REFERENCES workspaces(id),
+                session TEXT NOT NULL,
+                path TEXT NOT NULL,
+                action TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(workspace, session, path));
+            CREATE INDEX IF NOT EXISTS activity_artifacts_ws
+                ON activity_artifacts(workspace, updated_at);
         """)
         with self.transaction():
             trace_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(tool_traces)")}

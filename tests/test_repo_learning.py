@@ -1901,3 +1901,75 @@ fun demo() {
         top = graph.topics("telemetry gas gauge billing", limit=3)
         self.assertEqual(top[0]["path"], "billing_gas_gauge_telemetry.py")
 
+    def test_gradle_topology_manifest_seeding_and_balanced_quota_prevent_module_starvation(self):
+        self.write("settings.gradle.kts",
+                   'include(":core", ":features:giant-noise", ":features:model-switcher", ":services:catalog")\n')
+        self.write("features/model-switcher/build.gradle.kts",
+                   'dependencies { implementation(projects.core); implementation(project(":services:catalog")) }\n')
+        self.write("core/src/main/kotlin/Core.kt", "package acme.core\ninterface TurnOptions\n")
+        self.write("services/catalog/src/main/kotlin/Catalog.kt",
+                   "package acme.catalog\nclass ThinkingLevelsMapper { fun map() = listOf(\"high\") }\n")
+        self.write("features/model-switcher/src/main/kotlin/Switcher.kt",
+                   "package acme.switcher\nclass ModelSwitcherViewModel { fun selectEffort() = true }\n")
+        # Populate 55 noisy files in :features:giant-noise matching "picker" so greedy scan would starve switcher.
+        for i in range(55):
+            self.write(f"features/giant-noise/src/main/kotlin/GiantPicker{i}.kt",
+                       f"package acme.noise\nclass GiantPicker{i} {{ fun pick() = {i} }}\n")
+
+        self.learn("model switcher effort thinking levels picker catalog", name="topo-run",
+                   max_items=3, max_files=35, share=True)
+        graph = RepoGraph(self.store, self.workspace)
+        self.assertIn("features/model-switcher/src/main/kotlin/Switcher.kt", graph.files)
+        self.assertIn("services/catalog/src/main/kotlin/Catalog.kt", graph.files)
+        topo = graph.view("model switcher catalog")["topology"]
+        self.assertEqual(topo["kind"], "gradle")
+        mod_map = {m["name"]: m for m in topo["modules"]}
+        self.assertIn(":features:model-switcher", mod_map)
+        self.assertEqual(set(mod_map[":features:model-switcher"]["deps"]), {":core", ":services:catalog"})
+
+    def test_on_demand_scoped_drilldown_indexes_missed_subtree_and_enforces_share_consent(self):
+        # First learn WITHOUT sharing: scoped drilldown via MCP must be refused.
+        self.learn("find_results", name="unshared-run", max_items=2, max_files=4, share=False)
+        self.write("deep/submod/Contract.kt",
+                   "package acme.deep\ninterface EffortProvider { fun current(): String }\n")
+        self.write("deep/submod/Impl.kt",
+                   "package acme.deep\nclass DefaultEffortProvider : EffortProvider { override fun current() = \"high\" }\n")
+        with self.assertRaises(RuntimeErrorBase):
+            self.invoke("local_repo_graph", scope="deep/submod", goal="effort")
+
+        # Share an existing small scan BEFORE deep/submod is indexed (using max_files=1 so deep/submod stays unindexed).
+        self.learn("find_results", name="shared-small", max_items=2, max_files=1, share=True)
+        g_before = RepoGraph(self.store, self.workspace)
+        self.assertNotIn("deep/submod/Contract.kt", g_before.files)
+
+        # On-demand scoped drilldown via local_repo_graph indexes deep/submod and returns interfaces + impls!
+        res = self.invoke("local_repo_graph", scope="deep/submod", goal="EffortProvider")
+        self.assertIn("drilldown", res)
+        drill = res["drilldown"]
+        self.assertEqual(drill["scope"], "deep/submod")
+        self.assertGreaterEqual(drill["files_indexed"], 2)
+        self.assertEqual(drill["scan"]["indexed_new"], 2)
+        iface_names = {i["name"] for i in drill["interfaces"]}
+        self.assertIn("acme.deep.EffortProvider", iface_names)
+        effort_iface = next(i for i in drill["interfaces"] if i["name"] == "acme.deep.EffortProvider")
+        self.assertEqual([impl["name"] for impl in effort_iface["implementations"]], ["acme.deep.DefaultEffortProvider"])
+
+    def test_dual_source_cooccurrence_surfaces_activity_companions_without_git(self):
+        from local_learning_runtime.activity import record_artifacts
+        self.write("feature_gate.py", "def enable_effort(): return False\n")
+        self.write("docs/feature_gates.md", "# Feature Gates\n")
+        # No git repo initialized in self.repo — pure Core cross-session activity co-occurrence!
+        for sess in ("s1", "s2", "s3"):
+            record_artifacts(self.store, self.workspace, sess,
+                             [self.repo / "feature_gate.py", self.repo / "docs/feature_gates.md"])
+        self.learn("enable_effort", name="act-co-run", max_items=3, share=True)
+        graph = RepoGraph(self.store, self.workspace)
+        comps = graph.co_changes_for("feature_gate.py")
+        self.assertEqual(comps[0]["path"], "docs/feature_gates.md")
+        self.assertEqual(comps[0]["source"], "activity")
+        brief = shared_brief(self.store, self.workspace, goal="enable_effort")
+        self.assertTrue(any(
+            c["path"] == "docs/feature_gates.md" and c["source"] == "activity"
+            for l in brief["lessons"] for c in l.get("companions", [])
+        ))
+
