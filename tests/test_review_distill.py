@@ -11,10 +11,13 @@ from local_learning_runtime.memos import propose_memo
 from local_learning_runtime.repo_reviews import normalize_ado_pr, normalize_github_pr, normalize_pr_bundle
 from local_learning_runtime.review_distill import (
     REVIEW_BATCH_SCHEMA,
+    audit_change_readiness,
     classify_review_comment,
     distill_review_lessons,
+    evaluate_diff_replay,
     evaluate_walk_forward,
     ingest_review_batch,
+    suggest_rulepack_promotions,
 )
 
 
@@ -221,6 +224,91 @@ class ReviewDistillTests(unittest.TestCase):
                 self.assertEqual(ev["metrics"]["actionable_coverage_rate"], 1.0)
                 self.assertEqual(ev["metrics"]["buckets"]["covered_by_prior_review"], 1)
                 self.assertEqual(normalize_pr_bundle(batch, fmt="canonical")["schema"], REVIEW_BATCH_SCHEMA)
+            finally:
+                store.close()
+
+    def test_audit_change_readiness_rulepack_promotion_and_level2_diff_replay(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = base / "repo"
+            repo.mkdir()
+            (repo / "core").mkdir()
+            (repo / "core/Session.kt").write_text("class Session { fun reset() {} }\n", encoding="utf-8")
+            (repo / "core/generated-gates.json").write_text("{}\n", encoding="utf-8")
+            store = Store(base / "state")
+            try:
+                ws = "demo/generic"
+                store.register(ws, repo, "generic")
+                authorize(store, [ws], True)
+
+                # Seed 2 historical reviews establishing companion co-change & recurring reset feedback
+                batch = {
+                    "schema": REVIEW_BATCH_SCHEMA,
+                    "reviews": [
+                        {
+                            "review_id": f"pr-{i}", "completed_at": f"2026-11-0{i}T00:00:00Z",
+                            "artifacts": ["core/Session.kt", "core/generated-gates.json"],
+                            "comments": [
+                                {"id": f"c{i}", "author_kind": "human", "status": "fixed", "caused_edit": True,
+                                 "path": "core/Session.kt",
+                                 "text": "Clear mutable state in reset on account switch to prevent stale cache."}
+                            ],
+                        }
+                        for i in (1, 2)
+                    ],
+                }
+                ingest_review_batch(store, ws, batch)
+                propose_memo(store, {
+                    "schema": "llr.memo.v2", "id": "memo-reset-state", "workspace": ws,
+                    "kind": "rule", "title": "切号状态全量归零：新增缓存字段必在 reset 中清理",
+                    "when": "在 Session 新增状态字段时",
+                    "rule": "所有可变缓存字段必须在切号 reset 中清理归零",
+                    "trap": "漏清理会导致旧账号陈旧状态泄漏",
+                    "lesson": {"basis": "observed", "why": "历史 PR 多次出现漏清理", "transfer": "修改 Session 时核对 reset"},
+                    "verification": {"method": "source_symbol_contract", "summary": "Checked",
+                                     "anchors": [{"path": "core/Session.kt",
+                                                  "sha256": file_digest(repo / "core/Session.kt"),
+                                                  "symbols": ["Session", "reset"]}]},
+                }, 0, True)
+
+                # Pre-review readiness audit on Iter 1 (missing generated-gates.json!) catches companion + Memo + signal
+                audit_iter1 = audit_change_readiness(
+                    store, ws, ["core/Session.kt"],
+                    diff_text="+ private var cachedAccountState = mutableMapOf<String, String>()\n",
+                )
+                self.assertEqual([c["path"] for c in audit_iter1["missing_companions"]], ["core/generated-gates.json"])
+                self.assertEqual(audit_iter1["matched_memos"][0]["id"], "memo-reset-state")
+                self.assertTrue(audit_iter1["review_signals"])
+
+                # MCP local_review_audit returns the same structured readiness report
+                mcp_res = json.loads(respond(store, {"method": "tools/call", "params": {
+                    "name": "local_review_audit",
+                    "arguments": {"workspace": ws, "changed_files": ["core/Session.kt"],
+                                  "diff_text": "+ private var cachedState = null"},
+                }})["content"][0]["text"])
+                self.assertEqual(mcp_res["schema"], "llr.change_readiness.v1")
+                self.assertEqual(mcp_res["missing_companions"][0]["path"], "core/generated-gates.json")
+
+                # Rulepack promotion recommends reset_method_completeness!
+                prom = suggest_rulepack_promotions(store, ws, min_recurrence=2)
+                self.assertIn("reset_method_completeness", {s["suggested_rule_kind"] for s in prom["suggestions"]})
+
+                # Level 2 Diff Replay verifies Iter 1 intercepts both the comment & missing companion, and Final clears it!
+                replay = evaluate_diff_replay(store, ws, [{
+                    "review_id": "pr-3",
+                    "initial_files": ["core/Session.kt"],
+                    "initial_diff": "+ private var cachedState = mutableMapOf<String, Any>()",
+                    "final_files": ["core/Session.kt", "core/generated-gates.json"],
+                    "final_diff": "+ private var cachedState = mutableMapOf<String, Any>()\n+ cachedState.clear()",
+                    "actionable_comments": [
+                        {"id": "c9", "author_kind": "human", "status": "fixed", "caused_edit": True,
+                         "path": "core/Session.kt",
+                         "text": "Reset cachedState on account switch so stale state does not leak."}
+                    ],
+                }])
+                self.assertEqual(replay["metrics"]["iter1_comment_intercept_rate"], 1.0)
+                self.assertEqual(replay["metrics"]["iter1_companion_confirmed_added_in_final"], 1)
+                self.assertEqual(replay["metrics"]["final_residual_companion_alerts"], 0)
             finally:
                 store.close()
 

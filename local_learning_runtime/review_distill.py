@@ -16,9 +16,10 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from .activity import _permitted_artifact, activity_cooccurrences, record_artifacts
 from .core import (RuntimeErrorBase, Store, canonical, digest, file_digest,
                    identifier, now, object_fields, require, workspace_file)
+from .discovery import federated_workspaces
 from .learning import LOW_SALIENCE_TERMS, load_policy, privacy_key, tokenize
 from .privacy import sanitize
-from .ranking import compute_cooccurrence, cooccurrence_score, term_doc_stats
+from .ranking import compute_cooccurrence, cooccurrence_score, extract_intent_facets, term_doc_stats
 
 
 REVIEW_BATCH_SCHEMA = "llr.review_batch.v1"
@@ -118,7 +119,7 @@ def classify_review_comment(comment: Dict[str, Any]) -> Dict[str, Any]:
     def rejected(reason: str) -> Dict[str, Any]:
         return {
             "actionable": False, "evidence_strength": "none", "category": "general",
-            "skip_reason": reason, "summary": cleaned[:240], "terms": [],
+            "skip_reason": reason, "summary": cleaned[:240], "terms": [], "facets": [],
         }
 
     if author_kind in ("system", "bot_noise"):
@@ -141,9 +142,10 @@ def classify_review_comment(comment: Dict[str, Any]) -> Dict[str, Any]:
     stem = Path(path).stem if path else ""
     category = _categorize(cleaned, stem)
     terms = sorted(tokenize(cleaned + " " + stem) - LOW_SALIENCE_TERMS - _REVIEW_WRAPPER_STOPWORDS)[:20]
+    facets = sorted(extract_intent_facets(cleaned + " " + stem))
     return {
         "actionable": True, "evidence_strength": strength, "category": category,
-        "skip_reason": None, "summary": cleaned, "terms": terms,
+        "skip_reason": None, "summary": cleaned, "terms": terms, "facets": facets,
     }
 
 
@@ -242,6 +244,7 @@ def ingest_review_batch(store: Store, workspace: str, batch: Dict[str, Any]) -> 
                 "category": verdict["category"],
                 "summary": safe_summary,
                 "terms": verdict["terms"],
+                "facets": verdict["facets"],
                 "symbols": symbols,
             }
             rows_to_store.append((
@@ -316,6 +319,7 @@ def _cluster_items(items: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
             clusters.append({
                 "category": cat,
                 "term_freq": Counter(item_terms),
+                "facet_freq": Counter(item.get("facets") or ()),
                 "items": [item],
                 "reviews": {item["review_id"]},
                 "paths": Counter([item["path"]] if item.get("path") else []),
@@ -325,6 +329,7 @@ def _cluster_items(items: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
             best_cluster["items"].append(item)
             best_cluster["reviews"].add(item["review_id"])
             best_cluster["term_freq"].update(item_terms)
+            best_cluster["facet_freq"].update(item.get("facets") or ())
             if item.get("path"):
                 best_cluster["paths"][item["path"]] += 1
             if item.get("evidence_strength") == "confirmed_edit":
@@ -332,6 +337,8 @@ def _cluster_items(items: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
     for cl in clusters:
         cl["terms"] = _cluster_core_terms(cl)
+        cl["facets"] = {f for f, _ in cl["facet_freq"].most_common(4)}
+        cl["dirs"] = {_dir_prefix(p) for p in cl["paths"] if p}
     clusters.sort(key=lambda c: (-len(c["reviews"]), -c["confirmed_edits"], -len(c["items"]), c["category"]))
     return clusters
 
@@ -431,6 +438,34 @@ def _is_companion_artifact(path: str) -> bool:
     )
 
 
+def _load_federated_memos(store: Store, workspace: str) -> List[Dict[str, Any]]:
+    """Load verified Memos across workspace + federated workspaces with terms, facets, and anchor dirs."""
+    scope_ws = federated_workspaces(store, workspace)
+    seen = set()
+    memos = []
+    for ws_item in scope_ws:
+        for row in store.db.execute("SELECT id, body FROM memos WHERE workspace=? ORDER BY id", (ws_item,)):
+            if row["id"] in seen:
+                continue
+            seen.add(row["id"])
+            spec = json.loads(row["body"])
+            anchors = spec.get("verification", {}).get("anchors", []) + spec.get("precedents", [])
+            anchor_paths = {a["path"] for a in anchors if isinstance(a.get("path"), str)}
+            anchor_dirs = {_dir_prefix(p) for p in anchor_paths}
+            anchor_syms = " ".join(s for a in anchors for s in a.get("symbols", ()))
+            header_text = " ".join((row["id"], spec["title"], " ".join(spec.get("tags", []))))
+            full_text = " ".join((header_text, spec["when"], spec["rule"], spec["trap"], anchor_syms))
+            m_terms = tokenize(full_text) - LOW_SALIENCE_TERMS - _REVIEW_WRAPPER_STOPWORDS
+            primary_facets = extract_intent_facets(header_text) or extract_intent_facets(spec["when"])
+            memos.append({
+                "id": row["id"], "workspace": ws_item, "title": spec["title"],
+                "rule": spec["rule"], "trap": spec["trap"], "when": spec["when"],
+                "terms": m_terms, "facets": primary_facets,
+                "anchor_paths": anchor_paths, "anchor_dirs": anchor_dirs,
+            })
+    return memos
+
+
 def _strict_lesson_match(c_terms: Set[str], target_terms: Set[str],
                          idf: Dict[str, float], ratios: Dict[str, float]) -> bool:
     overlap = c_terms & target_terms
@@ -442,6 +477,28 @@ def _strict_lesson_match(c_terms: Set[str], target_terms: Set[str],
     if len(overlap) >= 3 and score >= 6.5 and jaccard >= 0.12:
         return True
     return len(overlap) >= 2 and jaccard >= 0.22 and score >= 5.5
+
+
+def _dual_signal_match(c_terms: Set[str], c_facets: Set[str], c_dir: str,
+                       target_terms: Set[str], target_facets: Set[str], target_dirs: Set[str],
+                       idf: Dict[str, float], ratios: Dict[str, float],
+                       *, allow_dual_facet: bool = True) -> bool:
+    """Calibrated cross-lingual/paraphrase match: lexical IDF OR high-Jaccard dual-facet OR anchored facet."""
+    if _strict_lesson_match(c_terms, target_terms, idf, ratios):
+        return True
+    shared_facets = c_facets & target_facets
+    if not shared_facets:
+        return False
+    facet_union = c_facets | target_facets
+    facet_jaccard = len(shared_facets) / len(facet_union) if facet_union else 0.0
+    if allow_dual_facet and len(shared_facets) >= 2 and facet_jaccard >= 0.40:
+        return True
+    # Single aligned facet requires strong contextual confirmation (same module dir or >=2 shared terms).
+    if c_dir and c_dir != "." and c_dir in target_dirs:
+        return True
+    if len(c_terms & target_terms) >= 2:
+        return True
+    return False
 
 
 def evaluate_walk_forward(store: Store, workspace: str, batch: Dict[str, Any], *,
@@ -514,15 +571,11 @@ def evaluate_walk_forward(store: Store, workspace: str, batch: Dict[str, Any], *
                     "evidence_strength": v["evidence_strength"],
                     "summary": v["summary"],
                     "terms": v["terms"],
+                    "facets": v["facets"],
                 })
     train_clusters = _cluster_items(train_actionable)
 
-    verified_memos = []
-    for row in store.db.execute("SELECT id, body FROM memos WHERE workspace=?", (workspace,)):
-        spec = json.loads(row["body"])
-        m_terms = tokenize(" ".join((row["id"], spec["title"], spec["when"], spec["rule"], spec["trap"],
-                                     " ".join(spec.get("tags", []))))) - LOW_SALIENCE_TERMS - _REVIEW_WRAPPER_STOPWORDS
-        verified_memos.append({"id": row["id"], "terms": m_terms})
+    verified_memos = _load_federated_memos(store, workspace)
 
     corpus_sets = [m["terms"] for m in verified_memos] + [cl["terms"] for cl in train_clusters]
 
@@ -571,17 +624,20 @@ def evaluate_walk_forward(store: Store, workspace: str, batch: Dict[str, Any], *
             rev_actionable += 1
             holdout_actionable_total += 1
             c_terms = set(v["terms"]) - _REVIEW_WRAPPER_STOPWORDS
+            c_facets = set(v["facets"])
             c_path = _clean_rel_path(comment.get("path")) or ""
+            c_dir = _dir_prefix(c_path) if c_path else ""
             idf, ratios = term_doc_stats(c_terms, corpus_sets + [c_terms]) if c_terms else ({}, {})
 
             matched_memos = [
                 m["id"] for m in verified_memos
-                if _strict_lesson_match(c_terms, m["terms"], idf, ratios)
+                if _dual_signal_match(c_terms, c_facets, c_dir, m["terms"], m["facets"], m["anchor_dirs"], idf, ratios)
             ]
             matched_train = [
                 cl["category"] for cl in train_clusters
                 if cl["category"] == v["category"]
-                and _strict_lesson_match(c_terms, cl["terms"], idf, ratios)
+                and _dual_signal_match(c_terms, c_facets, c_dir, cl["terms"], cl["facets"], cl["dirs"], idf, ratios,
+                                       allow_dual_facet=False)
             ]
             total_triggered_rules += len(matched_memos) + len(matched_train)
             comp_match = bool(c_path and c_path in predicted_from_primary)
@@ -641,5 +697,321 @@ def evaluate_walk_forward(store: Store, workspace: str, batch: Dict[str, Any], *
             "buckets": dict(buckets),
         },
         "per_review": per_review,
+        "model_calls": 0,
+    }
+
+
+def _folder_companions_from_activity(store: Store, workspace: str, *,
+                                     min_count: int = 2, min_confidence: float = 0.50,
+                                     top_k: int = 5) -> Dict[str, List[Dict[str, Any]]]:
+    """Compute high-confidence folder-to-companion rules from Core activity_artifacts."""
+    rows = store.db.execute(
+        "SELECT session, path FROM activity_artifacts WHERE workspace=? AND action='edit'",
+        (workspace,),
+    ).fetchall()
+    by_sess: Dict[str, List[str]] = defaultdict(list)
+    for r in rows:
+        by_sess[r["session"]].append(r["path"])
+    dir_freq: Counter = Counter()
+    pair_cnt: Counter = Counter()
+    for paths in by_sess.values():
+        uniq = set(paths)
+        if len(uniq) < 2 or len(uniq) > 80:
+            continue
+        dirs = {_dir_prefix(p) for p in uniq if not _is_companion_artifact(p)}
+        comps = {p for p in uniq if _is_companion_artifact(p)}
+        for d in dirs:
+            dir_freq[d] += 1
+            for c in comps:
+                pair_cnt[(d, c)] += 1
+    out: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for (d, c), cnt in pair_cnt.items():
+        if cnt >= min_count and dir_freq[d] > 0:
+            conf = cnt / dir_freq[d]
+            if conf >= min_confidence:
+                out[d].append({"path": c, "count": cnt, "confidence": round(conf, 3), "source": "folder_activity"})
+    for d in out:
+        out[d].sort(key=lambda e: (-e["confidence"], -e["count"], e["path"]))
+        out[d] = out[d][:top_k]
+    return out
+
+
+def audit_change_readiness(store: Store, workspace: str, changed_files: Sequence[str],
+                           diff_text: str = "", *, max_alerts: int = 8,
+                           min_companion_confidence: float = 0.50) -> Dict[str, Any]:
+    """Zero-model pre-review readiness audit combining companions, federated Memos, and review signals.
+
+    Works on any workspace (code PR diffs and non-code document revisions alike).
+    """
+    identifier(workspace, "Workspace")
+    load_policy(store, workspace)
+    clean_files = sorted({cp for p in changed_files for cp in (_clean_rel_path(p),) if cp})
+    changed_set = set(clean_files)
+    changed_dirs = {_dir_prefix(p) for p in clean_files}
+
+    # 1. Missing high-confidence companion files (file-level + folder-level from Core activity_artifacts)
+    file_co = activity_cooccurrences(store, workspace, min_count=2, min_confidence=min_companion_confidence,
+                                     verify_exists=False)
+    folder_co = _folder_companions_from_activity(store, workspace, min_count=2,
+                                                 min_confidence=min_companion_confidence)
+    comp_candidates: Dict[str, Dict[str, Any]] = {}
+    for p in clean_files:
+        for edge in file_co.get(p, ()):
+            target = edge["path"]
+            if target in changed_set or not _is_companion_artifact(target):
+                continue
+            prev = comp_candidates.get(target)
+            if prev is None or edge["confidence"] > prev["confidence"]:
+                comp_candidates[target] = {
+                    "path": target, "triggered_by": p, "count": edge["count"],
+                    "confidence": edge["confidence"], "source": edge.get("source", "activity"),
+                }
+    for d in changed_dirs:
+        for edge in folder_co.get(d, ()):
+            target = edge["path"]
+            if target in changed_set:
+                continue
+            prev = comp_candidates.get(target)
+            if prev is None or edge["confidence"] > prev["confidence"]:
+                comp_candidates[target] = {
+                    "path": target, "triggered_by": d + "/*", "count": edge["count"],
+                    "confidence": edge["confidence"], "source": edge["source"],
+                }
+    missing_companions = sorted(
+        comp_candidates.values(),
+        key=lambda e: (-e["confidence"], -e["count"], e["path"]),
+    )[:5]
+
+    # 2. Match federated Verified Memos & recurring historical review signals against changed paths + diff text
+    stems_text = " ".join(Path(p).stem for p in clean_files)
+    diff_sample = (diff_text or "")[:24000]
+    change_text = stems_text + " " + diff_sample
+    change_terms = tokenize(change_text) - LOW_SALIENCE_TERMS - _REVIEW_WRAPPER_STOPWORDS
+    change_facets = extract_intent_facets(change_text)
+
+    memos = _load_federated_memos(store, workspace)
+    corpus_sets = [m["terms"] for m in memos]
+    idf, ratios = term_doc_stats(change_terms, corpus_sets + [change_terms]) if change_terms else ({}, {})
+
+    matched_memos = []
+    for m in memos:
+        exact_anchor = bool(changed_set & m["anchor_paths"])
+        dir_anchor = bool(changed_dirs & m["anchor_dirs"] - {"."})
+        shared_facets = sorted(change_facets & m["facets"])
+        lex_hit = _strict_lesson_match(change_terms, m["terms"], idf, ratios) if change_terms else False
+        score = 0.0
+        reasons = []
+        if exact_anchor:
+            score += 12.0
+            reasons.append("exact_anchor_file")
+        elif dir_anchor:
+            score += 5.0
+            reasons.append("anchor_module")
+        if shared_facets and (exact_anchor or dir_anchor or len(shared_facets) >= 2 or len(change_terms & m["terms"]) >= 2):
+            score += 3.0 * len(shared_facets)
+            reasons.append("facets:" + ",".join(shared_facets[:3]))
+        if lex_hit:
+            score += 4.0
+            reasons.append("lexical_idf")
+        if score >= 6.0:
+            matched_memos.append({
+                "id": m["id"], "workspace": m["workspace"], "title": m["title"],
+                "rule": m["rule"], "trap": m["trap"],
+                "score": round(score, 2), "facets": shared_facets, "reasons": reasons,
+                "status": "VERIFIED_MEMO",
+            })
+    matched_memos.sort(key=lambda r: (-r["score"], r["id"]))
+    matched_memos = matched_memos[:max_alerts]
+
+    # 3. Historical review signals strictly anchored to touched files or touched directories
+    rev_rows = store.db.execute(
+        "SELECT body FROM review_feedback_items WHERE workspace=? ORDER BY completed_at DESC LIMIT 200",
+        (workspace,),
+    ).fetchall()
+    review_signals = []
+    seen_summaries = set()
+    for row in rev_rows:
+        item = json.loads(row["body"])
+        rpath = item.get("path") or ""
+        if not rpath:
+            continue
+        exact_file = rpath in changed_set
+        same_dir = _dir_prefix(rpath) in changed_dirs and _dir_prefix(rpath) != "."
+        if not (exact_file or same_dir):
+            continue
+        rfacets = set(item.get("facets") or ())
+        rterms = set(item.get("terms") or ())
+        shared_f = sorted(change_facets & rfacets)
+        shared_t = change_terms & rterms
+        if not exact_file and not (shared_f and len(shared_t) >= 1):
+            continue
+        sig_key = item["summary"][:80]
+        if sig_key in seen_summaries:
+            continue
+        seen_summaries.add(sig_key)
+        review_signals.append({
+            "review_id": item["review_id"], "path": rpath, "category": item["category"],
+            "evidence_strength": item["evidence_strength"], "facets": sorted(rfacets),
+            "summary": item["summary"][:220], "exact_file": exact_file,
+            "status": "HISTORICAL_REVIEW_SIGNAL",
+        })
+        if len(review_signals) >= 4:
+            break
+
+    return {
+        "schema": "llr.change_readiness.v1",
+        "workspace": workspace,
+        "changed_files_count": len(clean_files),
+        "detected_facets": sorted(change_facets),
+        "missing_companions": missing_companions,
+        "matched_memos": matched_memos,
+        "review_signals": review_signals,
+        "total_alerts": len(missing_companions) + len(matched_memos) + len(review_signals),
+        "model_calls": 0,
+    }
+
+
+_FACET_TO_RULE_KIND = {
+    "single_authority": ("single_symbol_owner", "Prevent duplicate checks or guards scattered across entry points."),
+    "flag_off_and_rollout_safety": ("wrapper_bypass", "Prevent raw feature flag reads bypassing composite eligibility."),
+    "state_reset_and_staleness": ("reset_method_completeness", "Require mutable fields to be cleared inside reset methods."),
+    "layer_ownership": ("forbidden_pattern_in_layer", "Block lower/host layers from referencing disallowed layer APIs."),
+    "scope_and_decomposition": ("max_layers_touched", "Warn/block monolithic diffs spanning too many architectural layers."),
+}
+
+
+def suggest_rulepack_promotions(store: Store, workspace: str, *, min_recurrence: int = 1) -> Dict[str, Any]:
+    """Recommend recurring review clusters & Verified Memos eligible for zero-model structural gates."""
+    identifier(workspace, "Workspace")
+    load_policy(store, workspace)
+    distilled = distill_review_lessons(store, workspace, min_recurrence=min_recurrence, limit=40)
+    suggestions = []
+    seen = set()
+
+    for cl in distilled["clusters"]:
+        cl_facets = extract_intent_facets(cl["representative_summary"])
+        for facet in sorted(cl_facets):
+            if facet in _FACET_TO_RULE_KIND:
+                rule_kind, rationale = _FACET_TO_RULE_KIND[facet]
+                key = ("cluster", cl["cluster_id"], rule_kind)
+                if key in seen:
+                    continue
+                seen.add(key)
+                suggestions.append({
+                    "source_kind": "review_cluster", "source_id": cl["cluster_id"],
+                    "distinct_reviews": cl["distinct_reviews"], "confirmed_edits": cl["confirmed_edits"],
+                    "intent_facet": facet, "suggested_rule_kind": rule_kind,
+                    "rationale": rationale, "top_paths": cl["top_paths"],
+                    "summary": cl["representative_summary"][:200],
+                    "status": "PROPOSED_FOR_HUMAN_RULEPACK_APPROVAL",
+                })
+
+    for memo in _load_federated_memos(store, workspace):
+        for facet in sorted(memo["facets"]):
+            if facet in _FACET_TO_RULE_KIND:
+                rule_kind, rationale = _FACET_TO_RULE_KIND[facet]
+                key = ("memo", memo["id"], rule_kind)
+                if key in seen:
+                    continue
+                seen.add(key)
+                suggestions.append({
+                    "source_kind": "verified_memo", "source_id": memo["id"],
+                    "workspace": memo["workspace"], "intent_facet": facet,
+                    "suggested_rule_kind": rule_kind, "rationale": rationale,
+                    "summary": memo["title"][:200],
+                    "status": "PROPOSED_FOR_HUMAN_RULEPACK_APPROVAL",
+                })
+
+    return {
+        "schema": "llr.rulepack_promotions.v1",
+        "workspace": workspace,
+        "suggestions": suggestions[:24],
+        "model_calls": 0,
+    }
+
+
+def evaluate_diff_replay(store: Store, workspace: str, cases: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Level 2 benchmark: replay `audit_change_readiness` on Initial (Iter 1) vs Final (Merged) diffs.
+
+    Measures:
+      1) Iteration-1 Actionable Comment Intercept Rate (true positives caught before review)
+      2) Missing-Companion True Positives (flagged on Iter 1 and actually added in Final)
+      3) Final-Diff Companion False Positive Rate (flagged on clean Final where not actually needed).
+    """
+    identifier(workspace, "Workspace")
+    load_policy(store, workspace)
+    intercepted_comments = 0
+    total_comments = 0
+    iter1_comp_flagged = 0
+    iter1_comp_added_in_final = 0
+    final_comp_flagged = 0
+    per_case = []
+
+    for case in cases:
+        init_files = list(case.get("initial_files") or ())
+        final_files = list(case.get("final_files") or init_files)
+        init_set = {_clean_rel_path(p) for p in init_files if _clean_rel_path(p)}
+        final_set = {_clean_rel_path(p) for p in final_files if _clean_rel_path(p)}
+        added_after_review = final_set - init_set
+
+        r_init = audit_change_readiness(store, workspace, init_files, str(case.get("initial_diff") or ""))
+        r_final = audit_change_readiness(store, workspace, final_files, str(case.get("final_diff") or ""))
+
+        init_comp_paths = {c["path"] for c in r_init["missing_companions"]}
+        iter1_comp_flagged += len(init_comp_paths)
+        comp_tp = len(init_comp_paths & added_after_review)
+        iter1_comp_added_in_final += comp_tp
+        final_comp_flagged += len(r_final["missing_companions"])
+
+        # Collect facets + paths surfaced by Iter 1 readiness audit
+        init_alert_facets: Set[str] = set()
+        init_alert_paths: Set[str] = set(init_comp_paths)
+        for m in r_init["matched_memos"]:
+            init_alert_facets.update(m.get("facets") or ())
+        for s in r_init["review_signals"]:
+            init_alert_facets.update(s.get("facets") or ())
+            if s.get("path"):
+                init_alert_paths.add(s["path"])
+
+        case_comments = 0
+        case_intercepted = 0
+        for raw_c in case.get("actionable_comments") or ():
+            v = classify_review_comment(raw_c) if "actionable" not in raw_c else raw_c
+            if not v.get("actionable", True):
+                continue
+            case_comments += 1
+            total_comments += 1
+            cfacets = set(v.get("facets") or extract_intent_facets(str(raw_c.get("text") or v.get("summary") or "")))
+            cpath = _clean_rel_path(raw_c.get("path")) or ""
+            if (cfacets & init_alert_facets) or (cpath and cpath in init_alert_paths):
+                case_intercepted += 1
+                intercepted_comments += 1
+
+        per_case.append({
+            "review_id": case.get("review_id"),
+            "iter1_alerts": r_init["total_alerts"],
+            "final_alerts": r_final["total_alerts"],
+            "iter1_missing_companions": len(init_comp_paths),
+            "companions_added_in_final_tp": comp_tp,
+            "final_residual_companions": len(r_final["missing_companions"]),
+            "comments_intercepted": case_intercepted,
+            "comments_total": case_comments,
+        })
+
+    return {
+        "schema": "llr.diff_replay_eval.v1",
+        "workspace": workspace,
+        "cases": len(cases),
+        "metrics": {
+            "iter1_comment_intercept_rate": (
+                round(intercepted_comments / total_comments, 4) if total_comments else 0.0
+            ),
+            "intercepted_comments": intercepted_comments,
+            "total_actionable_comments": total_comments,
+            "iter1_companion_flagged": iter1_comp_flagged,
+            "iter1_companion_confirmed_added_in_final": iter1_comp_added_in_final,
+            "final_residual_companion_alerts": final_comp_flagged,
+        },
+        "per_case": per_case,
         "model_calls": 0,
     }

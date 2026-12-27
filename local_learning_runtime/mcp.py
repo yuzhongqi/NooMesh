@@ -102,6 +102,16 @@ TOOLS = [
          "min_recurrence": {"type": "integer", "minimum": 1, "maximum": 50},
          "limit": {"type": "integer", "minimum": 1, "maximum": 100}},
          "required": ["workspace"], "additionalProperties": False}},
+    {"name": "local_review_audit",
+     "description": "Zero-model pre-review readiness check for a set of changed workspace-relative paths and optional "
+                    "diff text. Surfaces missing high-confidence companions, federated Verified Memos, and historical "
+                    "review signals before opening a PR or finalizing a document.",
+     "inputSchema": {"type": "object", "properties": {
+         "workspace": _TEXT,
+         "changed_files": {"type": "array", "items": {"type": "string", "maxLength": 400}, "maxItems": 200},
+         "diff_text": {"type": "string", "maxLength": 32000},
+         "max_alerts": {"type": "integer", "minimum": 1, "maximum": 20}},
+         "required": ["workspace", "changed_files"], "additionalProperties": False}},
     {"name": "local_repo_graph",
      "description": "Find current lessons explicitly shared in this workspace for PR planning or review. "
                     "Use goal for related callers, dependencies, precedents and tests, subject for one symbol, "
@@ -378,6 +388,14 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
                 store, args["workspace"],
                 min_recurrence=args.get("min_recurrence", 1),
                 limit=args.get("limit", 24),
+            )
+        elif params["name"] == "local_review_audit":
+            from .review_distill import audit_change_readiness
+            object_fields(args, {"workspace", "changed_files"}, {"diff_text", "max_alerts"})
+            result = audit_change_readiness(
+                store, args["workspace"], args["changed_files"],
+                diff_text=args.get("diff_text", ""),
+                max_alerts=args.get("max_alerts", 8),
             )
         elif params["name"] == "local_repo_graph":
             object_fields(args, {"workspace"}, {"goal", "subject", "limit", "scope"})

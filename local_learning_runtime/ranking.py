@@ -6,7 +6,105 @@ Tasks) without language-specific or repository-specific assumptions.
 
 from collections import Counter, defaultdict
 import math
+import re
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+
+# Domain-agnostic bilingual quality/engineering intent facets (EN + ZH).
+# Bridges cross-lingual queries/reviews (e.g. English review comments vs Chinese Memos)
+# and paraphrases without any project-specific hardcoding.
+INTENT_FACETS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("single_authority", (
+        "single source", "choke point", "single owner", "duplicate", "fourth copy", "same rule",
+        "same decision", "four places", "multiple places", "scatter", "one more place",
+        "inconsistent", "side channel", "redundant", "three ways", "second lookup",
+        "单点", "收口", "散落", "重复", "唯一入口", "多入口", "多处",
+    )),
+    ("layer_ownership", (
+        "layer", "boundary", "ownership", "host independent", "ui concern", "business logic",
+        "decouple", "service layer", "lower layer", "composable", "viewmodel", "host level",
+        "separation of concerns", "sdk", "provider", "adapter",
+        "分层", "归属", "边界", "下层", "宿主", "核心库", "解耦", "全量归属",
+    )),
+    ("state_reset_and_staleness", (
+        "stale", "reset", "clear", "previous account", "account switch", "profile switch",
+        "revoke", "revocation", "expire", "ttl", "cached", "invalidate", "generation",
+        "reconcil", "wipe", "sign out", "logout",
+        "归零", "清理", "切号", "账号", "过期", "陈旧", "缓存", "重置", "登出", "隔离",
+    )),
+    ("async_and_snapshot_race", (
+        "race", "concurrent", "suspend", "in-flight", "snapshot", "delayed", "retry",
+        "queued", "overlapping", "captured", "live context", "before connect", "async",
+        "main thread", "blocking io",
+        "异步", "并发", "挂起", "竞争", "重试", "快照", "时序", "双检", "阻塞",
+    )),
+    ("flag_off_and_rollout_safety", (
+        "feature gate", "change gate", "default off", "flag-off", "rollback", "kill switch",
+        "opt-out", "eligibility", "gated", "unregistered", "orthogonal",
+        "开关", "关闸", "默认关", "回滚", "门控", "正交", "资格", "裸开关", "总闸",
+    )),
+    ("companion_and_manifest_sync", (
+        "manifest", "export", "import", "packaging", "dependency", "dependencies", "readme",
+        "docs", "schema", "generated", "lockfile", "artifact", "registration", "build inputs",
+        "配套", "清单", "双构建", "发版", "依赖", "注册", "文档", "同步",
+    )),
+    ("api_surface_and_compat", (
+        "deprecated", "hidden", "overload", "constructor", "jvm signature", "abi",
+        "compat", "only used by tests", "test-only", "visibility", "default parameter",
+        "binary compatibility", "copy overload", "public api",
+        "构造", "兼容", "重载", "默认参数", "可见性", "签名", "桥接", "测试专用",
+    )),
+    ("a11y_and_ux_contrast", (
+        "a11y", "accessibility", "contrast", "alpha", "fade", "talkback", "focus",
+        "touch target", "48dp", "rtl", "font", "localized", "localization", "placeholder",
+        "dismiss control", "keyboard", "screen reader",
+        "无障碍", "对比度", "热区", "大字号", "窄屏", "播报", "多语言", "文案", "占位符", "焦点",
+    )),
+    ("telemetry_and_privacy", (
+        "telemetry", "metric", "pii", "privacy", "redact", "mask", "correlation",
+        "dsr", "consent", "logging", "exception message", "record native", "report a correlated",
+        "埋点", "遥测", "隐私", "脱敏", "日志", "异常原文", "链接", "合规", "频控",
+    )),
+    ("scope_and_decomposition", (
+        "oversized", "split", "too many files", "monolithic", "smaller pr", "unrelated",
+        "clean diff", "narrow scope", "pr size",
+        "拆分", "体量", "原子", "净变更", "回退无关", "单次",
+    )),
+    ("fallback_and_error_handling", (
+        "fallback", "no-op", "swallow", "unavailable", "silent", "edge case",
+        "dead cta", "blank state", "error handling",
+        "降级", "兜底", "静默", "吞错", "空值", "异常", "边界", "隐藏",
+    )),
+    ("test_and_verification", (
+        "unit test", "assertion", "coverage", "regression", "fixture", "snapshot test",
+        "flaky", "reflection test", "mock",
+        "单测", "测试", "断言", "覆盖率", "回归", "真实链路", "验证",
+    )),
+)
+
+_ASCII_WORD_CACHE: Dict[str, re.Pattern] = {}
+
+
+def _phrase_hit(lower_text: str, phrase: str) -> bool:
+    if not phrase.isascii():
+        return phrase in lower_text
+    pat = _ASCII_WORD_CACHE.get(phrase)
+    if pat is None:
+        pat = re.compile(r"(?<![a-z0-9_])" + re.escape(phrase) + r"(?![a-z0-9_])")
+        _ASCII_WORD_CACHE[phrase] = pat
+    return pat.search(lower_text) is not None
+
+
+def extract_intent_facets(text: str) -> Set[str]:
+    """Extract canonical domain-agnostic quality/engineering intent facets from EN/ZH text."""
+    if not isinstance(text, str) or not text.strip():
+        return set()
+    lower = text.lower()
+    hits: Set[str] = set()
+    for facet, phrases in INTENT_FACETS:
+        if any(_phrase_hit(lower, p) for p in phrases):
+            hits.add(facet)
+    return hits
 
 
 def term_doc_stats(
