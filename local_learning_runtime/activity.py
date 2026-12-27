@@ -37,7 +37,8 @@ def _permitted_artifact(rel: Path) -> bool:
     )
 
 
-def record_artifacts(store, workspace: str, session: str, paths, *, action: str = "edit") -> int:
+def record_artifacts(store, workspace: str, session: str, paths, *, action: str = "edit",
+                     allow_historical: bool = False) -> int:
     """Record permitted workspace-relative artifact touches for cross-session co-occurrence."""
     if not paths or action not in ("edit", "read"):
         return 0
@@ -49,6 +50,13 @@ def record_artifacts(store, workspace: str, session: str, paths, *, action: str 
     stamp = now()
     for raw in paths:
         try:
+            if allow_historical and isinstance(raw, str) and not Path(raw).is_absolute():
+                clean = raw.strip().lstrip("/").replace("\\", "/")
+                rel = Path(clean)
+                if not clean or not _permitted_artifact(rel):
+                    continue
+                rows.append((workspace, session, rel.as_posix(), action, stamp))
+                continue
             candidate = Path(raw)
             if not candidate.is_absolute():
                 candidate = workspace_file(root, str(raw))

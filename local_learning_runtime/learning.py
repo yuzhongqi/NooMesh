@@ -1008,7 +1008,8 @@ def forget_workspace(store: Store, workspace: str, approve: bool, *,
         from .episodes import forget_episodes
         forget_episodes(store, workspace)
         for table in ("study_events", "explanations", "strategy_events", "strategies",
-                      "repo_feedback", "repo_findings", "repo_files", "repo_indexes", "activity_artifacts"):
+                      "repo_feedback", "repo_findings", "repo_files", "repo_indexes",
+                      "activity_artifacts", "review_feedback_items"):
             store.db.execute("DELETE FROM " + table + " WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM memo_versions WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM memos WHERE workspace=?", (workspace,))

@@ -94,6 +94,14 @@ TOOLS = [
     _growth_tool("local_study_ask", "Read a focused question about one saved explanation. Answer only with "
                  "the cited evidence. For a quiz, let the reader try first.",
                  {"explanation": _TEXT, "intent": {"type": "string", "enum": ["why", "counterexample", "quiz"]}}),
+    {"name": "local_review_distill",
+     "description": "Inspect recurring confirmed edit-requiring review lessons and candidate Memos distilled "
+                    "from ingested completed reviews in this workspace. Read-only; never auto-publishes Memos.",
+     "inputSchema": {"type": "object", "properties": {
+         "workspace": _TEXT,
+         "min_recurrence": {"type": "integer", "minimum": 1, "maximum": 50},
+         "limit": {"type": "integer", "minimum": 1, "maximum": 100}},
+         "required": ["workspace"], "additionalProperties": False}},
     {"name": "local_repo_graph",
      "description": "Find current lessons explicitly shared in this workspace for PR planning or review. "
                     "Use goal for related callers, dependencies, precedents and tests, subject for one symbol, "
@@ -363,6 +371,14 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
         elif params["name"] == "local_study_ask":
             from .study import follow_up
             result = follow_up(store, args["workspace"], args["explanation"], args["intent"])
+        elif params["name"] == "local_review_distill":
+            from .review_distill import distill_review_lessons
+            object_fields(args, {"workspace"}, {"min_recurrence", "limit"})
+            result = distill_review_lessons(
+                store, args["workspace"],
+                min_recurrence=args.get("min_recurrence", 1),
+                limit=args.get("limit", 24),
+            )
         elif params["name"] == "local_repo_graph":
             object_fields(args, {"workspace"}, {"goal", "subject", "limit", "scope"})
             provider = learning_capabilities.require_capability(store, args["workspace"], "repository")

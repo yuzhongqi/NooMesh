@@ -356,6 +356,22 @@ def parser() -> argparse.ArgumentParser:
     graph.add_argument("--scope", help="Workspace-relative file or directory prefix for on-demand drilldown")
     graph.add_argument("--limit", type=int, default=8)
     graph.add_argument("--html", type=Path)
+    rev_in = commands.add_parser("review-ingest", help="Ingest local completed review batch into companions & actionable feedback")
+    rev_in.add_argument("--workspace", required=True)
+    rev_in.add_argument("--file", required=True, type=Path)
+    rev_in.add_argument("--format", choices=("canonical", "ado", "github"), default="canonical")
+    rev_in.add_argument("--prefix", default="")
+    rev_dist = commands.add_parser("review-distill", help="Cluster recurring actionable review lessons into Memo candidates")
+    rev_dist.add_argument("--workspace", required=True)
+    rev_dist.add_argument("--min-recurrence", type=int, default=1)
+    rev_dist.add_argument("--limit", type=int, default=24)
+    rev_eval = commands.add_parser("review-eval", help="Run temporal walk-forward convergence benchmark over completed reviews")
+    rev_eval.add_argument("--workspace", required=True)
+    rev_eval.add_argument("--file", required=True, type=Path)
+    rev_eval.add_argument("--format", choices=("canonical", "ado", "github"), default="canonical")
+    rev_eval.add_argument("--prefix", default="")
+    rev_eval.add_argument("--split", type=int)
+    rev_eval.add_argument("--cutoff")
     review = commands.add_parser("repo-feedback")
     review.add_argument("finding")
     review.add_argument("--workspace", required=True)
@@ -800,6 +816,21 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
                                 args.command == "solution-verify", args.approve, getattr(args, "time_episode", None))
     if args.command == "solution-invalidate":
         return invalidate_solution(store, args.workspace, args.solution, args.version, args.state, args.approve)
+    if args.command == "review-ingest":
+        from .repo_reviews import normalize_pr_bundle
+        from .review_distill import ingest_review_batch
+        raw = read_json(args.file)
+        batch = normalize_pr_bundle(raw, fmt=args.format, path_prefix=args.prefix)
+        return ingest_review_batch(store, args.workspace, batch)
+    if args.command == "review-distill":
+        from .review_distill import distill_review_lessons
+        return distill_review_lessons(store, args.workspace, min_recurrence=args.min_recurrence, limit=args.limit)
+    if args.command == "review-eval":
+        from .repo_reviews import normalize_pr_bundle
+        from .review_distill import evaluate_walk_forward
+        raw = read_json(args.file)
+        batch = normalize_pr_bundle(raw, fmt=args.format, path_prefix=args.prefix)
+        return evaluate_walk_forward(store, args.workspace, batch, split_index=args.split, cutoff=args.cutoff)
     if args.command in ("repo-learn", "repo-graph", "repo-feedback"):
         provider = learning_capabilities.require_capability(store, args.workspace, "repository")
         if args.command == "repo-graph":
@@ -1192,6 +1223,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                               "menubar-snapshot", "menubar-hits", "menubar-list", "menubar-item", "menubar-status",
                               "learning-digest", "memo-feedback", "lesson-draft", "learning-home",
                               "repo-graph", "repo-feedback",
+                              "review-ingest", "review-distill", "review-eval",
                               "learning-open", "learning-explore", "learning-generate", "learning-model", "learning-save",
                               "menubar-time", "time-start", "time-pause", "time-record",
                               "menubar-start", "menubar-stop", "menubar-update", "menubar-open-portal",
