@@ -405,6 +405,8 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
             link_pull_request(store, session, url)
             return {}
     ending = event in ("agentStop", "sessionEnd", "notify")
+    from .feishu_sessions import owns_turn
+    feishu_turn = ending and owns_turn(store, session, cwd)
     # Resolve before any cwd gates or new receipts can hide the completed turn.
     external = ending and finish_hook(store, session, payload)
     if ending and not cwd and event != "notify":
@@ -562,7 +564,7 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
                             found["status"].lower(), prompt_text)
             if topic_hint:
                 return _prompt_output(client, topic_hint)
-        if event in ("agentStop", "notify"):
+        if event in ("agentStop", "notify") and not feishu_turn:
             codex_wait = (maybe_start_codex_relay(store, session, None, payload)
                           if client == "codex-hooks" and event == "agentStop" else None)
             maybe_notify_turn_end(store, client, session, None)
@@ -873,9 +875,9 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
             else:
                 store.db.execute("UPDATE task_runs SET state='AWAITING_EVIDENCE',updated_at=? "
                                  "WHERE workspace=? AND session=? AND state='in_progress'", (now(), workspace, session))
-        if client == "codex-hooks" and event == "agentStop":
+        if client == "codex-hooks" and event == "agentStop" and not feishu_turn:
             codex_wait = maybe_start_codex_relay(store, session, workspace, payload)
-        if event in ("agentStop", "notify"):
+        if event in ("agentStop", "notify") and not feishu_turn:
             maybe_notify_turn_end(store, client, session, workspace)
     safe_receipt = _record_receipt(
         store, client, session, event, workspace, payload, context is not None,

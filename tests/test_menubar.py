@@ -1151,6 +1151,28 @@ class MenuBarDashboardTests(unittest.TestCase):
         self.assertEqual(rows[0]["active_ms"], 35_000)
         self.assertTrue(rows[0]["proof"].startswith("hook:"))
 
+    def test_feishu_snapshot_keeps_pairing_secrets_private_and_teams_independent(self):
+        from local_learning_runtime.feishu import configure_feishu, pair_feishu, read_config
+
+        state = menubar_snapshot(self.store)["host"]["feishu"]
+        self.assertFalse(state["enabled"])
+        self.assertFalse(state["paired"])
+        configure_feishu(self.store, True, app_id="cli_demo", app_secret="private-token", enabled=True)
+        ticket = pair_feishu(self.store, True)
+        cfg = read_config(self.store.home)
+        with patch("local_learning_runtime.feishu.importlib.util.find_spec", return_value=object()):
+            host = menubar_snapshot(self.store)["host"]
+        self.assertTrue(host["feishu"]["enabled"])
+        self.assertFalse(host["feishu"]["paired"])
+        self.assertEqual(host["feishu"]["app_id"], "cli_demo")
+        self.assertEqual(host["feishu"]["status"], "connecting")
+        self.assertFalse(host["teams_connected"])
+        for value in (cfg["app_secret"], ticket["code"], cfg["pair"]["hash"], cfg["connection"]):
+            self.assertNotIn(value, json.dumps(host["feishu"]))
+        self.assertEqual(cfg, read_config(self.store.home))
+        configure_feishu(self.store, True, enabled=False)
+        self.assertEqual(menubar_snapshot(self.store)["host"]["feishu"]["status"], "disabled")
+
     def test_host_snapshot_reports_teams_connected_private_ip_pause_and_override(self):
         from local_learning_runtime.cli import dispatch, parser
         from local_learning_runtime.inbox import configure_inbox, poll_proactive_inbox

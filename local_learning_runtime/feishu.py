@@ -1,0 +1,316 @@
+"""Local authorization and routing for the opt-in Feishu private-chat bridge."""
+
+import hmac
+import importlib.util
+import json
+import os
+import re
+import secrets
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+from .core import RuntimeErrorBase, Store, canonical, digest, require
+from .learning import privacy_key
+from .platform_compat import lock_file_exclusive, unlock_file
+from .privacy import redact_text
+
+
+APP_ID = re.compile(r"cli_[A-Za-z0-9_-]{1,120}")
+APP_SECRET = re.compile(r"[!-~]{1,512}")
+PAIR_SECONDS = 600
+DIRECT = "@codex"
+HELP = ("直接发文字就能和 Mac 上的 Codex 聊天，后续消息会沿用同一对话。\n"
+        "如需切换项目，发 /sessions 查看列表，用 /use 编号 选中会话，或用 #编号 指令 临时发送。\n"
+        "发 /codex 返回飞书专属对话，/status 查看当前会话。")
+
+
+def read_config(home: Path) -> Dict[str, Any]:
+    path = home / "feishu.json"
+    try:
+        if not path.is_file() or path.stat().st_size > 16_384:
+            return {}
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        if (not isinstance(cfg, dict) or cfg.get("schema") != "llr.feishu.v1"
+                or not APP_ID.fullmatch(cfg["app_id"]) or not APP_SECRET.fullmatch(cfg["app_secret"])
+                or type(cfg["enabled"]) is not bool or type(cfg["since"]) is not int
+                or not re.fullmatch(r"[a-f0-9]{32}", cfg["connection"])):
+            return {}
+        if cfg.keys() & {"user", "chat", "tenant", "binding", "session"}:
+            if (not all(isinstance(cfg[key], str) and 0 < len(cfg[key]) <= 200
+                        for key in ("user", "chat", "tenant"))
+                    or not re.fullmatch(r"[a-f0-9]{32}", cfg["binding"])
+                    or not isinstance(cfg.get("session", ""), str) or "pair" in cfg):
+                return {}
+        if "dialog" in cfg and (not cfg.get("user") or not re.fullmatch(r"[a-f0-9]{32}", cfg["dialog"])):
+            return {}
+        if "direct_thread" in cfg and ("dialog" not in cfg or not isinstance(cfg["direct_thread"], str)):
+            return {}
+        if "pair" in cfg:
+            pair = cfg["pair"]
+            if (not re.fullmatch(r"[a-f0-9]{64}", pair["hash"])
+                    or type(pair["expires_at"]) is not int or type(pair["remaining"]) is not int
+                    or not 1 <= pair["remaining"] <= 5):
+                return {}
+        return cfg
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return {}
+
+
+@contextmanager
+def _locked(store: Store):
+    # A CLI process may revoke access while the independent WS worker routes a DM.
+    with (store.home / "feishu.lock").open("a+b") as lock:
+        lock_file_exclusive(lock)
+        try:
+            yield read_config(store.home)
+        finally:
+            unlock_file(lock)
+
+
+def _save(store: Store, cfg: Dict[str, Any]) -> None:
+    # NamedTemporaryFile creates a user-only file before any secret bytes are written.
+    with tempfile.NamedTemporaryFile(dir=store.home, prefix="feishu-", delete=False) as tmp:
+        path = Path(tmp.name)
+        try:
+            tmp.write(canonical(cfg).encode())
+            tmp.close()
+            os.replace(path, store.home / "feishu.json")
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def feishu_binding(store: Store) -> str:
+    cfg = read_config(store.home)
+    return cfg.get("binding", "") if cfg.get("enabled") and cfg.get("user") else ""
+
+
+def feishu_status(store: Store) -> Dict[str, Any]:
+    cfg = read_config(store.home)
+    enabled = bool(cfg.get("enabled"))
+    available = importlib.util.find_spec("lark_oapi") is not None
+    status, error = "disabled", ""
+    if not cfg and (store.home / "feishu.json").exists():
+        status, error = "error", "飞书配置损坏，请重新保存。"
+    elif enabled and not available:
+        status, error = "error", "请在 NooMesh 的 Python 环境中安装飞书 SDK。"
+    elif enabled:
+        status = "connecting"
+        row = store.db.execute("SELECT value FROM state WHERE key='feishu:ws'").fetchone()
+        try:
+            health = json.loads(row[0]) if row else {}
+            if isinstance(health, dict) and health.get("connection") == cfg["connection"]:
+                if (time.time() - health["time"] > 90 or not isinstance(health["last_error"], str)
+                        or health["status"] not in ("connecting", "connected", "error")):
+                    status, error = "error", "飞书服务未响应，请检查 NooMesh 后台服务。"
+                else:
+                    status, error = health["status"], health["last_error"]
+        except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+            status, error = "error", "无法读取飞书连接状态。"
+    user = cfg.get("user", "")
+    return {"configured": bool(cfg), "enabled": enabled, "sdk_available": available,
+            "app_id": cfg.get("app_id", ""), "has_secret": bool(cfg.get("app_secret")),
+            "status": status, "last_error": error, "paired": bool(user),
+            "paired_user": "…" + user[-6:] if user else "", "session_id": cfg.get("session", "")}
+
+
+def configure_feishu(store: Store, approve: bool, app_id: Optional[str] = None,
+                     app_secret: Optional[str] = None, enabled: Optional[bool] = None) -> Dict[str, Any]:
+    require(approve, "Explicit approval required to configure Feishu")
+    with _locked(store) as cfg:
+        app_id = app_id.strip() if app_id is not None else cfg.get("app_id", "")
+        require(bool(APP_ID.fullmatch(app_id)), "请提供以 cli_ 开头的飞书 App ID。")
+        if app_secret is None and cfg.get("app_id") == app_id:
+            app_secret = cfg.get("app_secret")
+        require(isinstance(app_secret, str) and bool(APP_SECRET.fullmatch(app_secret)),
+                "请使用 --secret-stdin 提供该应用的 App Secret。")
+        changed = cfg.get("app_id") != app_id or cfg.get("app_secret") != app_secret
+        active = enabled if enabled is not None else cfg.get("enabled", True)
+        if changed or active != cfg.get("enabled"):
+            if changed:
+                cfg = {"schema": "llr.feishu.v1", "app_id": app_id, "app_secret": app_secret}
+            cfg.update(enabled=active, connection=secrets.token_hex(16), since=int(time.time() * 1000))
+            cfg.pop("pair", None)
+            if cfg.get("user"):
+                # Pausing invalidates all outstanding work, including late replies.
+                cfg["binding"] = secrets.token_hex(16)
+            _save(store, cfg)
+            from .feishu_sessions import revoke
+            revoke(store)
+    return feishu_status(store)
+
+
+def pair_feishu(store: Store, approve: bool) -> Dict[str, Any]:
+    require(approve, "Explicit approval required to pair Feishu")
+    with _locked(store) as cfg:
+        require(cfg.get("enabled"), "请先启用飞书。")
+        require(not cfg.get("user"), "请先解绑已关联的飞书用户。")
+        code = f"{secrets.randbelow(100_000_000):08d}"
+        expires_at = int(time.time()) + PAIR_SECONDS
+        cfg["pair"] = {"hash": digest(code.encode()), "expires_at": expires_at, "remaining": 5}
+        _save(store, cfg)
+        return {"code": code, "expires_at": expires_at}
+
+
+def unpair_feishu(store: Store, approve: bool) -> Dict[str, Any]:
+    require(approve, "Explicit approval required to unpair Feishu")
+    with _locked(store) as cfg:
+        if cfg:
+            for key in ("pair", "user", "tenant", "chat", "binding", "session", "dialog", "direct_thread"):
+                cfg.pop(key, None)
+            _save(store, cfg)
+            from .feishu_sessions import revoke
+            revoke(store)
+    return feishu_status(store)
+
+
+def remember_direct_thread(store: Store, binding: str, thread: str) -> None:
+    # A delayed completion must never replace another pairing or a manual /use selection.
+    with _locked(store) as cfg:
+        if cfg.get("enabled") and cfg.get("binding") == binding and not cfg.get("direct_thread"):
+            cfg["direct_thread"] = thread
+            _save(store, cfg)
+
+
+def session_prefix(store: Store, session_id: str) -> str:
+    """Compare neighboring IDs so UUIDs remain distinct even when one session goes idle."""
+    size = 13
+    for query in ("SELECT session FROM live_sessions WHERE session<? ORDER BY session DESC LIMIT 1",
+                  "SELECT session FROM live_sessions WHERE session>? ORDER BY session ASC LIMIT 1"):
+        other = store.db.execute(query, (session_id,)).fetchone()
+        if other:
+            size = max(size, 1 + len(os.path.commonprefix([session_id, other[0]])))
+    return session_id[:size]
+
+
+def _session_labels(store: Store) -> Dict[str, str]:
+    from .feishu_sessions import list_sessions
+    sessions = list_sessions(store)
+    labels = {}
+    for item in sessions:
+        sid = item["session"]
+        title = item.get("display_title") or item.get("title") or item.get("workspace") or "未命名"
+        client = "VS Code" if item["client"] == "copilot" else "Codex"
+        busy = "（忙碌）" if item["state"] != "idle" else ""
+        labels[sid] = f"#{session_prefix(store, sid)} {client}{busy} · {' '.join(title.split())[:70]}"
+    return labels
+
+
+def _route(store: Store, cfg: dict, message_id: str, text: str) -> str:
+    from .feishu_sessions import dispatch
+    if text == "/help":
+        return HELP
+    # A repeated pairing code must never become a prompt for a selected session.
+    if re.fullmatch(r"[0-9]{8}", text) or re.match(r"/pair(?:\s|$)", text):
+        return "已配对。" + HELP
+    if len(text) > 4096:
+        return "请将指令控制在 4000 个字符以内。"
+    if text == "/codex":
+        cfg.pop("session", None)
+        _save(store, cfg)
+        return "已切回 Mac 上的 Codex 专属对话，直接发消息即可。"
+    selected = cfg.get("session")
+    if not selected and text == "/status":
+        return "当前会话 · Mac Codex（飞书专属）。直接发消息即可。"
+    if not selected and not text.startswith(("/", "#")):
+        if not cfg.get("dialog"):
+            cfg["dialog"] = secrets.token_hex(16)
+            _save(store, cfg)
+        try:
+            return dispatch(store, DIRECT, message_id, text)
+        except RuntimeErrorBase as exc:
+            return str(exc)
+    labels = _session_labels(store)
+    if text in ("/sessions", "/list"):
+        if not labels:
+            return "没有可切换的项目会话。发送 /codex 可继续飞书专属对话。"
+        return "发送 /use 会话编号 选择会话。\n" + "\n".join(labels.values())
+    if text == "/status":
+        return ("当前会话 " + labels[selected] if selected in labels
+                else "已选的项目会话已离线。发送 /codex 回到飞书专属对话。")
+    if text.startswith(("/", "#")):
+        use = re.fullmatch(r"/use\s+#?(\S+)", text)
+        once = re.fullmatch(r"#(\S+)\s+(.+)", text, re.S)
+        match = use or once
+        if not match:
+            return HELP
+        prefix = match[1]
+        if len(prefix) < 4:
+            return "会话编号至少需要 4 个字符。请发送 /sessions 查看列表。"
+        matches = [sid for sid in labels if sid.startswith(prefix)]
+        if len(matches) != 1:
+            return "编号不唯一或会话已下线。请发送 /sessions 查看列表。"
+        selected = matches[0]
+        if use:
+            cfg["session"] = selected
+            _save(store, cfg)
+            return "已选择 " + labels[selected] + "。直接发送文字即可继续对话。"
+        text = match[2].strip()
+    if selected not in labels:
+        return "请先确认目标。已选的会话离线了，发 /codex 可切回飞书专属对话。"
+    try:
+        return dispatch(store, selected, message_id, text)
+    except RuntimeErrorBase as exc:
+        return str(exc)
+
+
+def _first_delivery(store: Store, message_id: str) -> bool:
+    # Persist only IDs, never unpaired prompts or pairing codes. The freshness
+    # check rejects old messages even after this deduplication window expires.
+    with store.transaction():
+        store.db.execute("DELETE FROM state WHERE key GLOB 'feishu:seen:*' AND value < ?",
+                         (str(int(time.time()) - 86400),))
+        return bool(store.db.execute("INSERT OR IGNORE INTO state VALUES (?,?)",
+                                     ("feishu:seen:" + message_id, str(int(time.time())))).rowcount)
+
+
+def handle_event(store: Store, envelope: dict, connection: str) -> Optional[dict]:
+    """Handle a verified SDK event. No CLI or public HTTP input can inject events."""
+    try:
+        header, event = envelope["header"], envelope["event"]
+        sender, message = event["sender"], event["message"]
+        if (header["event_type"] != "im.message.receive_v1" or sender["sender_type"] != "user"
+                or message["chat_type"] != "p2p" or message["message_type"] != "text"):
+            return None
+        user, chat, tenant = sender["sender_id"]["open_id"], message["chat_id"], header["tenant_key"]
+        mid, created = message["message_id"], int(message["create_time"])
+        if (not all(isinstance(x, str) and 0 < len(x) <= 200 for x in (user, chat, tenant, mid))
+                or sender.get("tenant_key", tenant) != tenant
+                or not -60_000 <= time.time() * 1000 - created <= 600_000):
+            return None
+        text = json.loads(message["content"])["text"]
+        if not isinstance(text, str) or not text.strip():
+            return None
+        text = text.strip()
+    except (ValueError, TypeError, KeyError, OverflowError, AttributeError, RecursionError):
+        return None
+    with _locked(store) as cfg:
+        if (not cfg.get("enabled") or cfg["connection"] != connection
+                or header.get("app_id") != cfg["app_id"] or created < cfg["since"]):
+            return None
+        message_id = "feishu:" + mid
+        if not cfg.get("user"):
+            match = re.fullmatch(r"(?:/pair\s+)?([0-9]{8})", text)
+            pair = cfg.get("pair")
+            if (not match or not pair or pair["expires_at"] <= time.time()
+                    or not _first_delivery(store, message_id)):
+                return None
+            if not hmac.compare_digest(digest(match[1].encode()), pair["hash"]):
+                pair["remaining"] -= 1
+                if not pair["remaining"]:
+                    del cfg["pair"]
+                _save(store, cfg)
+                return None
+            del cfg["pair"]
+            cfg.update(user=user, chat=chat, tenant=tenant, since=created, binding=secrets.token_hex(16))
+            _save(store, cfg)
+            answer = "配对成功。" + HELP
+        elif ((user, chat, tenant) == (cfg["user"], cfg["chat"], cfg["tenant"])
+              and _first_delivery(store, message_id)):
+            answer = _route(store, cfg, message_id, text)
+        else:
+            return None
+        return {"binding": cfg["binding"], "message_id": message_id,
+                "text": redact_text(answer, privacy_key(store))}

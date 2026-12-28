@@ -208,6 +208,10 @@ def dispatch_request(home: Path, request: Dict[str, Any]) -> Any:
                 args.webhook_value = payload["webhook_stdin"]
             if args.command == "inbox-config" and "reader_stdin" in payload:
                 args.reader_value = payload["reader_stdin"]
+            if args.command == "feishu-config" and args.secret_stdin:
+                args.secret = payload["feishu_secret"]
+            if args.command == "feishu-reply":
+                args.reply_payload = payload["feishu_reply"]
             if args.command == "relay-send" and "relay_input" in payload:
                 args.relay_payload = payload["relay_input"]
             if args.command == "repo-submit" and "repo_input" in payload:
@@ -272,6 +276,7 @@ class AgentServer(_BaseAgentServer):
             return None
 
     def learning_worker(self) -> None:
+        from .feishu_ws import FeishuListener
         from .inbox import inbox_config_path, load_inbox_config, poll_proactive_inbox
         from .missions import expire_waiting, interrupt, tick
         from .notifier import evaluate_teams_network_gate
@@ -286,6 +291,7 @@ class AgentServer(_BaseAgentServer):
         cached_gate_at = 0.0
         cached_gate: Dict[str, Any] = {"paused_private_network": False}
         wait_sec = min(0.5, max(0.05, self.idle_seconds))
+        feishu = FeishuListener()
 
         try:
             while True:
@@ -305,6 +311,7 @@ class AgentServer(_BaseAgentServer):
                 try:
                     if store is None:
                         store = Store(self.home)
+                    feishu_enabled = feishu.tick(store)
                     inbox_sig = self._file_sig(inbox_path)
                     if inbox_sig != cached_inbox_sig or woke_explicitly:
                         cached_inbox_sig = inbox_sig
@@ -355,7 +362,7 @@ class AgentServer(_BaseAgentServer):
                             from .dream import run_idle_dreams
                             run_idle_dreams(store)
                         self.working.clear()
-                        if inbox_enabled:
+                        if inbox_enabled or feishu_enabled:
                             self.last_used = time.monotonic()
                             wait_sec = min(2.0, float(poll_every))
                             continue
@@ -391,6 +398,7 @@ class AgentServer(_BaseAgentServer):
                 finally:
                     self.working.clear()
         finally:
+            feishu.stop()
             if store is not None:
                 try:
                     store.close()
@@ -450,7 +458,8 @@ class AgentHandler(socketserver.StreamRequestHandler):
                 else:
                     result = dispatch_request(server.home, request)
                 if hasattr(server, "wake") and operation in (
-                        "mission-control", "repo-learn", "repo-submit", "local_repo_submit", "inbox-config", "teams-network"):
+                        "mission-control", "repo-learn", "repo-submit", "local_repo_submit",
+                        "inbox-config", "teams-network", "feishu-config"):
                     server.wake.set()
             response = {"result": result}
         except (RuntimeErrorBase, OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:

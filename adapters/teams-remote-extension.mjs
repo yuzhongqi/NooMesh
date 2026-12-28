@@ -1,5 +1,5 @@
 // Extension: teams-remote
-// Bidirectional Microsoft Teams Workflows remote relay for continuing VS Code Copilot sessions and mobile choices
+// NooMesh mobile relay for VS Code Copilot (Teams Workflows and paired Feishu DMs).
 
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -114,6 +114,18 @@ let pollInFlight = false;
 let heartbeatInFlight = false;
 let injectingFromTeams = false;
 let currentTurnSource = "local";
+let feishuTurn = null;
+
+async function finishFeishu(turn, text) {
+    if (feishuTurn !== turn) return;
+    feishuTurn = null;
+    const args = ["feishu-reply", "--session", turn.session, "--message-id", turn.id];
+    // The runtime accepts a single completion. A retry after an IPC timeout is safe.
+    const body = { text: text.slice(0, 10000) };
+    await runLlr(args, body).catch(() => runLlr(args, body)).catch(() => {
+        console.error("NooMesh could not return the Feishu reply");
+    });
+}
 
 function stopPolling() {
     if (pollTimer) {
@@ -224,6 +236,7 @@ const session = await joinSession({
                     currentWorkingDirectory,
                     "--state",
                     "idle",
+                    "--heartbeat-only",
                 ]).catch(() => {});
             }
         },
@@ -231,7 +244,7 @@ const session = await joinSession({
             currentSessionId = invocation?.sessionId || input?.sessionId || currentSessionId;
             if (input?.workingDirectory) currentWorkingDirectory = input.workingDirectory;
             const incomingPrompt = String(input?.prompt || "");
-            if (incomingPrompt && !incomingPrompt.trimStart().startsWith("<system_notification>")) {
+            if (!feishuTurn && incomingPrompt && !incomingPrompt.trimStart().startsWith("<system_notification>")) {
                 currentTitle = incomingPrompt.slice(0, 100);
             }
             currentState = "active";
@@ -247,10 +260,20 @@ const session = await joinSession({
                     "--cwd",
                     currentWorkingDirectory,
                     "--title",
-                    currentTitle,
+                    feishuTurn ? "" : currentTitle,
                     "--state",
                     "active",
+                    "--heartbeat-only",
                 ]).catch(() => {});
+            }
+            if (feishuTurn) {
+                if (feishuTurn.session === currentSessionId && feishuTurn.prompt === incomingPrompt) {
+                    feishuTurn.prompt = null;
+                    currentTurnSource = "feishu";
+                    return;
+                }
+                // A local user interleaved another turn. Never send their answer to Feishu.
+                await finishFeishu(feishuTurn, "会话收到另一条消息，已停止转发本轮回复。请检查会话。");
             }
             if (injectingFromTeams) {
                 currentTurnSource = "teams";
@@ -279,6 +302,13 @@ const session = await joinSession({
                 "idle",
                 "--heartbeat-only",
             ]).catch(() => {});
+            if (feishuTurn) {
+                const matched = feishuTurn.session === sid && feishuTurn.prompt === null;
+                const text = matched ? lastAssistantText || "本轮已结束，没有文本回复。"
+                                     : "未能确认本轮回复属于这条消息，请检查会话。";
+                await finishFeishu(feishuTurn, text);
+                return;
+            }
             try {
                 const cfg = await runLlr(["relay-register", "--session", sid]);
                 if (!cfg?.configured || !cfg?.enabled || !cfg?.auto_on_stop) return;
@@ -346,6 +376,7 @@ const session = await joinSession({
         },
         onSessionEnd: async () => {
             await cancelActiveRelay();
+            if (feishuTurn) await finishFeishu(feishuTurn, "VS Code 会话已关闭。");
             if (currentSessionId) {
                 await runLlr(["inbox-heartbeat", "--session", currentSessionId, "--unregister"]).catch(() => {});
             }
@@ -359,6 +390,7 @@ if (!currentSessionId && session.workspacePath) {
 
 async function tickProactiveHeartbeat() {
     if (heartbeatInFlight || !currentSessionId) return;
+    const sid = currentSessionId;
     heartbeatInFlight = true;
     try {
         const args = [
@@ -371,15 +403,35 @@ async function tickProactiveHeartbeat() {
             currentWorkingDirectory,
             "--state",
             currentState,
+            "--feishu-capable",
         ];
         // Only claim queued proactive messages when the session is idle so it executes immediately
         // instead of queuing silently behind an active turn!
         const res =
-            currentState === "idle"
+            currentState === "idle" && !feishuTurn
                 ? await runLlr(args)
                 : await runLlr([...args, "--heartbeat-only"]).catch(() => ({}));
         if (res?.status === "CLAIMED" && res.prompt) {
             await cancelActiveRelay();
+            if (res.source === "feishu") {
+                const turn = { session: sid, id: res.message_id, prompt: res.prompt };
+                feishuTurn = turn;
+                if (currentState !== "idle" || sid !== currentSessionId) {
+                    await finishFeishu(turn, "会话状态已变化，消息未执行。请重试。");
+                    return;
+                }
+                currentState = "active";
+                lastAssistantText = "";
+                try {
+                    await session.send({ prompt: res.prompt });
+                } catch {
+                    if (feishuTurn === turn) {
+                        currentState = "idle";
+                        await finishFeishu(turn, "VS Code 未能接收消息，请检查 Copilot 会话。");
+                    }
+                }
+                return;
+            }
             injectingFromTeams = true;
             currentTurnSource = "teams";
             currentState = "active";

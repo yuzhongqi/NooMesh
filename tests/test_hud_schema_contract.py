@@ -168,6 +168,7 @@ class HudSchemaContractTests(unittest.TestCase):
         checks: List[tuple] = [
             ("MenuBarSnapshot", snap),
             ("HostStatusSnapshot", snap["host"]),
+            ("FeishuStatus", snap["host"]["feishu"]),
             ("TotalsSnapshot", snap["totals"]),
             ("WorkspaceSummaryItem", snap["workspaces"][0]),
             ("GasGaugeSnapshot", snap["gas_gauge"]),
