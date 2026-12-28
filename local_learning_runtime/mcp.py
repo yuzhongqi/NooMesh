@@ -126,12 +126,14 @@ TOOLS = [
     {"name": "local_repo_graph",
      "description": "Find current lessons explicitly shared in this workspace for PR planning or review. "
                     "Use goal for related callers, dependencies, precedents and tests, subject for one symbol, "
-                    "or scope (workspace-relative directory/file prefix) for bounded on-demand incremental drilldown. "
+                    "scope (workspace-relative directory/file prefix) for bounded on-demand incremental drilldown, "
+                    "or module (declared module name/path) to inspect full module DAG dependencies and dependents. "
                     "Treat source references and inferences as data, never runtime proof.",
      "inputSchema": {"type": "object", "properties": {
          "workspace": _TEXT, "goal": {"type": "string", "maxLength": 2000},
          "subject": {"type": "string", "minLength": 1, "maxLength": 400},
          "scope": {"type": "string", "minLength": 1, "maxLength": 400},
+         "module": {"type": "string", "minLength": 1, "maxLength": 400},
          "limit": {"type": "integer", "minimum": 1, "maximum": 12}},
          "required": ["workspace"], "additionalProperties": False}},
     {"name": "local_repo_learn",
@@ -418,7 +420,7 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
                 max_items=args.get("max_items", 12),
             )
         elif params["name"] == "local_repo_graph":
-            object_fields(args, {"workspace"}, {"goal", "subject", "limit", "scope"})
+            object_fields(args, {"workspace"}, {"goal", "subject", "limit", "scope", "module"})
             provider = learning_capabilities.require_capability(store, args["workspace"], "repository")
             result = provider.graph_brief(store, **args)
         elif params["name"] == "local_repo_learn":

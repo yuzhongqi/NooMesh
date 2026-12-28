@@ -354,8 +354,15 @@ def parser() -> argparse.ArgumentParser:
     graph.add_argument("--goal", default="")
     graph.add_argument("--subject", help="Indexed symbol name or ID")
     graph.add_argument("--scope", help="Workspace-relative file or directory prefix for on-demand drilldown")
+    graph.add_argument("--module", help="Declared module name or path to inspect its full dependency DAG")
     graph.add_argument("--limit", type=int, default=8)
     graph.add_argument("--html", type=Path)
+    rsync = commands.add_parser("repo-sync", help="Incrementally index the full repository and materialize SQLite graph tables")
+    rsync.add_argument("--workspace", required=True)
+    rsync.add_argument("--scope", help="Optional workspace-relative subtree to sync")
+    rsync.add_argument("--max-files", type=int, help="Optional cap on newly parsed files per pass")
+    rsync.add_argument("--max-seconds", type=int, default=180)
+    rsync.add_argument("--force", action="store_true", help="Force re-parse and graph materialization")
     rev_in = commands.add_parser("review-ingest", help="Ingest local completed review batch into companions & actionable feedback")
     rev_in.add_argument("--workspace", required=True)
     rev_in.add_argument("--file", required=True, type=Path)
@@ -864,10 +871,20 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
     if args.command == "review-verify":
         from .review_distill import verify_checklist_attestation
         return verify_checklist_attestation(read_json(args.checklist), read_json(args.attestation))
-    if args.command in ("repo-learn", "repo-graph", "repo-feedback"):
+    if args.command in ("repo-learn", "repo-graph", "repo-sync", "repo-feedback"):
         provider = learning_capabilities.require_capability(store, args.workspace, "repository")
+        if args.command == "repo-sync":
+            from .repo_full_graph import sync_repo
+            return sync_repo(
+                store, args.workspace, scope=args.scope, max_files=args.max_files,
+                max_seconds=args.max_seconds, force=args.force,
+            )
         if args.command == "repo-graph":
-            extra = {"scope": args.scope} if args.scope else {}
+            extra = {}
+            if args.scope:
+                extra["scope"] = args.scope
+            if getattr(args, "module", None):
+                extra["module"] = args.module
             return provider.graph_view(store, args.workspace, args.goal, args.limit, args.subject,
                                        html=args.html, **extra)
         if args.command == "repo-feedback":
@@ -1255,7 +1272,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif args.command in growth.COMMANDS or args.command in ("workspace-candidates", "teams-network",
                               "menubar-snapshot", "menubar-hits", "menubar-list", "menubar-item", "menubar-status",
                               "learning-digest", "memo-feedback", "lesson-draft", "learning-home",
-                              "repo-graph", "repo-feedback",
+                              "repo-graph", "repo-sync", "repo-feedback",
                               "review-ingest", "review-distill", "review-eval", "review-audit", "review-promote",
                               "review-checklist", "review-verify",
                               "learning-open", "learning-explore", "learning-generate", "learning-model", "learning-save",

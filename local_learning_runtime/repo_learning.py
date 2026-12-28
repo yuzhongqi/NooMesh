@@ -84,7 +84,28 @@ def shared_brief(store, workspace, *, budget):
     return brief if brief["lessons"] else None
 
 
-def graph_view(store, workspace, goal, limit, subject, *, html=None, scope=None):
+def graph_view(store, workspace, goal, limit, subject, *, html=None, scope=None, module=None):
+    from .repo_full_graph import (FULL_GRAPH_SQL_THRESHOLD, has_materialized_graph,
+                                  query_module_dag, query_scope_sql, query_symbol_sql)
+    if module and not html:
+        return query_module_dag(store, workspace, module, goal=goal, limit=limit)
+    idx_row = store.db.execute("SELECT body FROM repo_indexes WHERE workspace=?", (workspace,)).fetchone()
+    snap = json.loads(idx_row["body"]) if idx_row else {"paths": {}}
+    large_sql_mode = (
+        not html
+        and len(snap.get("paths") or {}) > FULL_GRAPH_SQL_THRESHOLD
+        and has_materialized_graph(store, workspace)
+    )
+    if large_sql_mode and scope:
+        drill_info = scan_scope(store, workspace, scope, goal=goal)
+        drill = query_scope_sql(store, workspace, scope, goal=goal, limit=min(limit, 12))
+        drill["scan"] = drill_info
+        return {"schema": "llr.repo_graph.v1", "workspace": workspace, "goal": goal,
+                "drilldown": drill, "topology": query_module_dag(store, workspace, None, goal=goal, limit=16)}
+    if large_sql_mode and subject:
+        sym = query_symbol_sql(store, workspace, subject)
+        require(sym is not None, "Unknown or ambiguous symbol in the current index")
+        return sym
     drill_info = scan_scope(store, workspace, scope, goal=goal) if scope else None
     graph = RepoGraph(store, workspace)
     snapshot = graph.view(goal, limit, subject)
