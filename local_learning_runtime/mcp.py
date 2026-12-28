@@ -112,6 +112,17 @@ TOOLS = [
          "diff_text": {"type": "string", "maxLength": 32000},
          "max_alerts": {"type": "integer", "minimum": 1, "maximum": 20}},
          "required": ["workspace", "changed_files"], "additionalProperties": False}},
+    {"name": "local_review_checklist",
+     "description": "Build a unified, falsifiable pre-submission adversarial review checklist combining deterministic "
+                    "Rulepack structural gates, missing companions, federated Verified Memos, historical review signals, "
+                    "and conditional diff invariants. Read-only; every item requires path:line proof or concrete fix.",
+     "inputSchema": {"type": "object", "properties": {
+         "workspace": _TEXT,
+         "changed_files": {"type": "array", "items": {"type": "string", "maxLength": 400}, "maxItems": 200},
+         "diff_text": {"type": "string", "maxLength": 32000},
+         "cwd": {"type": "string", "maxLength": 4096},
+         "max_items": {"type": "integer", "minimum": 1, "maximum": 32}},
+         "required": ["workspace", "changed_files"], "additionalProperties": False}},
     {"name": "local_repo_graph",
      "description": "Find current lessons explicitly shared in this workspace for PR planning or review. "
                     "Use goal for related callers, dependencies, precedents and tests, subject for one symbol, "
@@ -396,6 +407,15 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
                 store, args["workspace"], args["changed_files"],
                 diff_text=args.get("diff_text", ""),
                 max_alerts=args.get("max_alerts", 8),
+            )
+        elif params["name"] == "local_review_checklist":
+            from .review_distill import build_review_checklist
+            object_fields(args, {"workspace", "changed_files"}, {"diff_text", "cwd", "max_items"})
+            result = build_review_checklist(
+                store, args["workspace"], args["changed_files"],
+                diff_text=args.get("diff_text", ""),
+                cwd=Path(args["cwd"]) if args.get("cwd") else None,
+                max_items=args.get("max_items", 12),
             )
         elif params["name"] == "local_repo_graph":
             object_fields(args, {"workspace"}, {"goal", "subject", "limit", "scope"})

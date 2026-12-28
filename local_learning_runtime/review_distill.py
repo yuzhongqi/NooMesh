@@ -1015,3 +1015,246 @@ def evaluate_diff_replay(store: Store, workspace: str, cases: Sequence[Dict[str,
         "per_case": per_case,
         "model_calls": 0,
     }
+
+
+_UI_SURFACE_RE = re.compile(r"(?i)(?:banner|dialog|modal|sheet|card|snackbar|picker|button|screen|view|component)")
+_ASYNC_DEFAULT_RE = re.compile(r"(?i)\b(?:flowOf|MutableStateFlow|StateFlow|Flow<|Observable|BehaviorSubject|default\s*=)")
+_VAGUE_PROOF_RE = re.compile(r"(?i)^(?:ok|okay|done|fixed|checked|verified|looks?\s+good|lgtm|pass(?:ed)?|yes|n/?a)\.?!?$", re.I)
+
+
+def build_review_checklist(
+    store: Store,
+    workspace: str,
+    changed_files: Sequence[str],
+    diff_text: str = "",
+    *,
+    cwd: Optional[Path] = None,
+    max_items: int = 12,
+    min_companion_confidence: float = 0.50,
+) -> Dict[str, Any]:
+    """Build a unified, falsifiable pre-submission adversarial review checklist (`llr.review_checklist.v1`).
+
+    Unifies deterministic Rulepack structural gates, missing high-confidence companions,
+    federated Verified Memos, path-anchored historical review signals, and conditional
+    diff-invariant checks into one evidence-bound checklist verified by `verify_checklist_attestation`.
+    Works on both code PRs and non-code document/spec reviews with zero model calls.
+    """
+    identifier(workspace, "Workspace")
+    load_policy(store, workspace)
+    require(type(max_items) is int and 1 <= max_items <= 32, "max_items must be 1-32")
+
+    readiness = audit_change_readiness(
+        store, workspace, changed_files, diff_text=diff_text,
+        max_alerts=max_items, min_companion_confidence=min_companion_confidence,
+    )
+    clean_files = sorted({cp for p in changed_files for cp in (_clean_rel_path(p),) if cp})
+    items: List[Dict[str, Any]] = []
+
+    def add_item(source: str, severity: str, title: str, check_question: str,
+                 *, target_paths: Sequence[str] = (), blocking: bool = False,
+                 ref_id: Optional[str] = None) -> None:
+        if len(items) >= max_items:
+            return
+        items.append({
+            "item_id": f"chk-{len(items) + 1}",
+            "source": source,
+            "severity": severity,
+            "blocking": blocking,
+            "ref_id": ref_id,
+            "title": title[:160],
+            "check_question": check_question[:360],
+            "target_paths": list(target_paths)[:6],
+            "evidence_required": (
+                "Fix the diff and re-run review-checklist until the structural gate passes."
+                if blocking else
+                "Return PASS with exact path:line proof, FAIL with concrete defect/fix, or N/A with specific reason."
+            ),
+        })
+
+    # 1. Deterministic Rulepack structural gates (when diff/cwd available and rulepack/git applies)
+    structural_verdict = "NOT_RUN"
+    ws_root = Path(store.workspace(workspace)["root"]).resolve()
+    target_cwd = cwd.expanduser().resolve() if cwd is not None else (ws_root if ws_root.is_dir() else None)
+    if target_cwd is not None and target_cwd.is_dir() and (diff_text or cwd is not None):
+        from .structural_gates import audit_diff
+        try:
+            gate_res = audit_diff(
+                store, target_cwd, session="review-checklist",
+                diff_text=diff_text if diff_text else None,
+            )
+            structural_verdict = str(gate_res.get("verdict", "UNKNOWN"))
+            for v in gate_res.get("violations", ()):
+                sev = str(v.get("severity", "WARN")).upper()
+                vpath = str(v.get("path") or "")
+                vline = v.get("line")
+                loc = f"{vpath}:{vline}" if vpath and vline else (vpath or "diff")
+                add_item(
+                    "STRUCTURAL_GATE", sev,
+                    f"[{v.get('rule', 'gate')}] {loc}",
+                    str(v.get("message") or "Resolve structural gate finding."),
+                    target_paths=[vpath] if vpath else (),
+                    blocking=(sev == "ERROR"),
+                    ref_id=str(v.get("rule") or ""),
+                )
+        except (RuntimeErrorBase, OSError, ValueError):
+            structural_verdict = "SKIPPED"
+
+    # 2. High-confidence missing companions (capped at 2)
+    for comp in readiness["missing_companions"][:2]:
+        add_item(
+            "MISSING_COMPANION", "WARN",
+            f"Check co-changing companion: {comp['path']}",
+            (f"Historically co-changed with `{comp['triggered_by']}` ({comp['count']}x / "
+             f"{int(comp['confidence'] * 100)}%). Verify whether `{comp['path']}` needs a companion update."),
+            target_paths=[comp["path"]],
+            ref_id=comp["path"],
+        )
+
+    # 3. Federated Verified Memos (capped so historical signals and diff invariants are never starved)
+    memo_cap = max(2, min(5, max_items // 2))
+    covered_facets: Set[str] = set()
+    for memo in readiness["matched_memos"][:memo_cap]:
+        covered_facets.update(memo.get("facets") or ())
+        add_item(
+            "VERIFIED_MEMO", "HIGH",
+            f"{memo['title']}",
+            f"Rule: {memo['rule'][:180]} | Verify diff avoids trap: {memo['trap'][:140]}",
+            ref_id=memo["id"],
+        )
+
+    # 4. Path-anchored historical review signals (capped at 2)
+    for sig in readiness["review_signals"][:2]:
+        add_item(
+            "HISTORICAL_REVIEW_SIGNAL", "MEDIUM",
+            f"Prior review pitfall on {Path(sig['path']).name} ({sig['category']})",
+            f"Prior confirmed fix ({sig['review_id']}): {sig['summary'][:240]} — confirm this change does not reintroduce it.",
+            target_paths=[sig["path"]],
+            ref_id=f"{sig['review_id']}:{sig['path']}",
+        )
+
+    # 5. Conditional universal diff-invariant checks (strictly triggered by objective signals)
+    has_ui_files = any(_UI_SURFACE_RE.search(Path(p).stem) for p in clean_files)
+    if has_ui_files and "a11y_and_ux_contrast" not in covered_facets:
+        add_item(
+            "DIFF_INVARIANT", "MEDIUM",
+            "UI interaction parity, dismissibility & accessibility",
+            ("If an action replaces or hides an existing button/dismiss control, confirm keyboard/assistive-tech "
+             "users retain an explicit dismiss control (>=48dp target) and text contrast is not degraded."),
+            target_paths=[p for p in clean_files if _UI_SURFACE_RE.search(Path(p).stem)][:4],
+            ref_id="inv-ui-dismiss-a11y",
+        )
+    if diff_text and _ASYNC_DEFAULT_RE.search(diff_text):
+        add_item(
+            "DIFF_INVARIANT", "MEDIUM",
+            "Async stream defaults & parallel branch parity",
+            ("Verify default reactive/async parameters (e.g. Flow/StateFlow defaults) match initial synchronous state "
+             "before collectors run, and parallel render/fallback branches behave consistently when a capability is absent."),
+            ref_id="inv-async-default-branch-parity",
+        )
+
+    checklist_id = digest(canonical([workspace, clean_files, [it["title"] for it in items]]).encode())[:16]
+    return {
+        "schema": "llr.review_checklist.v1",
+        "checklist_id": checklist_id,
+        "workspace": workspace,
+        "structural_gate_verdict": structural_verdict,
+        "changed_files_count": len(clean_files),
+        "detected_facets": readiness["detected_facets"],
+        "items": items,
+        "adversarial_review_contract": {
+            "instruction": (
+                "Inspect the full diff against EVERY checklist item independently. For each item_id, "
+                "return verdict PASS (with exact path:line proof), FAIL (fix the diff before submitting), "
+                "or N/A (with specific reason why the rule does not apply). Blocking STRUCTURAL_GATE "
+                "items cannot be waived verbally."
+            ),
+            "expected_json": {
+                "checklist_id": checklist_id,
+                "verdicts": [{"item_id": "chk-1", "verdict": "PASS|FAIL|N/A", "proof": "path:line — concrete evidence"}],
+            },
+        },
+        "model_calls": 0,
+    }
+
+
+def verify_checklist_attestation(checklist: Dict[str, Any], attestation: Dict[str, Any]) -> Dict[str, Any]:
+    """Deterministically verify that every checklist item received an evidence-backed verdict."""
+    require(isinstance(checklist, dict) and checklist.get("schema") == "llr.review_checklist.v1",
+            "Expected a valid llr.review_checklist.v1 object")
+    require(isinstance(attestation, dict), "Attestation must be a JSON object")
+    cid = checklist["checklist_id"]
+    require(attestation.get("checklist_id") == cid, "Attestation checklist_id does not match checklist")
+    raw_verdicts = attestation.get("verdicts")
+    require(isinstance(raw_verdicts, list), "Attestation requires a 'verdicts' list")
+
+    by_id: Dict[str, Dict[str, Any]] = {}
+    duplicate_ids = []
+    for entry in raw_verdicts:
+        if not isinstance(entry, dict) or not isinstance(entry.get("item_id"), str):
+            continue
+        iid = entry["item_id"]
+        if iid in by_id:
+            duplicate_ids.append(iid)
+        by_id[iid] = entry
+
+    missing_items, invalid_verdicts, failed_items = [], [], []
+    unresolved_blocking_gates, unsupported_passes, unsupported_na = [], [], []
+    passed_cnt, na_cnt = 0, 0
+
+    for item in checklist.get("items", ()):
+        iid = item["item_id"]
+        ans = by_id.get(iid)
+        if ans is None:
+            missing_items.append(iid)
+            continue
+        verdict = str(ans.get("verdict") or "").strip().upper()
+        proof = str(ans.get("proof") or "").strip()
+        if verdict not in ("PASS", "FAIL", "N/A"):
+            invalid_verdicts.append(iid)
+            continue
+        if item.get("blocking"):
+            unresolved_blocking_gates.append(iid)
+            continue
+        if verdict == "FAIL":
+            failed_items.append({"item_id": iid, "title": item["title"], "proof": proof[:200]})
+        elif verdict == "PASS":
+            if len(proof) < 12 or _VAGUE_PROOF_RE.match(proof):
+                unsupported_passes.append(iid)
+            else:
+                passed_cnt += 1
+        else:
+            if len(proof) < 15 or _VAGUE_PROOF_RE.match(proof):
+                unsupported_na.append(iid)
+            else:
+                na_cnt += 1
+
+    blocking_reasons = []
+    if duplicate_ids:
+        blocking_reasons.append(f"Duplicate verdict IDs: {', '.join(duplicate_ids)}")
+    if missing_items:
+        blocking_reasons.append(f"Missing verdicts for items: {', '.join(missing_items)}")
+    if invalid_verdicts:
+        blocking_reasons.append(f"Invalid verdict values for: {', '.join(invalid_verdicts)}")
+    if unresolved_blocking_gates:
+        blocking_reasons.append(
+            f"Blocking ERROR structural gates must be fixed in code (cannot waive): {', '.join(unresolved_blocking_gates)}"
+        )
+    if failed_items:
+        blocking_reasons.append(f"Unresolved FAIL items ({len(failed_items)}): {', '.join(f['item_id'] for f in failed_items)}")
+    if unsupported_passes:
+        blocking_reasons.append(f"PASS verdicts lacking concrete proof: {', '.join(unsupported_passes)}")
+    if unsupported_na:
+        blocking_reasons.append(f"N/A verdicts lacking concrete justification: {', '.join(unsupported_na)}")
+
+    return {
+        "schema": "llr.checklist_attestation.v1",
+        "checklist_id": cid,
+        "verdict": "PASS" if not blocking_reasons else "FAIL",
+        "total_items": len(checklist.get("items", ())),
+        "passed": passed_cnt,
+        "na": na_cnt,
+        "failed": len(failed_items),
+        "blocking_reasons": blocking_reasons,
+        "failed_items": failed_items,
+        "model_calls": 0,
+    }
