@@ -14,7 +14,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 MAX_EVIDENCE_BYTES = 16 * 1024 * 1024
 MAX_PACKET_BYTES = 12_000
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}\Z")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -526,6 +526,19 @@ class Store:
                 ON repo_module_deps(workspace, source);
             CREATE INDEX IF NOT EXISTS repo_module_deps_dst
                 ON repo_module_deps(workspace, target);
+            CREATE TABLE IF NOT EXISTS repo_norms (
+                workspace TEXT NOT NULL REFERENCES workspaces(id),
+                path TEXT NOT NULL,
+                doc_kind TEXT NOT NULL,
+                scope_kind TEXT NOT NULL,
+                scope_pattern TEXT NOT NULL,
+                title TEXT NOT NULL,
+                clauses TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(workspace, path));
+            CREATE INDEX IF NOT EXISTS repo_norms_ws
+                ON repo_norms(workspace, scope_kind);
         """)
         with self.transaction():
             trace_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(tool_traces)")}

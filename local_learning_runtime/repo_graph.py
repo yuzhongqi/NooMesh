@@ -1370,8 +1370,10 @@ def shared_brief(store, workspace, goal="", subject=None, limit=6, *,
     if module is not None:
         mod_dag = query_module_dag(store, workspace, module, goal=goal, limit=min(limit, 12))
         result["module_dag"] = mod_dag
-        while len(canonical(result).encode()) > budget and mod_dag.get("top_symbols"):
-            mod_dag["top_symbols"].pop()
+        for trim_key in ("canonical_exemplars", "stateful_singletons", "applicable_norms",
+                         "architectural_hubs", "top_symbols"):
+            while len(canonical(result).encode()) > budget and mod_dag.get(trim_key):
+                mod_dag[trim_key].pop()
         while len(canonical(result).encode()) > budget and mod_dag.get("dependents", {}).get("direct"):
             mod_dag["dependents"]["direct"].pop()
     if scope is not None:
@@ -1380,10 +1382,10 @@ def shared_brief(store, workspace, goal="", subject=None, limit=6, *,
                  else graph.drilldown(scope, goal=goal, limit=min(limit, 8)))
         drill["scan"] = drill_info
         result["drilldown"] = drill
-        while len(canonical(result).encode()) > budget and drill["symbols"]:
-            drill["symbols"].pop()
-        while len(canonical(result).encode()) > budget and drill["interfaces"]:
-            drill["interfaces"].pop()
+        for trim_key in ("canonical_exemplars", "stateful_singletons", "applicable_norms",
+                         "architectural_hubs", "symbols", "interfaces"):
+            while len(canonical(result).encode()) > budget and drill.get(trim_key):
+                drill[trim_key].pop()
         if len(canonical(result).encode()) > budget:
             drill["companions"] = []
     if subject is not None and large_sql_mode and has_shared:

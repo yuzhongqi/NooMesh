@@ -14,6 +14,102 @@ _NO_CALL = frozenset("if for while when switch catch synchronized return throw s
                      "interface enum object fun assert else in is throws import package".split())
 _CONSTRUCTS = {"if": "branch", "when": "branch", "switch": "branch", "for": "loop", "while": "loop",
                "try": "try", "catch": "catch", "throw": "throw", "finally": "cleanup", "synchronized": "lock"}
+_MODIFIERS = frozenset(
+    "public private protected internal abstract open final sealed data value inner override suspend "
+    "inline operator infix tailrec external companion enum static synchronized native strictfp "
+    "default fun actual expect annotation const lateinit transient volatile".split()
+)
+_ARCH_ANNOTATIONS = frozenset((
+    "Singleton", "MainThread", "UiThread", "WorkerThread", "AnyThread", "Synchronized", "Volatile",
+    "GuardedBy", "Inject", "Module", "Binds", "Provides", "InstallIn", "EntryPoint", "HiltViewModel",
+    "ContributesBinding", "ContributesMultibinding", "IntoSet", "IntoMap", "Qualifier", "Named",
+    "Composable", "Immutable", "Stable", "Deprecated", "VisibleForTesting", "RestrictTo", "Keep",
+    "Serializable", "Reusable", "BindsInstance",
+))
+
+
+def _leading_annotations(words, pairs, types, pos):
+    """Collect architectural annotations immediately preceding a class/method declaration."""
+    found = []
+    j = pos - 1
+    steps = 0
+    while j >= 0 and steps < 64:
+        steps += 1
+        tok = words[j]
+        if tok in _MODIFIERS:
+            j -= 1
+            continue
+        if tok == ")" and j in pairs:
+            j = pairs[j] - 1
+            continue
+        if tok == ">" and j in types:
+            j = types[j] - 1
+            continue
+        if tok.isidentifier():
+            if j > 0 and words[j - 1] == "@":
+                if tok in _ARCH_ANNOTATIONS and tok not in found:
+                    found.append(tok)
+                j -= 2
+                continue
+            if j >= 3 and words[j - 1] == ":" and words[j - 2].isidentifier() and words[j - 3] == "@":
+                if tok in _ARCH_ANNOTATIONS and tok not in found:
+                    found.append(tok)
+                j -= 4
+                continue
+            # Java method return type precedes the method name; step over one simple return type
+            if j > 0 and (words[j - 1] in _MODIFIERS or words[j - 1] in (")", ">", "@")):
+                j -= 1
+                continue
+        break
+    return sorted(found)[:8]
+
+
+def _extract_di_types(words, pairs, types, method_pos, close_p, kotlin):
+    """Extract (first_param_type, return_type) for @Binds/@Provides DI binding methods."""
+    ret_type = None
+    if kotlin:
+        if words[close_p + 1] == ":" and words[close_p + 2].isidentifier():
+            parts = [words[close_p + 2]]
+            k = close_p + 3
+            while words[k] == "." and words[k + 1].isidentifier():
+                parts.append(words[k + 1])
+                k += 2
+            ret_type = ".".join(parts)
+    else:
+        cand = words[types.get(method_pos - 1, method_pos) - 1]
+        if cand.isidentifier() and cand not in _NO_CALL and cand != "void":
+            ret_type = cand
+
+    param_type = None
+    open_p = method_pos + 1
+    if kotlin:
+        k = open_p + 1
+        while k < close_p:
+            if words[k] == ":" and k + 1 < close_p and words[k + 1].isidentifier():
+                parts = [words[k + 1]]
+                m = k + 2
+                while m + 1 < close_p and words[m] == "." and words[m + 1].isidentifier():
+                    parts.append(words[m + 1])
+                    m += 2
+                param_type = ".".join(parts)
+                break
+            k += 1
+    else:
+        k = open_p + 1
+        while k < close_p:
+            if words[k] == "@":
+                k += 2
+                if k < close_p and words[k] == "(" and k in pairs:
+                    k = pairs[k] + 1
+                continue
+            if words[k] in _MODIFIERS:
+                k += 1
+                continue
+            if words[k].isidentifier() and words[k] not in _NO_CALL:
+                param_type = words[k]
+                break
+            k += 1
+    return param_type, ret_type
 
 
 def _lex(text, kotlin):
@@ -184,6 +280,7 @@ def parse(text, result, *, kotlin):
     scopes, owners, declared = [], [], set()
     bindings, definitions = {}, result["definitions"]
     raw_bases = []
+    raw_di = []
     stack = [(size, "", "", {})]
     synchronized_line = None
     for i in range(size):
@@ -212,6 +309,14 @@ def parse(text, result, *, kotlin):
                 result["imports"].append([name, lines[i]])
         elif (token in ("class", "object", "interface", "record", "enum") and after.isidentifier()
               and prev not in (".", "::") and not (kotlin and token == "enum") and owner == scope):
+            anns = _leading_annotations(words, pairs, types, i)
+            if kotlin:
+                # Recognize Kotlin primary constructor @Inject: `class Foo @Inject constructor(...)`
+                k = i + 2
+                if k in types:
+                    k = types[k] + 1
+                if words[k] == "@" and words[k + 1] == "Inject" and "Inject" not in anns:
+                    anns = sorted(anns + ["Inject"])[:8]
             owner = scope = (owner + "." + after).lstrip(".")
             declared.add(i+1)
             end = _header(words, lines, pairs, i+2, kotlin, False)
@@ -219,14 +324,20 @@ def parse(text, result, *, kotlin):
             for base_name, base_line in base_refs:
                 raw_bases.append((scope, base_name, base_line))
             stack.append((end, owner, scope, structure))
-            definitions.append([scope, lines[i], lines[end], {"class": True, "structure": structure}])
+            flags = {"class": True, "structure": structure}
+            if anns:
+                flags["annotations"] = anns
+            definitions.append([scope, lines[i], lines[end], flags])
         elif owner == scope and token.isidentifier() and token not in _NO_CALL and after == "(":
             close = pairs[i+1]
             method = (words[types.get(i-1, i)-1] == "fun" if kotlin else owner and prev not in _NO_CALL
                       and (prev.isidentifier() or prev in (">", "]")) and words[close+1] in ("{", "throws", ";"))
             if method:
                 declared.add(i)
+                decl_start = (types.get(i - 1, i) - 1) if kotlin else i
+                anns = _leading_annotations(words, pairs, types, decl_start)
                 end = _header(words, lines, pairs, close+1, kotlin, True)
+                enclosing_owner = owner
                 scope = (owner + "." + token).lstrip(".")
                 structure = {}
                 if synchronized_line is not None:
@@ -236,7 +347,16 @@ def parse(text, result, *, kotlin):
                     structure["suspend"] = lines[types.get(i-1, i)-2]
                 stack.append((end, owner, scope, structure))
                 entry = token in ("main", "onCreate")
-                definitions.append([scope, lines[i], lines[end], {"entry": entry, "structure": structure}])
+                flags = {"entry": entry, "structure": structure}
+                if anns:
+                    flags["annotations"] = anns
+                    if "Binds" in anns or "Provides" in anns:
+                        param_t, ret_t = _extract_di_types(words, pairs, types, i, close, kotlin)
+                        if "Binds" in anns and param_t and ret_t:
+                            raw_di.append((enclosing_owner, param_t, ret_t, "binds", lines[i]))
+                        elif "Provides" in anns and ret_t and enclosing_owner:
+                            raw_di.append((enclosing_owner, enclosing_owner, ret_t, "provides", lines[i]))
+                definitions.append([scope, lines[i], lines[end], flags])
                 result["entry"] |= entry
         elif scope and token in _CONSTRUCTS and (token != "when" or kotlin):
             structure.setdefault(_CONSTRUCTS[token], lines[i])
@@ -254,22 +374,30 @@ def parse(text, result, *, kotlin):
     def qualify(name):
         return (package + "." + name).lstrip(".")
 
-    for scope, raw_name, base_line in raw_bases:
+    def resolve_type(enclosing_scope, raw_name):
         first, dot, rest = raw_name.partition(".")
-        enclosing = scope.rpartition(".")[0]
+        enclosing = enclosing_scope.rpartition(".")[0]
         if raw_name in imports and imports[raw_name]:
-            resolved = imports[raw_name]
-        elif first in imports and imports[first]:
-            resolved = imports[first] + dot + rest
-        elif raw_name in members:
-            resolved = qualify(raw_name)
-        elif enclosing and (enclosing + "." + raw_name) in members:
-            resolved = qualify(enclosing + "." + raw_name)
-        elif dot and first[:1].islower():
-            resolved = raw_name
-        else:
-            resolved = qualify(raw_name)
-        result["bases"].append([scope, resolved, base_line])
+            return imports[raw_name]
+        if first in imports and imports[first]:
+            return imports[first] + dot + rest
+        if raw_name in members:
+            return qualify(raw_name)
+        if enclosing and (enclosing + "." + raw_name) in members:
+            return qualify(enclosing + "." + raw_name)
+        if dot and first[:1].islower():
+            return raw_name
+        return qualify(raw_name)
+
+    for scope, raw_name, base_line in raw_bases:
+        result["bases"].append([scope, resolve_type(scope, raw_name), base_line])
+
+    di_out = result.setdefault("di_bindings", [])
+    for enclosing_owner, src_raw, dst_raw, kind, di_line in raw_di:
+        src_res = qualify(enclosing_owner) if kind == "provides" else resolve_type(enclosing_owner, src_raw)
+        dst_res = resolve_type(enclosing_owner, dst_raw)
+        if src_res and dst_res and src_res != dst_res:
+            di_out.append([src_res, dst_res, kind, di_line])
 
     def target(i, owner, scope):
         name = words[i]

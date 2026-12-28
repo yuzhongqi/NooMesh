@@ -194,6 +194,21 @@ def materialize_graph(store: Store, workspace: str, *,
                 dest = unique_name(prefix + target)
             if src and dest:
                 add_edge(src, dest, "tests" if node_role == "test" else "calls", path, line)
+        for src_t, dst_t, di_kind, line in body.get("di_bindings", ()):
+            src = unique_name(src_t)
+            if not src:
+                s_short = src_t.rsplit(".", 1)[-1]
+                s_cands = short_types.get(s_short, ())
+                if len(s_cands) == 1:
+                    src = s_cands[0]
+            dest = unique_name(dst_t)
+            if not dest:
+                d_short = dst_t.rsplit(".", 1)[-1]
+                d_cands = short_types.get(d_short, ())
+                if len(d_cands) == 1:
+                    dest = d_cands[0]
+            if src and dest and src != dest:
+                add_edge(src, dest, di_kind, path, line)
 
     # Compute module file/symbol counts & typed DAG rows
     topo_mods: List[Dict[str, Any]] = list(topology.get("modules") or ())
@@ -234,6 +249,7 @@ def materialize_graph(store: Store, workspace: str, *,
         for (src, dest, kind), (src_path, lines) in edges.items()
     ]
     implements_count = sum(1 for (_, _, kind) in edges if kind == "implements")
+    di_count = sum(1 for (_, _, kind) in edges if kind in ("binds", "provides"))
 
     with store.transaction():
         store.db.execute("DELETE FROM repo_graph_nodes WHERE workspace=?", (workspace,))
@@ -267,6 +283,7 @@ def materialize_graph(store: Store, workspace: str, *,
         "symbols": len(nodes) - len(files),
         "edges": len(edge_rows),
         "implements_edges": implements_count,
+        "di_edges": di_count,
         "modules": len(mod_rows),
         "module_deps": len(dep_rows),
     }
@@ -526,6 +543,9 @@ def sync_repo(store: Store, workspace: str, *, scope: Optional[str] = None,
         }
         mat_stats["symbols"] = max(0, mat_stats["nodes"] - mat_stats["files"])
 
+    from .repo_norms import sync_repo_norms
+    norm_stats = sync_repo_norms(store, workspace, root=root, key=key)
+
     return {
         "schema": "llr.repo_sync.v1",
         "workspace": workspace,
@@ -540,6 +560,8 @@ def sync_repo(store: Store, workspace: str, *, scope: Optional[str] = None,
         "excluded": excluded_new,
         "partial": bool(budget_hit or unavailable),
         "materialized": bool(materialize),
+        "norms": norm_stats["norms"],
+        "norm_clauses": norm_stats["clauses"],
         "elapsed_seconds": round(time.monotonic() - t0, 3),
         **mat_stats,
     }
@@ -674,6 +696,9 @@ def query_module_dag(store: Store, workspace: str, module_or_path: Optional[str]
              "callers": r["callers"], "implementations": r["impls"]}
             for r in sym_rows
         ]
+        from .repo_norms import query_applicable_norms
+        seams = query_seams_and_exemplars(store, workspace, mpath, goal=goal, limit=min(limit, 6))
+        norms = query_applicable_norms(store, workspace, [mpath], goal=goal, limit=6, clauses_per_doc=3)
         return {
             "schema": "llr.module_dag.v1",
             "workspace": workspace,
@@ -693,6 +718,10 @@ def query_module_dag(store: Store, workspace: str, module_or_path: Optional[str]
                 "direct": direct_dependents[:limit],
             },
             "top_symbols": top_symbols,
+            "applicable_norms": norms,
+            "architectural_hubs": seams["architectural_hubs"],
+            "stateful_singletons": seams["stateful_singletons"],
+            "canonical_exemplars": seams["canonical_exemplars"],
         }
 
     layer_counts = Counter(r["layer"] for r in mod_rows)
@@ -941,6 +970,10 @@ def query_scope_sql(store: Store, workspace: str, scope: str, *,
         if r["path"] == clean or r["path"].startswith(clean + "/") or clean.startswith(r["path"] + "/")
     ][:8]
 
+    from .repo_norms import query_applicable_norms
+    seams = query_seams_and_exemplars(store, workspace, clean, goal=goal, limit=min(limit, 6))
+    norms = query_applicable_norms(store, workspace, [clean], goal=goal, limit=6, clauses_per_doc=3)
+
     return {
         "scope": clean,
         "files_indexed": len(in_scope_files),
@@ -948,7 +981,189 @@ def query_scope_sql(store: Store, workspace: str, scope: str, *,
         "symbols": symbols,
         "interfaces": interfaces,
         "companions": companions,
+        "applicable_norms": norms,
+        "architectural_hubs": seams["architectural_hubs"],
+        "stateful_singletons": seams["stateful_singletons"],
+        "canonical_exemplars": seams["canonical_exemplars"],
     }
+
+
+def query_seams_and_exemplars(store: Store, workspace: str, scope_prefix: str, *,
+                              goal: str = "", limit: int = 6) -> Dict[str, Any]:
+    """Compute Architectural Hubs (seams/DI), stateful/threading contracts, and Canonical Exemplars in scope."""
+    clean = scope_prefix.strip().strip("/").replace("\\", "/")
+    like_pat = clean + "/%"
+    rows = store.db.execute(
+        "SELECT id, path, name, short_name, line, flags FROM repo_graph_nodes "
+        "WHERE workspace=? AND role='source' AND kind='symbol' AND (path=? OR path LIKE ?)",
+        (workspace, clean, like_pat),
+    ).fetchall()
+    if not rows:
+        return {"architectural_hubs": [], "stateful_singletons": [], "canonical_exemplars": []}
+
+    parsed_nodes = []
+    node_ids = []
+    stateful_singletons = []
+    for r in rows:
+        flags = json.loads(r["flags"]) if r["flags"] else {}
+        anns = list(flags.get("annotations") or ())
+        struct = flags.get("structure") or {}
+        rec = {
+            "id": r["id"], "path": r["path"], "name": r["name"],
+            "short_name": r["short_name"], "line": r["line"],
+            "is_class": bool(flags.get("class") or flags.get("declaration") in ("class", "interface", "struct", "enum")),
+            "annotations": anns, "has_lock": "lock" in struct,
+        }
+        parsed_nodes.append(rec)
+        node_ids.append(r["id"])
+        markers = [a for a in anns if a in ("Singleton", "MainThread", "UiThread", "WorkerThread", "GuardedBy")]
+        if rec["has_lock"]:
+            markers.append("synchronized")
+        if markers and len(stateful_singletons) < 12:
+            stateful_singletons.append({
+                "name": rec["name"], "path": rec["path"], "line": rec["line"], "markers": markers,
+            })
+
+    # Aggregate incoming calls, implements, and DI bindings for symbols in scope
+    in_calls: Counter = Counter()
+    in_impls: Counter = Counter()
+    in_di: Counter = Counter()
+    out_impls_by_path: Dict[str, Set[str]] = defaultdict(set)
+    out_calls_by_path: Counter = Counter()
+    di_targets_by_src: Dict[str, List[str]] = defaultdict(list)
+
+    for start in range(0, len(node_ids), 400):
+        chunk = node_ids[start:start + 400]
+        ph = ",".join("?" for _ in chunk)
+        for er in store.db.execute(
+            f"SELECT target, kind, count(*) AS c FROM repo_graph_edges "
+            f"WHERE workspace=? AND target IN ({ph}) AND kind IN ('calls','implements','binds','provides') "
+            f"GROUP BY target, kind",
+            (workspace, *chunk),
+        ):
+            if er["kind"] == "calls":
+                in_calls[er["target"]] = er["c"]
+            elif er["kind"] == "implements":
+                in_impls[er["target"]] = er["c"]
+            else:
+                in_di[er["target"]] += er["c"]
+        for er in store.db.execute(
+            f"SELECT e.source, e.kind, s.path AS src_path, t.short_name AS tgt_short "
+            f"FROM repo_graph_edges e "
+            f"JOIN repo_graph_nodes s ON s.workspace=e.workspace AND s.id=e.source "
+            f"JOIN repo_graph_nodes t ON t.workspace=e.workspace AND t.id=e.target "
+            f"WHERE e.workspace=? AND e.source IN ({ph}) AND e.kind IN ('implements','calls','binds','provides')",
+            (workspace, *chunk),
+        ):
+            if er["kind"] == "implements":
+                out_impls_by_path[er["src_path"]].add(er["tgt_short"])
+            elif er["kind"] == "calls":
+                out_calls_by_path[er["src_path"]] += 1
+            else:
+                if len(di_targets_by_src[er["source"]]) < 6:
+                    di_targets_by_src[er["source"]].append(f"{er['kind']}:{er['tgt_short']}")
+
+    target = goal_terms(goal)
+    # 1. Architectural Hubs (interfaces, DI modules, singletons, high-fan-in coordinators)
+    hub_scored = []
+    for rec in parsed_nodes:
+        nid = rec["id"]
+        anns = set(rec["annotations"])
+        di_cnt = in_di[nid] + len(di_targets_by_src.get(nid, ()))
+        is_hub = (in_impls[nid] >= 1 or di_cnt >= 1 or "Module" in anns or "Singleton" in anns or in_calls[nid] >= 3)
+        if not is_hub:
+            continue
+        goal_hit = len(target & terms(rec["name"] + " " + rec["path"])) if target else 0
+        score = (
+            in_impls[nid] * 4.5 + di_cnt * 3.5 + min(in_calls[nid], 15) * 1.5
+            + (4.0 if "Module" in anns else 0.0)
+            + (3.0 if "Singleton" in anns else 0.0)
+            + (2.0 if rec["is_class"] else 0.0)
+            + goal_hit * 5.0
+        )
+        hub_scored.append((score, rec, di_cnt))
+    hub_scored.sort(key=lambda item: (-item[0], item[1]["path"], item[1]["line"]))
+    architectural_hubs = []
+    seen_hub_names: Set[str] = set()
+    for _, rec, di_cnt in hub_scored:
+        if rec["name"] in seen_hub_names:
+            continue
+        seen_hub_names.add(rec["name"])
+        entry = {
+            "name": rec["name"], "path": rec["path"], "line": rec["line"],
+            "implementations": in_impls[rec["id"]],
+            "callers": in_calls[rec["id"]],
+            "di_bindings": di_cnt,
+        }
+        if rec["annotations"]:
+            entry["annotations"] = rec["annotations"]
+        if di_targets_by_src.get(rec["id"]):
+            entry["di_targets"] = di_targets_by_src[rec["id"]][:4]
+        architectural_hubs.append(entry)
+        if len(architectural_hubs) >= limit:
+            break
+
+    # 2. Canonical Exemplars (source files implementing the module's seams with strong connectivity)
+    by_path_classes: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for rec in parsed_nodes:
+        if rec["is_class"]:
+            by_path_classes[rec["path"]].append(rec)
+    exemplar_scored = []
+    for p, classes in by_path_classes.items():
+        impls_here = sorted(out_impls_by_path.get(p, ()))
+        calls_here = out_calls_by_path[p]
+        anns_here = sorted({a for c in classes for a in c["annotations"]})
+        if not impls_here and calls_here < 2 and "Inject" not in anns_here:
+            continue
+        goal_hit = len(target & terms(p + " " + " ".join(c["short_name"] for c in classes))) if target else 0
+        sc = (
+            len(impls_here) * 4.0 + min(calls_here, 10) * 1.0
+            + (3.0 if "Inject" in anns_here else 0.0)
+            + (2.0 if "Module" in anns_here else 0.0)
+            + goal_hit * 5.0
+        )
+        exemplar_scored.append((sc, p, impls_here, anns_here, classes[0]["short_name"]))
+    exemplar_scored.sort(key=lambda item: (-item[0], item[1]))
+    canonical_exemplars = [
+        {
+            "path": p, "primary_symbol": primary,
+            "implements": impls_here[:4],
+            "annotations": anns_here[:4],
+        }
+        for _, p, impls_here, anns_here, primary in exemplar_scored[:min(limit, 4)]
+    ]
+
+    return {
+        "architectural_hubs": architectural_hubs,
+        "stateful_singletons": stateful_singletons[:8],
+        "canonical_exemplars": canonical_exemplars,
+    }
+
+
+def detect_stateful_contracts(store: Store, workspace: str,
+                              changed_files: Sequence[str]) -> List[Dict[str, Any]]:
+    """Identify @Singleton / @MainThread / lock-guarded declarations inside changed files."""
+    clean = [p.strip().strip("/").replace("\\", "/") for p in changed_files if isinstance(p, str) and p.strip()]
+    if not clean:
+        return []
+    found = []
+    for start in range(0, len(clean), 200):
+        chunk = clean[start:start + 200]
+        ph = ",".join("?" for _ in chunk)
+        for r in store.db.execute(
+            f"SELECT path, name, line, flags FROM repo_graph_nodes "
+            f"WHERE workspace=? AND kind='symbol' AND role='source' AND path IN ({ph})",
+            (workspace, *chunk),
+        ):
+            flags = json.loads(r["flags"]) if r["flags"] else {}
+            anns = set(flags.get("annotations") or ())
+            struct = flags.get("structure") or {}
+            markers = sorted(anns & {"Singleton", "MainThread", "UiThread", "WorkerThread", "GuardedBy"})
+            if "lock" in struct:
+                markers.append("synchronized")
+            if markers:
+                found.append({"path": r["path"], "name": r["name"], "line": r["line"], "markers": markers})
+    return found[:8]
 
 
 def query_symbol_sql(store: Store, workspace: str, subject: str) -> Optional[Dict[str, Any]]:
