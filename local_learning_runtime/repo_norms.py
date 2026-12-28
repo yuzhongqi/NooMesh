@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .core import RuntimeErrorBase, Store, canonical, digest, now
+from .discovery import _git_toplevel
 from .learning import load_policy, privacy_key
 from .privacy import redact_text
 from .ranking import cooccurrence_score, extract_intent_facets, term_doc_stats
@@ -23,6 +24,7 @@ from .repo_index import IGNORED, MAX_FILE, PRIVATE, checked_path, goal_terms, pe
 
 MAX_NORM_CLAUSES = 24
 MAX_NORM_BYTES = 256 * 1024
+REPO_ROOT_PREFIX = "@repo_root/"
 
 _EXACT_NORM_NAMES = {
     "agents.md": "agents",
@@ -38,7 +40,7 @@ _NORM_PATH_HINTS = re.compile(
 )
 _NORMATIVE_RE = re.compile(
     r"(?i)(?:\b(?:must(?:\s+not)?|never|do\s+not|don't|always|forbidden|prohibited|avoid|"
-    r"required|mandatory|enforce|invariant|prefer|only\s+when|should\s+not|cannot)\b"
+    r"required|mandatory|enforce|invariant|prefer|only\s+when|should\s+not|cannot|verify|ensure|trace)\b"
     r"|禁止|严禁|必须|不得|不要|切勿|务必|不可|只能|统一)"
 )
 
@@ -46,10 +48,14 @@ _NORMATIVE_RE = re.compile(
 def is_norm_doc_path(rel_path: str) -> Optional[str]:
     """Return a norm document kind if `rel_path` is a declarative architecture/convention doc."""
     norm = rel_path.strip().strip("/").replace("\\", "/")
+    if norm.startswith(REPO_ROOT_PREFIX):
+        norm = norm[len(REPO_ROOT_PREFIX):]
     if not norm or not norm.lower().endswith(".md"):
         return None
     low = norm.lower()
     name = low.rsplit("/", 1)[-1]
+    if name.endswith(".guidelines.md") or "/.github/guidelines/" in ("/" + low):
+        return "guidelines"
     if name.endswith(".instructions.md"):
         return "instructions"
     if name in _EXACT_NORM_NAMES:
@@ -61,29 +67,100 @@ def is_norm_doc_path(rel_path: str) -> Optional[str]:
     return None
 
 
-def _parse_frontmatter(text: str) -> Tuple[Dict[str, str], str, int]:
-    """Parse simple YAML frontmatter (`description`, `applyTo`) without external deps."""
+def _parse_frontmatter(text: str) -> Tuple[Dict[str, Any], str, int]:
+    """Parse simple YAML frontmatter (`description`, `applyTo` scalar or list) without external deps."""
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         return {}, text, 0
-    meta: Dict[str, str] = {}
+    meta: Dict[str, Any] = {}
     end_idx = None
-    for i in range(1, min(len(lines), 40)):
-        if lines[i].strip() == "---":
+    active_list_key: Optional[str] = None
+    active_scalar_key: Optional[str] = None
+    for i in range(1, min(len(lines), 400)):
+        raw_line = lines[i]
+        stripped = raw_line.strip()
+        if stripped == "---":
             end_idx = i
             break
-        m = re.match(r"^\s*([A-Za-z0-9_-]+)\s*:\s*(.+?)\s*$", lines[i])
+        if not stripped or stripped.startswith("#"):
+            continue
+        if active_list_key and re.match(r"^\s*-\s+(.+)$", raw_line):
+            item = re.match(r"^\s*-\s+(.+)$", raw_line).group(1).strip().strip('"').strip("'")
+            if item:
+                meta[active_list_key].append(item)
+            continue
+        m = re.match(r"^\s*([A-Za-z0-9_-]+)\s*:\s*(.*)$", raw_line)
         if m:
+            active_list_key = None
+            active_scalar_key = None
             k = m.group(1).strip().lower()
-            v = m.group(2).strip().strip('"').strip("'")
-            meta[k] = v
+            v = m.group(2).strip()
+            if not v:
+                meta[k] = []
+                active_list_key = k
+            elif v.startswith("[") and v.endswith("]"):
+                meta[k] = [x.strip().strip('"').strip("'") for x in v[1:-1].split(",") if x.strip()]
+            else:
+                meta[k] = v.strip('"').strip("'")
+                active_scalar_key = k
+        elif active_scalar_key and raw_line.startswith((" ", "\t")):
+            meta[active_scalar_key] = (str(meta[active_scalar_key]) + " " + stripped).strip()
     if end_idx is None:
         return {}, text, 0
     body = "\n".join(lines[end_idx + 1:])
     return meta, body, end_idx + 1
 
 
-def extract_norm_document(rel_path: str, text: str, key: bytes) -> Optional[Dict[str, Any]]:
+def _incompatible_platform(doc_path: str, title: str, platform: Optional[str]) -> bool:
+    if platform not in ("android", "ios"):
+        return False
+    blob = (doc_path + " " + title).lower()
+    if platform == "android":
+        has_ios = bool(re.search(r"(?:^|[^a-z])(?:ios|swiftui|swift|uikit|xcode|xcuitest)(?:[^a-z]|$)", blob))
+        has_android = bool(re.search(r"(?:^|[^a-z])(?:android|kotlin|gradle|compose|jvm)(?:[^a-z]|$)", blob))
+        return has_ios and not has_android
+    has_android = bool(re.search(r"(?:^|[^a-z])(?:android|kotlin|gradle|compose)(?:[^a-z]|$)", blob))
+    has_ios = bool(re.search(r"(?:^|[^a-z])(?:ios|swiftui|swift|uikit)(?:[^a-z]|$)", blob))
+    return has_android and not has_ios
+
+
+def _project_monorepo_patterns(patterns: Sequence[str], ws_rel_prefix: str, *,
+                               doc_path: str = "", title: str = "",
+                               platform: Optional[str] = None) -> Optional[List[str]]:
+    """Project monorepo-root `applyTo` patterns into workspace-relative patterns, dropping unrelated subprojects."""
+    if _incompatible_platform(doc_path, title, platform):
+        return None
+    ws_pref = ws_rel_prefix.strip().strip("/").replace("\\", "/")
+    if not ws_pref:
+        return list(patterns)
+    projected: List[str] = []
+    seen: Set[str] = set()
+    for raw in patterns:
+        pat = raw.strip().strip("/").replace("\\", "/")
+        if not pat:
+            continue
+        rel_pat: Optional[str] = None
+        if pat in ("**", "**/*", "*"):
+            rel_pat = "**"
+        elif pat == ws_pref:
+            rel_pat = "**"
+        elif pat.startswith(ws_pref + "/"):
+            rel_pat = pat[len(ws_pref) + 1:]
+        elif pat.endswith("/**"):
+            base = pat[:-3].strip("/")
+            if base and (ws_pref == base or ws_pref.startswith(base + "/")):
+                rel_pat = "**"
+        elif "**/" in pat and pat.startswith("**/"):
+            rel_pat = pat
+        if rel_pat and rel_pat not in seen:
+            seen.add(rel_pat)
+            projected.append(rel_pat)
+    return projected if projected else None
+
+
+def extract_norm_document(rel_path: str, text: str, key: bytes, *,
+                          repo_rel_prefix: str = "",
+                          platform: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Extract scope metadata and sanitized normative clauses from a Markdown architecture doc."""
     doc_kind = is_norm_doc_path(rel_path)
     if not doc_kind:
@@ -91,15 +168,38 @@ def extract_norm_document(rel_path: str, text: str, key: bytes) -> Optional[Dict
     norm_path = rel_path.strip().strip("/").replace("\\", "/")
     meta, body, line_offset = _parse_frontmatter(text)
 
+    title = str(meta.get("description") or "").strip()[:160]
+    raw_apply = meta.get("applyto")
+    apply_list: List[str] = []
+    if isinstance(raw_apply, list):
+        apply_list = [str(x).strip() for x in raw_apply if str(x).strip()]
+    elif isinstance(raw_apply, str) and raw_apply.strip():
+        apply_list = [x.strip() for x in raw_apply.split(",") if x.strip()]
+
+    if repo_rel_prefix:
+        if apply_list:
+            projected = _project_monorepo_patterns(
+                apply_list, repo_rel_prefix, doc_path=norm_path, title=title, platform=platform,
+            )
+            if not projected:
+                return None
+            apply_list = projected
+        else:
+            # At monorepo root, only root copilot-instructions.md applies globally without applyTo;
+            # specialized guidelines/instructions without applyTo are skipped to avoid cross-stack noise.
+            if not norm_path.lower().endswith("copilot-instructions.md"):
+                return None
+            if _incompatible_platform(norm_path, title, platform):
+                return None
+
     # Determine scope_kind & scope_pattern
-    apply_to = meta.get("applyto", "").strip()
     parent_dir = Path(norm_path).parent.as_posix()
-    if apply_to:
-        if apply_to in ("**", "**/*", "*"):
+    if apply_list:
+        if apply_list == ["**"] or all(p in ("**", "**/*", "*") for p in apply_list):
             scope_kind, scope_pattern = "workspace", "**"
         else:
-            scope_kind, scope_pattern = "glob", apply_to
-    elif norm_path.lower().startswith(".github/"):
+            scope_kind, scope_pattern = "glob", ", ".join(apply_list[:64])
+    elif norm_path.lower().startswith((".github/", REPO_ROOT_PREFIX)):
         scope_kind, scope_pattern = "workspace", "**"
     elif parent_dir in ("", "."):
         scope_kind, scope_pattern = "workspace", "**"
@@ -111,8 +211,8 @@ def extract_norm_document(rel_path: str, text: str, key: bytes) -> Optional[Dict
     else:
         scope_kind, scope_pattern = "dir", parent_dir
 
-    title = meta.get("description", "").strip()[:160]
     section = ""
+    section_has_clause = False
     fence = None
     clauses: List[Dict[str, Any]] = []
     seen_texts: Set[str] = set()
@@ -128,7 +228,7 @@ def extract_norm_document(rel_path: str, text: str, key: bytes) -> Optional[Dict
         if marker:
             fence = marker.group(0)
             continue
-        if not stripped or PRIVATE.search(stripped):
+        if not stripped or stripped == "---" or PRIVATE.search(stripped):
             continue
         h_match = re.match(r"^(#{1,4})\s+(.+?)\s*$", stripped)
         if h_match:
@@ -136,10 +236,13 @@ def extract_norm_document(rel_path: str, text: str, key: bytes) -> Optional[Dict
             if not title and len(h_match.group(1)) == 1:
                 title = heading
             section = heading
+            section_has_clause = False
             continue
-        # Extract concise normative bullets, numbered directives, or bold rules
+        # Extract concise normative bullets, numbered directives, bold rules, or guideline section paragraphs
         is_item = bool(re.match(r"^(?:[-*+]|\d+[.)]|>)\s+", stripped) or stripped.startswith("**"))
-        if not is_item:
+        is_guideline_prose = (doc_kind == "guidelines" and bool(section) and not section_has_clause
+                              and not stripped.lower().startswith("category:"))
+        if not (is_item or is_guideline_prose):
             continue
         cleaned = re.sub(r"^(?:[-*+]|\d+[.)]|>)\s+", "", stripped).strip()
         if len(cleaned) < 18 or not _NORMATIVE_RE.search(cleaned):
@@ -149,6 +252,7 @@ def extract_norm_document(rel_path: str, text: str, key: bytes) -> Optional[Dict
         if dedup_key in seen_texts:
             continue
         seen_texts.add(dedup_key)
+        section_has_clause = True
         clauses.append({
             "section": section[:100],
             "line": lineno,
@@ -248,8 +352,10 @@ def _walk_norm_docs(root: Path) -> List[str]:
                     low = rel_str.lower()
                     if entry.is_dir(follow_symlinks=False):
                         if name.startswith("."):
-                            # Only descend into .github and .github/instructions
-                            if low == ".github" or low == ".github/instructions" or low.startswith(".github/instructions/"):
+                            # Only descend into .github and .github/(instructions|guidelines)
+                            if (low == ".github"
+                                    or low in (".github/instructions", ".github/guidelines")
+                                    or low.startswith((".github/instructions/", ".github/guidelines/"))):
                                 subdirs.append(rel_str)
                             continue
                         if permitted(Path(rel_str)):
@@ -264,11 +370,53 @@ def _walk_norm_docs(root: Path) -> List[str]:
     return found
 
 
+def _walk_monorepo_root_norms(toplevel: Path) -> List[str]:
+    """Safely discover declarative .github/(guidelines|instructions)/*.md at the Git monorepo root."""
+    gh = toplevel / ".github"
+    if not gh.is_dir() or gh.is_symlink():
+        return []
+    found: List[str] = []
+    for root_doc in ("copilot-instructions.md", "CONTRIBUTING.md"):
+        cand = gh / root_doc
+        if cand.is_file() and not cand.is_symlink():
+            rel = f".github/{root_doc}"
+            if permitted(Path(rel)):
+                found.append(rel)
+    for sub in ("guidelines", "instructions"):
+        sub_dir = gh / sub
+        if not sub_dir.is_dir() or sub_dir.is_symlink():
+            continue
+        queue: deque = deque([f".github/{sub}"])
+        visited = 0
+        while queue and visited < 2000:
+            rel_dir = queue.popleft()
+            folder = toplevel / rel_dir
+            try:
+                if folder.resolve() != folder:
+                    continue
+                with os.scandir(folder) as listing:
+                    for entry in sorted(listing, key=lambda e: e.name):
+                        visited += 1
+                        if entry.is_symlink() or PRIVATE.search(entry.name) or entry.name.startswith("."):
+                            continue
+                        rel_str = f"{rel_dir}/{entry.name}"
+                        if entry.is_dir(follow_symlinks=False):
+                            queue.append(rel_str)
+                        elif entry.is_file(follow_symlinks=False) and entry.name.lower().endswith(".md"):
+                            if permitted(Path(rel_str)):
+                                found.append(rel_str)
+            except (OSError, RuntimeError):
+                continue
+    return found
+
+
 def sync_repo_norms(store: Store, workspace: str, *, root: Optional[Path] = None,
                     key: Optional[bytes] = None) -> Dict[str, int]:
-    """Discover and persist declarative architecture norm documents into `repo_norms`."""
+    """Discover and persist declarative architecture norm documents (workspace + monorepo root) into `repo_norms`."""
     load_policy(store, workspace)
-    ws_root = (root or Path(store.workspace(workspace)["root"])).resolve()
+    ws_row = store.workspace(workspace)
+    ws_root = (root or Path(ws_row["root"])).resolve()
+    platform = ws_row["platform"] if "platform" in ws_row.keys() else None
     if not ws_root.is_dir():
         return {"norms": 0, "clauses": 0, "updated": 0, "removed": 0}
     key = key or privacy_key(store)
@@ -278,10 +426,9 @@ def sync_repo_norms(store: Store, workspace: str, *, root: Optional[Path] = None
         for r in store.db.execute("SELECT path, sha256 FROM repo_norms WHERE workspace=?", (workspace,))
     }
     discovered = _walk_norm_docs(ws_root)
-    discovered_set = set(discovered)
     saved_at = now()
     upserts = []
-    kept_paths = set()
+    kept_paths: Set[str] = set()
 
     for rel in discovered:
         try:
@@ -299,7 +446,7 @@ def sync_repo_norms(store: Store, workspace: str, *, root: Optional[Path] = None
             text = data.decode("utf-8-sig")
         except UnicodeError:
             continue
-        doc = extract_norm_document(rel, text, key)
+        doc = extract_norm_document(rel, text, key, platform=platform)
         if doc is None:
             continue
         kept_paths.add(rel)
@@ -308,7 +455,42 @@ def sync_repo_norms(store: Store, workspace: str, *, root: Optional[Path] = None
             doc["title"], canonical(doc["clauses"]), sha, saved_at,
         ))
 
-    to_delete = [p for p in existing if p not in kept_paths or p not in discovered_set]
+    # Upward inheritance: if workspace is a subdirectory inside a Git monorepo, inherit matching
+    # `.github/guidelines/**` and `.github/instructions/**` from the Git root projected into this workspace.
+    toplevel = _git_toplevel(ws_root)
+    if toplevel is not None:
+        toplevel = toplevel.resolve()
+        if toplevel != ws_root and ws_root.is_relative_to(toplevel):
+            ws_rel_prefix = ws_root.relative_to(toplevel).as_posix()
+            for root_rel in _walk_monorepo_root_norms(toplevel):
+                stored_path = REPO_ROOT_PREFIX + root_rel
+                try:
+                    full = checked_path(toplevel, root_rel)
+                    if full.stat().st_size > MAX_NORM_BYTES:
+                        continue
+                    data, _ = read_file(toplevel, root_rel, MAX_NORM_BYTES)
+                except (OSError, RuntimeErrorBase, RuntimeError):
+                    continue
+                sha = digest(data)
+                if existing.get(stored_path) == sha:
+                    kept_paths.add(stored_path)
+                    continue
+                try:
+                    text = data.decode("utf-8-sig")
+                except UnicodeError:
+                    continue
+                doc = extract_norm_document(
+                    stored_path, text, key, repo_rel_prefix=ws_rel_prefix, platform=platform,
+                )
+                if doc is None:
+                    continue
+                kept_paths.add(stored_path)
+                upserts.append((
+                    workspace, doc["path"], doc["doc_kind"], doc["scope_kind"], doc["scope_pattern"],
+                    doc["title"], canonical(doc["clauses"]), sha, saved_at,
+                ))
+
+    to_delete = [p for p in existing if p not in kept_paths]
     if upserts or to_delete:
         with store.transaction():
             if to_delete:
@@ -377,7 +559,8 @@ def query_applicable_norms(store: Store, workspace: str, target_paths: Sequence[
         scored_clauses.sort(key=lambda pair: (-pair[0], pair[1]))
         top_clauses = [c for _, _, c in scored_clauses[:clauses_per_doc]]
         best_clause_score = scored_clauses[0][0] if scored_clauses else 0.0
-        kind_bonus = {"instructions": 2.5, "agents": 2.0, "design": 2.0, "architecture": 2.0, "review_guide": 1.5}.get(rec["doc_kind"], 0.5)
+        kind_bonus = {"guidelines": 3.0, "instructions": 2.5, "agents": 2.0, "design": 2.0,
+                      "architecture": 2.0, "review_guide": 1.5}.get(rec["doc_kind"], 0.5)
         total_score = spec * 6.0 + kind_bonus + doc_lex + best_clause_score
         ranked.append((total_score, spec, rec, top_clauses))
 

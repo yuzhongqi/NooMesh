@@ -108,7 +108,7 @@ def _allowed_github_norm(parts):
         return True
     if low[1] in ("copilot-instructions.md", "contributing.md") and len(low) == 2:
         return True
-    if low[1] == "instructions":
+    if low[1] in ("instructions", "guidelines"):
         if len(low) == 2:
             return True
         return all(not seg.startswith(".") for seg in low[2:]) and (low[-1].endswith(".md") or "." not in low[-1])

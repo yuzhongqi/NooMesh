@@ -858,13 +858,14 @@ def audit_change_readiness(store: Store, workspace: str, changed_files: Sequence
         if len(review_signals) >= 4:
             break
 
-    from .repo_full_graph import audit_module_boundaries, detect_stateful_contracts
+    from .repo_full_graph import audit_module_boundaries, detect_stateful_contracts, find_cross_module_callees
     from .repo_norms import query_applicable_norms
     module_boundaries = audit_module_boundaries(store, workspace, clean_files)
     applicable_norms = query_applicable_norms(
         store, workspace, clean_files, diff_text=diff_text, limit=5, clauses_per_doc=3,
     )
     stateful_contracts = detect_stateful_contracts(store, workspace, clean_files)
+    cross_module_callees = find_cross_module_callees(store, workspace, clean_files, limit=4)
 
     return {
         "schema": "llr.change_readiness.v1",
@@ -877,6 +878,7 @@ def audit_change_readiness(store: Store, workspace: str, changed_files: Sequence
         "module_boundaries": module_boundaries,
         "applicable_norms": applicable_norms,
         "stateful_contracts": stateful_contracts,
+        "cross_module_callees": cross_module_callees,
         "total_alerts": len(missing_companions) + len(matched_memos) + len(review_signals),
         "model_calls": 0,
     }
@@ -1030,6 +1032,13 @@ def evaluate_diff_replay(store: Store, workspace: str, cases: Sequence[Dict[str,
 
 _UI_SURFACE_RE = re.compile(r"(?i)(?:banner|dialog|modal|sheet|card|snackbar|picker|button|screen|view|component)")
 _ASYNC_DEFAULT_RE = re.compile(r"(?i)\b(?:flowOf|MutableStateFlow|StateFlow|Flow<|Observable|BehaviorSubject|default\s*=)")
+_ASYNC_CANCEL_RE = re.compile(
+    r"\b(?:flowOn|withContext|Dispatchers\.|limitedParallelism|Mutex|synchronized|CompletableDeferred|"
+    r"CancellationException|SupervisorJob)\b"
+)
+_FRAME_ISOLATION_RE = re.compile(
+    r"(?i)\b(?:onText|onMessage|responseId|decode|codec|parseFrame|parseResponse|deserialize|malformed)\b"
+)
 _VAGUE_PROOF_RE = re.compile(r"(?i)^(?:ok|okay|done|fixed|checked|verified|looks?\s+good|lgtm|pass(?:ed)?|yes|n/?a)\.?!?$", re.I)
 
 
@@ -1178,8 +1187,24 @@ def build_review_checklist(
             ref_id="inv-stateful-contract",
         )
 
+    # 2d. Direct cross-module callees (capped at 1 summary item so downstream blocking/locking contracts are read!)
+    callees = readiness.get("cross_module_callees") or ()
+    if callees:
+        refs = ", ".join(
+            f"{c['target_symbol'].split('.')[-1]} ({c['target_path']}:{c['target_line']} in {c['target_module']})"
+            for c in callees[:3]
+        )
+        add_item(
+            "CROSS_MODULE_CALLEE", "HIGH",
+            f"Verify downstream cross-module callee contracts ({len(callees)} target(s))",
+            (f"Changed files directly invoke cross-module callees: {refs}. Read the actual callee "
+             f"implementation to verify blocking I/O, locking, cancellation, and thread-safety assumptions."),
+            target_paths=[c["target_path"] for c in callees[:4]],
+            ref_id="inv-cross-module-callee",
+        )
+
     # 3. Federated Verified Memos (capped so historical signals and diff invariants are never starved)
-    memo_cap = max(2, min(5, max_items // 2))
+    memo_cap = max(2, min(4, max_items // 3 + 1))
     covered_facets: Set[str] = set()
     for memo in readiness["matched_memos"][:memo_cap]:
         covered_facets.update(memo.get("facets") or ())
@@ -1218,6 +1243,25 @@ def build_review_checklist(
             ("Verify default reactive/async parameters (e.g. Flow/StateFlow defaults) match initial synchronous state "
              "before collectors run, and parallel render/fallback branches behave consistently when a capability is absent."),
             ref_id="inv-async-default-branch-parity",
+        )
+    if diff_text and _ASYNC_CANCEL_RE.search(diff_text):
+        add_item(
+            "DIFF_INVARIANT", "HIGH",
+            "Async cancellation, late-return cleanup & retry atomicity",
+            ("Verify that (1) stop/cancellation immediately wakes blocked callers/waiters, (2) a late-returning "
+             "blocking native/IO call started before cancel still executes owned cleanup without stopping a newer "
+             "retry, (3) failure/telemetry reporting cannot race with an already-abandoned attempt, and (4) unit "
+             "tests do not deadlock single-threaded runBlocking dispatchers with blocking latches."),
+            ref_id="inv-async-cancel-and-cleanup",
+        )
+    if diff_text and _FRAME_ISOLATION_RE.search(diff_text):
+        add_item(
+            "DIFF_INVARIANT", "HIGH",
+            "Bidirectional malformed-frame / error isolation",
+            ("Verify BOTH directions of fault isolation: (a) a malformed/oversized background/optional frame must "
+             "not disconnect or abort unrelated concurrent requests, AND (b) an unroutable malformed frame while "
+             "foreground requests are active must not be silently swallowed and stall callers until timeout."),
+            ref_id="inv-bidirectional-error-isolation",
         )
 
     checklist_id = digest(canonical([workspace, clean_files, [it["title"] for it in items]]).encode())[:16]

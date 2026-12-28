@@ -1183,6 +1183,56 @@ def detect_stateful_contracts(store: Store, workspace: str,
     return found[:8]
 
 
+def find_cross_module_callees(store: Store, workspace: str, changed_files: Sequence[str], *,
+                              limit: int = 4) -> List[Dict[str, Any]]:
+    """Find direct cross-module callees/implementations invoked by changed source files."""
+    clean = [p.strip().strip("/").replace("\\", "/") for p in changed_files if isinstance(p, str) and p.strip()]
+    if not clean:
+        return []
+    mod_rows = store.db.execute(
+        "SELECT name, path FROM repo_modules WHERE workspace=?", (workspace,),
+    ).fetchall()
+    if not mod_rows:
+        return []
+    owner_of = _module_owner_fn([dict(r) for r in mod_rows])
+    results: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, str]] = set()
+    for p in clean:
+        src_mod = owner_of(p)
+        if not src_mod:
+            continue
+        rows = store.db.execute(
+            """SELECT e.kind, e.lines, t.name AS target_symbol, t.path AS target_path, t.line AS target_line
+               FROM repo_graph_edges e
+               JOIN repo_graph_nodes s ON s.workspace=e.workspace AND s.id=e.source
+               JOIN repo_graph_nodes t ON t.workspace=e.workspace AND t.id=e.target
+               WHERE e.workspace=? AND s.path=? AND s.role='source' AND t.role='source'
+                 AND e.kind IN ('calls', 'implements') AND t.path != s.path
+               LIMIT 40""",
+            (workspace, p),
+        ).fetchall()
+        for r in rows:
+            dst_mod = owner_of(r["target_path"])
+            if not dst_mod or dst_mod == src_mod:
+                continue
+            key = (p, r["target_path"])
+            if key in seen:
+                continue
+            seen.add(key)
+            results.append({
+                "source_path": p,
+                "source_module": src_mod,
+                "target_symbol": r["target_symbol"],
+                "target_path": r["target_path"],
+                "target_line": r["target_line"],
+                "target_module": dst_mod,
+                "edge_kind": r["kind"],
+            })
+            if len(results) >= limit:
+                return results
+    return results
+
+
 def query_symbol_sql(store: Store, workspace: str, subject: str) -> Optional[Dict[str, Any]]:
     """Fast SQL lookup for one symbol by id, qualified name, or unique short name."""
     load_policy(store, workspace)
