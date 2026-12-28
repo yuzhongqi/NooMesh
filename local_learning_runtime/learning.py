@@ -1023,6 +1023,7 @@ def forget_workspace(store: Store, workspace: str, approve: bool, *,
         for table in ("study_events", "explanations", "strategy_events", "strategies",
                       "repo_feedback", "repo_findings", "repo_files", "repo_indexes",
                       "repo_graph_nodes", "repo_graph_edges", "repo_modules", "repo_module_deps",
+                      "repo_norms",
                       "activity_artifacts", "review_feedback_items"):
             store.db.execute("DELETE FROM " + table + " WHERE workspace=?", (workspace,))
         store.db.execute("DELETE FROM memo_versions WHERE workspace=?", (workspace,))

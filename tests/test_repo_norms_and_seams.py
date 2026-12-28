@@ -1,0 +1,245 @@
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from local_learning_runtime.cli import dispatch, parser
+from local_learning_runtime.core import Store
+from local_learning_runtime.learning import authorize, forget_workspace
+from local_learning_runtime.repo_full_graph import (detect_stateful_contracts,
+                                                    query_module_dag,
+                                                    query_scope_sql,
+                                                    sync_repo)
+from local_learning_runtime.repo_index import permitted
+from local_learning_runtime.repo_norms import (query_applicable_norms,
+                                               sync_repo_norms)
+from local_learning_runtime.review_distill import build_review_checklist
+
+
+class RepoNormsAndSeamsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / "archrepo"
+        self.repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=str(self.repo), check=True)
+
+        # Workspace-wide root norm, glob-scoped .github instruction, and module-scoped DESIGN.md
+        self._write(
+            "AGENTS.md",
+            """
+            # Workspace Engineering Rules
+            - Never swallow CancellationException or fatal errors inside helper wrappers.
+            - Always keep domain interfaces decoupled from transport wire models.
+            """,
+        )
+        self._write(
+            ".github/instructions/transport.instructions.md",
+            """
+            ---
+            description: "Transport layer stateless pipeline rules"
+            applyTo: "mobile/services/**"
+            ---
+            # Transport Pipeline Rules
+            - Stream handlers must stay stateless; never store per-session mutable maps in transport handlers.
+            - Never read business feature flags inside transport parsers.
+            """,
+        )
+        self._write(
+            ".github/workflows/deploy.yml",
+            "name: ci\n",
+        )
+        self._write(
+            "mobile/settings.gradle.kts",
+            """
+            include(":core")
+            include(":services:transport")
+            include(":features:checkout")
+            """,
+        )
+        self._write("mobile/core/build.gradle.kts", "dependencies {}\n")
+        self._write(
+            "mobile/core/src/main/java/demo/core/PaymentGateway.kt",
+            """
+            package demo.core
+
+            interface PaymentGateway {
+                fun charge(amount: Int): Boolean
+            }
+            """,
+        )
+        self._write(
+            "mobile/services/transport/build.gradle.kts",
+            """
+            dependencies {
+                implementation(project(":core"))
+            }
+            """,
+        )
+        self._write(
+            "mobile/services/transport/src/main/java/demo/transport/HttpPaymentGateway.kt",
+            """
+            package demo.transport
+
+            import demo.core.PaymentGateway
+
+            @Singleton
+            class HttpPaymentGateway @Inject constructor() : PaymentGateway {
+                @MainThread
+                override fun charge(amount: Int): Boolean = amount > 0
+            }
+            """,
+        )
+        self._write(
+            "mobile/services/transport/src/main/java/demo/transport/TransportDiModule.kt",
+            """
+            package demo.transport
+
+            import demo.core.PaymentGateway
+
+            @Module
+            @InstallIn(SingletonComponent::class)
+            abstract class TransportDiModule {
+                @Binds
+                abstract fun bindGateway(impl: HttpPaymentGateway): PaymentGateway
+
+                @Provides
+                @Singleton
+                fun provideGatewayFactory(): PaymentGateway = HttpPaymentGateway()
+            }
+            """,
+        )
+        self._write(
+            "mobile/features/checkout/DESIGN.md",
+            """
+            # Checkout Feature Architecture
+            - Checkout screens must reuse PaymentGateway through DI and never construct HttpPaymentGateway directly.
+            - Always clear pending checkout state inside resetForAccountSwitch().
+            """,
+        )
+        self._write(
+            "mobile/features/checkout/build.gradle.kts",
+            """
+            dependencies {
+                implementation(project(":core"))
+            }
+            """,
+        )
+        self._write(
+            "mobile/features/checkout/src/main/java/demo/checkout/CheckoutCoordinator.kt",
+            """
+            package demo.checkout
+
+            import demo.core.PaymentGateway
+
+            @Singleton
+            class CheckoutCoordinator @Inject constructor(private val gateway: PaymentGateway) {
+                fun submit(amount: Int): Boolean = gateway.charge(amount)
+            }
+            """,
+        )
+
+        self.store = Store(self.root / "state")
+        self.store.register("arch/android", self.repo, "android")
+        authorize(self.store, ["arch/android"], True)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _write(self, rel: str, content: str) -> Path:
+        p = self.repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content.strip() + "\n", encoding="utf-8")
+        return p
+
+    def test_github_allowlist_permits_instructions_only_and_blocks_workflows_and_secrets(self):
+        self.assertTrue(permitted(Path(".github/copilot-instructions.md")))
+        self.assertTrue(permitted(Path(".github/instructions/transport.instructions.md")))
+        self.assertFalse(permitted(Path(".github/workflows/deploy.yml")))
+        self.assertFalse(permitted(Path(".github/instructions/secret_token.md")))
+        self.assertFalse(permitted(Path(".env")))
+        self.assertFalse(permitted(Path(".git/config")))
+
+    def test_scoped_norms_resolve_directory_inheritance_and_applyto_globs_by_specificity(self):
+        stats = sync_repo_norms(self.store, "arch/android")
+        self.assertEqual(stats["norms"], 3)
+        self.assertGreaterEqual(stats["clauses"], 6)
+
+        # Checkout path gets checkout/DESIGN.md FIRST (most specific), inherits AGENTS.md, excludes transport glob
+        checkout_norms = query_applicable_norms(
+            self.store, "arch/android",
+            ["mobile/features/checkout/src/main/java/demo/checkout/CheckoutCoordinator.kt"],
+        )
+        checkout_paths = [n["path"] for n in checkout_norms]
+        self.assertEqual(checkout_paths[0], "mobile/features/checkout/DESIGN.md")
+        self.assertIn("AGENTS.md", checkout_paths)
+        self.assertNotIn(".github/instructions/transport.instructions.md", checkout_paths)
+
+        # Transport path gets .github/instructions/transport.instructions.md FIRST, excludes checkout/DESIGN.md
+        transport_norms = query_applicable_norms(
+            self.store, "arch/android",
+            ["mobile/services/transport/src/main/java/demo/transport/HttpPaymentGateway.kt"],
+        )
+        transport_paths = [n["path"] for n in transport_norms]
+        self.assertEqual(transport_paths[0], ".github/instructions/transport.instructions.md")
+        self.assertIn("AGENTS.md", transport_paths)
+        self.assertNotIn("mobile/features/checkout/DESIGN.md", transport_paths)
+
+    def test_jvm_annotations_di_bindings_architectural_hubs_and_canonical_exemplars(self):
+        res = sync_repo(self.store, "arch/android")
+        self.assertEqual(res["norms"], 3)
+        self.assertGreaterEqual(res["di_edges"], 2)
+
+        # Module DAG for :services:transport surfaces norms, DI hubs, @Singleton/@MainThread contracts & exemplars
+        dag = query_module_dag(self.store, "arch/android", ":services:transport")
+        self.assertTrue(any(n["path"] == ".github/instructions/transport.instructions.md"
+                            for n in dag["applicable_norms"]))
+        hub_names = {h["name"].split(".")[-1]: h for h in dag["architectural_hubs"]}
+        self.assertIn("TransportDiModule", hub_names)
+        self.assertIn("Module", hub_names["TransportDiModule"].get("annotations", []))
+        self.assertIn("HttpPaymentGateway", hub_names)
+        self.assertIn("Singleton", hub_names["HttpPaymentGateway"].get("annotations", []))
+
+        singletons = {s["name"].split(".")[-1]: s["markers"] for s in dag["stateful_singletons"]}
+        self.assertIn("Singleton", singletons.get("HttpPaymentGateway", []))
+        self.assertIn("MainThread", singletons.get("charge", []))
+
+        exemplar_paths = [e["path"] for e in dag["canonical_exemplars"]]
+        self.assertTrue(any(p.endswith("HttpPaymentGateway.kt") for p in exemplar_paths))
+
+        # Scope query also includes norms & exemplars
+        sc = query_scope_sql(self.store, "arch/android", "mobile/features/checkout")
+        self.assertEqual(sc["applicable_norms"][0]["path"], "mobile/features/checkout/DESIGN.md")
+
+    def test_review_checklist_injects_architecture_norms_and_stateful_singleton_contracts(self):
+        sync_repo(self.store, "arch/android")
+        changed = [
+            "mobile/services/transport/src/main/java/demo/transport/HttpPaymentGateway.kt",
+        ]
+        stateful = detect_stateful_contracts(self.store, "arch/android", changed)
+        self.assertTrue(any("Singleton" in s["markers"] for s in stateful))
+
+        checklist = build_review_checklist(self.store, "arch/android", changed)
+        norm_items = [it for it in checklist["items"] if it["source"] == "ARCHITECTURE_NORM"]
+        self.assertGreaterEqual(len(norm_items), 1)
+        self.assertIn("transport.instructions.md", norm_items[0]["check_question"])
+        self.assertTrue(any(it["source"] == "STATEFUL_CONTRACT" for it in checklist["items"]))
+
+    def test_cli_repo_norms_and_forget_workspace_cleanup(self):
+        sync_repo(self.store, "arch/android")
+        p = parser()
+        out = dispatch(self.store, p.parse_args([
+            "repo-norms", "--workspace", "arch/android",
+            "--path", "mobile/features/checkout/src/main/java/demo/checkout/CheckoutCoordinator.kt",
+        ]))
+        self.assertEqual(out["schema"], "llr.repo_norms.v1")
+        self.assertEqual(out["norms"][0]["path"], "mobile/features/checkout/DESIGN.md")
+
+        forget_workspace(self.store, "arch/android", approve=True)
+        cnt = self.store.db.execute("SELECT count(*) FROM repo_norms WHERE workspace='arch/android'").fetchone()[0]
+        self.assertEqual(cnt, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

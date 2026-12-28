@@ -858,8 +858,13 @@ def audit_change_readiness(store: Store, workspace: str, changed_files: Sequence
         if len(review_signals) >= 4:
             break
 
-    from .repo_full_graph import audit_module_boundaries
+    from .repo_full_graph import audit_module_boundaries, detect_stateful_contracts
+    from .repo_norms import query_applicable_norms
     module_boundaries = audit_module_boundaries(store, workspace, clean_files)
+    applicable_norms = query_applicable_norms(
+        store, workspace, clean_files, diff_text=diff_text, limit=5, clauses_per_doc=3,
+    )
+    stateful_contracts = detect_stateful_contracts(store, workspace, clean_files)
 
     return {
         "schema": "llr.change_readiness.v1",
@@ -870,6 +875,8 @@ def audit_change_readiness(store: Store, workspace: str, changed_files: Sequence
         "matched_memos": matched_memos,
         "review_signals": review_signals,
         "module_boundaries": module_boundaries,
+        "applicable_norms": applicable_norms,
+        "stateful_contracts": stateful_contracts,
         "total_alerts": len(missing_companions) + len(matched_memos) + len(review_signals),
         "model_calls": 0,
     }
@@ -1145,6 +1152,31 @@ def build_review_checklist(
             ref_id=f"mod-blast:{blast['name']}",
         )
         bound_added += 1
+
+    # 2c. Scoped repository architecture norms (capped at 2) & stateful/thread contracts (capped at 1)
+    for norm in (readiness.get("applicable_norms") or ())[:2]:
+        top_clause = norm["clauses"][0] if norm.get("clauses") else None
+        if not top_clause:
+            continue
+        loc = f"{norm['path']}:{top_clause['line']}"
+        add_item(
+            "ARCHITECTURE_NORM", "HIGH",
+            f"Repo norm ({norm['doc_kind']}): {norm['title'][:90]}",
+            f"Governing scope `{norm['scope_pattern']}` ({loc}): {top_clause['text'][:240]}",
+            target_paths=[norm["path"]],
+            ref_id=f"norm:{loc}",
+        )
+    stateful = readiness.get("stateful_contracts") or ()
+    if stateful:
+        sample = ", ".join(f"{s['name'].split('.')[-1]}({','.join(s['markers'])})" for s in stateful[:3])
+        add_item(
+            "STATEFUL_CONTRACT", "HIGH",
+            f"Stateful / threading contract modified: {sample[:100]}",
+            ("Diff touches @Singleton / @MainThread / synchronized declarations. Verify every mutable field is "
+             "cleared on account/context reset, thread affinity is preserved, and no blocking I/O enters main-thread paths."),
+            target_paths=[s["path"] for s in stateful[:4]],
+            ref_id="inv-stateful-contract",
+        )
 
     # 3. Federated Verified Memos (capped so historical signals and diff invariants are never starved)
     memo_cap = max(2, min(5, max_items // 2))

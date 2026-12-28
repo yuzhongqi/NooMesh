@@ -18,7 +18,7 @@ from .privacy import EMAIL, JWT, redact_text
 from .ranking import (compute_cooccurrence, cooccurrence_score, merge_cooccurrence,
                       select_balanced_by_bucket, term_doc_stats)
 
-FORMAT = 7
+FORMAT = 8
 MAX_FILE = 1024 * 1024
 MAX_BYTES = 32 * MAX_FILE
 MAX_ENTRIES = 25000
@@ -99,15 +99,36 @@ def role(path):
     return None
 
 
+def _allowed_github_norm(parts):
+    """Allow declarative .github instruction/guideline Markdown only; block workflows/secrets."""
+    low = [p.lower() for p in parts]
+    if low[0] != ".github":
+        return False
+    if len(low) == 1:
+        return True
+    if low[1] in ("copilot-instructions.md", "contributing.md") and len(low) == 2:
+        return True
+    if low[1] == "instructions":
+        if len(low) == 2:
+            return True
+        return all(not seg.startswith(".") for seg in low[2:]) and (low[-1].endswith(".md") or "." not in low[-1])
+    return False
+
+
 def permitted(path):
     relative = path.as_posix()
     if (path.drive or path.root or not path.parts or len(path.parts) > 32 or len(relative) > 400
             or not relative.isprintable() or "\\" in relative or EMAIL.search(relative) or JWT.search(relative)):
         return False
-    return all(p.lower() not in IGNORED and not PRIVATE.search(p)
-               and (not p.startswith(".") or p in CONFIGS)
-               and not p.lower().endswith((".egg-info", ".min.js", ".generated.cs", "_pb2.py", ".g.dart"))
-               for p in path.parts)
+    gh_norm = _allowed_github_norm(path.parts)
+    for idx, p in enumerate(path.parts):
+        if p.lower() in IGNORED or PRIVATE.search(p):
+            return False
+        if p.startswith(".") and p not in CONFIGS and not (gh_norm and idx == 0):
+            return False
+        if p.lower().endswith((".egg-info", ".min.js", ".generated.cs", "_pb2.py", ".g.dart")):
+            return False
+    return True
 
 
 def checked_path(root, relative):
@@ -377,7 +398,7 @@ class PythonSymbols(ast.NodeVisitor):
 def summarize(path, data, key):
     result = {"format": FORMAT, "role": role(path), "module": module_name(path),
               "entry": path.stem.lower() in ENTRY, "definitions": [], "imports": [], "calls": [],
-              "bases": [], "assertions": [], "hints": [], "scripts": [], "dynamic": 0, "parsed": "metadata"}
+              "bases": [], "di_bindings": [], "assertions": [], "hints": [], "scripts": [], "dynamic": 0, "parsed": "metadata"}
     try:
         text = data.decode("utf-8-sig")
         if "\0" in text or re.search(r"(?i)(@generated|auto[- ]generated|generated .*do not edit)", text[:300]):
@@ -1186,7 +1207,9 @@ def scan(store, workspace, goal, max_files, max_bytes, stop, key, guard):
                          (workspace, revision, canonical(snapshot), saved_at))
     if len(selected) <= 1500:
         from .repo_full_graph import materialize_graph
+        from .repo_norms import sync_repo_norms
         materialize_graph(store, workspace, topology=topology)
+        sync_repo_norms(store, workspace, root=root, key=key)
     return {"kind": "repo_index", "revision": revision, "commit": head, "counts": dict(counts),
             "indexed": len(selected), "changed": len(changed), "partial": bool(counts["limited"] or counts["unavailable"])}
 

@@ -363,6 +363,11 @@ def parser() -> argparse.ArgumentParser:
     rsync.add_argument("--max-files", type=int, help="Optional cap on newly parsed files per pass")
     rsync.add_argument("--max-seconds", type=int, default=180)
     rsync.add_argument("--force", action="store_true", help="Force re-parse and graph materialization")
+    rnorms = commands.add_parser("repo-norms", help="Query inherited repository architecture norms for target paths")
+    rnorms.add_argument("--workspace", required=True)
+    rnorms.add_argument("--path", nargs="*", default=[], help="Workspace-relative file or directory paths")
+    rnorms.add_argument("--goal", default="")
+    rnorms.add_argument("--limit", type=int, default=8)
     rev_in = commands.add_parser("review-ingest", help="Ingest local completed review batch into companions & actionable feedback")
     rev_in.add_argument("--workspace", required=True)
     rev_in.add_argument("--file", required=True, type=Path)
@@ -871,8 +876,14 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
     if args.command == "review-verify":
         from .review_distill import verify_checklist_attestation
         return verify_checklist_attestation(read_json(args.checklist), read_json(args.attestation))
-    if args.command in ("repo-learn", "repo-graph", "repo-sync", "repo-feedback"):
+    if args.command in ("repo-learn", "repo-graph", "repo-sync", "repo-norms", "repo-feedback"):
         provider = learning_capabilities.require_capability(store, args.workspace, "repository")
+        if args.command == "repo-norms":
+            from .repo_norms import query_applicable_norms, sync_repo_norms
+            if not store.db.execute("SELECT 1 FROM repo_norms WHERE workspace=? LIMIT 1", (args.workspace,)).fetchone():
+                sync_repo_norms(store, args.workspace)
+            norms = query_applicable_norms(store, args.workspace, args.path, goal=args.goal, limit=args.limit)
+            return {"schema": "llr.repo_norms.v1", "workspace": args.workspace, "paths": args.path, "norms": norms}
         if args.command == "repo-sync":
             from .repo_full_graph import sync_repo
             return sync_repo(
@@ -1272,7 +1283,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif args.command in growth.COMMANDS or args.command in ("workspace-candidates", "teams-network",
                               "menubar-snapshot", "menubar-hits", "menubar-list", "menubar-item", "menubar-status",
                               "learning-digest", "memo-feedback", "lesson-draft", "learning-home",
-                              "repo-graph", "repo-sync", "repo-feedback",
+                              "repo-graph", "repo-sync", "repo-norms", "repo-feedback",
                               "review-ingest", "review-distill", "review-eval", "review-audit", "review-promote",
                               "review-checklist", "review-verify",
                               "learning-open", "learning-explore", "learning-generate", "learning-model", "learning-save",
