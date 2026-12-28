@@ -858,6 +858,9 @@ def audit_change_readiness(store: Store, workspace: str, changed_files: Sequence
         if len(review_signals) >= 4:
             break
 
+    from .repo_full_graph import audit_module_boundaries
+    module_boundaries = audit_module_boundaries(store, workspace, clean_files)
+
     return {
         "schema": "llr.change_readiness.v1",
         "workspace": workspace,
@@ -866,6 +869,7 @@ def audit_change_readiness(store: Store, workspace: str, changed_files: Sequence
         "missing_companions": missing_companions,
         "matched_memos": matched_memos,
         "review_signals": review_signals,
+        "module_boundaries": module_boundaries,
         "total_alerts": len(missing_companions) + len(matched_memos) + len(review_signals),
         "model_calls": 0,
     }
@@ -1109,6 +1113,38 @@ def build_review_checklist(
             target_paths=[comp["path"]],
             ref_id=comp["path"],
         )
+
+    # 2b. Module DAG boundary & contract blast-radius checks (capped at 2)
+    mod_bounds = readiness.get("module_boundaries") or {}
+    bound_added = 0
+    for edge in mod_bounds.get("undeclared_cross_module_edges", ())[:2]:
+        add_item(
+            "MODULE_BOUNDARY", "WARN",
+            f"Undeclared cross-module edge: {edge['source_module']} -> {edge['target_module']}",
+            (f"`{edge['source_path']}:{edge['line']}` references `{edge['target_symbol']}` in `{edge['target_module']}` "
+             f"({edge['edge_kind']}), which is not declared in `{edge['source_module']}`'s module dependencies. "
+             f"Verify layer ownership and build manifest declarations."),
+            target_paths=[edge["source_path"]],
+            ref_id=f"mod-edge:{edge['source_module']}->{edge['target_module']}",
+        )
+        bound_added += 1
+    for blast in mod_bounds.get("high_blast_radius", ()):
+        if bound_added >= 2:
+            break
+        deps_preview = ", ".join(blast.get("dependent_samples", ())[:4])
+        pub_preview = ", ".join(blast.get("public_surface", ())[:3])
+        add_item(
+            "MODULE_BOUNDARY", "HIGH",
+            f"High-blast-radius {blast['layer']} module: {blast['name']} ({blast['direct_dependents']} dependents)",
+            (f"Changes touch `{blast['name']}` (layer={blast['layer']}, {blast['direct_dependents']} direct / "
+             f"{blast['transitive_dependents']} transitive dependents"
+             + (f": {deps_preview}" if deps_preview else "")
+             + (f"; public surface: {pub_preview}" if pub_preview else "")
+             + "). Verify binary/API compatibility and downstream consumer impact."),
+            target_paths=blast.get("changed_files", ())[:4],
+            ref_id=f"mod-blast:{blast['name']}",
+        )
+        bound_added += 1
 
     # 3. Federated Verified Memos (capped so historical signals and diff invariants are never starved)
     memo_cap = max(2, min(5, max_items // 2))

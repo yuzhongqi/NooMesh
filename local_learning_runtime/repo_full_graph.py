@@ -1,0 +1,1123 @@
+"""Full-repository incremental SQLite graph, nested module DAG, and fast subgraph queries.
+
+Works on any registered repository workspace without vendor-specific hardcoding.
+Repository code is never imported or executed.
+"""
+
+import json
+import os
+import time
+from collections import Counter, defaultdict, deque
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+from .activity import activity_cooccurrences
+from .core import RuntimeErrorBase, Store, canonical, digest, now, require
+from .discovery import _git_toplevel
+from .history import _git
+from .learning import load_policy, privacy_key
+from .ranking import cooccurrence_score, merge_cooccurrence, term_doc_stats
+from .repo_index import (FORMAT, IGNORED, MAX_FILE, PRIVATE, _collect_git_cochanges,
+                         checked_path, extract_topology, goal_terms, permitted,
+                         read_file, role, stamp, summarize, terms)
+
+
+SYNC_BATCH_SIZE = 500
+FULL_GRAPH_SQL_THRESHOLD = 1500
+
+
+def _identity(*parts: Any) -> str:
+    return digest(canonical(parts).encode())[:24]
+
+
+def _current_file_fast(root: Path, path: str, fingerprint: str) -> bool:
+    try:
+        return stamp(checked_path(root, path).stat()) == fingerprint
+    except (OSError, RuntimeErrorBase, RuntimeError, ValueError):
+        return False
+
+
+def has_materialized_graph(store: Store, workspace: str) -> bool:
+    row = store.db.execute(
+        "SELECT 1 FROM repo_graph_nodes WHERE workspace=? LIMIT 1",
+        (workspace,),
+    ).fetchone()
+    if row is not None:
+        return True
+    mod_row = store.db.execute(
+        "SELECT 1 FROM repo_modules WHERE workspace=? LIMIT 1",
+        (workspace,),
+    ).fetchone()
+    return mod_row is not None
+
+
+def _module_owner_fn(modules: Sequence[Dict[str, Any]]):
+    ordered = sorted(
+        ((m["path"].strip("/"), m["name"]) for m in modules if m.get("path")),
+        key=lambda item: (-len(item[0]), item[0]),
+    )
+
+    def owner(rel_path: str) -> Optional[str]:
+        norm = rel_path.strip("/")
+        for mod_path, mod_name in ordered:
+            if norm == mod_path or norm.startswith(mod_path + "/"):
+                return mod_name
+        return None
+
+    return owner
+
+
+def materialize_graph(store: Store, workspace: str, *,
+                      topology: Optional[Dict[str, Any]] = None) -> Dict[str, int]:
+    """Materialize indexed files and declared module DAG into indexed SQLite graph tables."""
+    idx_row = store.db.execute(
+        "SELECT body FROM repo_indexes WHERE workspace=?",
+        (workspace,),
+    ).fetchone()
+    snapshot = json.loads(idx_row["body"]) if idx_row else {}
+    snap_paths: Dict[str, str] = snapshot.get("paths") or {}
+    if topology is None:
+        topology = snapshot.get("topology") or {}
+
+    files: Dict[str, Dict[str, Any]] = {}
+    for row in store.db.execute(
+        "SELECT path, sha256, body FROM repo_files WHERE workspace=?",
+        (workspace,),
+    ):
+        path = row["path"]
+        if snap_paths and snap_paths.get(path) != row["sha256"]:
+            continue
+        try:
+            body = json.loads(row["body"])
+        except ValueError:
+            continue
+        if body.get("format") != FORMAT:
+            continue
+        files[path] = body
+
+    nodes: Dict[str, Tuple[Any, ...]] = {}
+    names: Dict[str, List[str]] = defaultdict(list)
+    short_types: Dict[str, List[str]] = defaultdict(list)
+    file_node_ids: Dict[str, str] = {}
+
+    def add_node(path: str, name: str, line: int, end: Optional[int],
+                 node_role: str, parsed: str, flags: Dict[str, Any], module: str) -> str:
+        key = _identity(workspace, path, name, line if name and parsed != "ast" else 0)
+        qualified = ".".join(filter(None, (module, name)))
+        if parsed == "jvm" and not name:
+            qualified = path
+        while key in nodes:
+            key = _identity(key, line)
+        kind = "symbol" if name else "file"
+        short_name = Path(path).name if not name else name.rsplit(".", 1)[-1]
+        nodes[key] = (
+            workspace, key, path, qualified, short_name,
+            int(line), int(end) if end is not None else None,
+            node_role, kind, parsed, canonical(flags),
+        )
+        names[qualified].append(key)
+        if name and (flags.get("class") or flags.get("declaration") in ("class", "interface", "struct", "enum")):
+            short_types[short_name].append(key)
+        return key
+
+    edges: Dict[Tuple[str, str, str], Tuple[str, List[int]]] = {}
+
+    def add_edge(src: Optional[str], dest: Optional[str], kind: str,
+                 src_path: str, line: int) -> None:
+        if not src or not dest or src == dest:
+            return
+        ekey = (src, dest, kind)
+        rec = edges.get(ekey)
+        if rec is None:
+            edges[ekey] = (src_path, [int(line)])
+        else:
+            lines = rec[1]
+            if len(lines) < 32 and int(line) not in lines:
+                lines.append(int(line))
+
+    def unique_name(qualified: str) -> Optional[str]:
+        matches = names.get(qualified)
+        return matches[0] if matches and len(matches) == 1 else None
+
+    for path, body in files.items():
+        parsed = str(body.get("parsed") or "metadata")
+        node_role = str(body.get("role") or "source")
+        module = str(body.get("module") or "")
+        file_id = add_node(path, "", 1, None, node_role, parsed, {}, module)
+        file_node_ids[path] = file_id
+        for name, line, end, flags in body.get("definitions", ()):
+            add_node(path, name, line, end, node_role, parsed, flags or {}, module)
+
+    for path, body in files.items():
+        module = str(body.get("module") or "")
+        prefix = module + "." if module else ""
+        file_id = file_node_ids[path]
+        parsed = str(body.get("parsed") or "metadata")
+        node_role = str(body.get("role") or "source")
+        jvm = parsed == "jvm"
+
+        if body.get("entry") and node_role == "source" and jvm:
+            for name, line, _, flags in body.get("definitions", ()):
+                if (flags or {}).get("entry"):
+                    entry_id = unique_name(prefix + name)
+                    if entry_id:
+                        add_edge(file_id, entry_id, "entry", path, line)
+        for target, line in body.get("scripts", ()):
+            dest = unique_name(target)
+            if dest:
+                add_edge(file_id, dest, "entry", path, line)
+        for target, line in body.get("imports", ()):
+            dest = unique_name(target)
+            if not dest and not jvm:
+                dest = unique_name(target.rpartition(".")[0])
+            if dest:
+                add_edge(file_id, dest, "imports", path, line)
+        for scope, target, line in body.get("bases", ()):
+            src = unique_name(prefix + scope) if scope else None
+            if not src:
+                continue
+            dest = unique_name(target)
+            if not dest and not jvm and "." not in target:
+                dest = unique_name(prefix + target)
+            if not dest:
+                short = target.rsplit(".", 1)[-1]
+                cands = short_types.get(short, ())
+                if len(cands) == 1:
+                    dest = cands[0]
+            if dest and dest != src:
+                add_edge(src, dest, "implements", path, line)
+        for scope, target, line in body.get("calls", ()):
+            src = unique_name(prefix + scope) if scope else file_id
+            if jvm or ("." in target and target in names):
+                dest = unique_name(target)
+            else:
+                dest = unique_name(prefix + target)
+            if src and dest:
+                add_edge(src, dest, "tests" if node_role == "test" else "calls", path, line)
+
+    # Compute module file/symbol counts & typed DAG rows
+    topo_mods: List[Dict[str, Any]] = list(topology.get("modules") or ())
+    owner_of = _module_owner_fn(topo_mods)
+    mod_file_counts: Counter = Counter()
+    mod_sym_counts: Counter = Counter()
+    for path, body in files.items():
+        mname = owner_of(path)
+        if mname:
+            mod_file_counts[mname] += 1
+            mod_sym_counts[mname] += len(body.get("definitions", ()))
+
+    known_mod_names = {m["name"] for m in topo_mods if m.get("name")}
+    mod_rows = []
+    dep_rows = []
+    for m in topo_mods:
+        mname = m.get("name")
+        mpath = m.get("path")
+        if not mname or not mpath:
+            continue
+        mod_rows.append((
+            workspace, mname, mpath, str(m.get("manifest") or ""),
+            str(m.get("layer") or "domain"),
+            canonical(list(m.get("public_surface") or ())),
+            int(mod_file_counts[mname]),
+            int(mod_sym_counts[mname]),
+        ))
+        api_set = set(m.get("api_deps") or ())
+        for dep in m.get("deps") or ():
+            if dep in known_mod_names and dep != mname:
+                dep_rows.append((workspace, mname, dep, "api" if dep in api_set else "implementation"))
+        for dep in m.get("test_deps") or ():
+            if dep in known_mod_names and dep != mname:
+                dep_rows.append((workspace, mname, dep, "test"))
+
+    edge_rows = [
+        (workspace, src, dest, kind, src_path, canonical(lines))
+        for (src, dest, kind), (src_path, lines) in edges.items()
+    ]
+    implements_count = sum(1 for (_, _, kind) in edges if kind == "implements")
+
+    with store.transaction():
+        store.db.execute("DELETE FROM repo_graph_nodes WHERE workspace=?", (workspace,))
+        store.db.execute("DELETE FROM repo_graph_edges WHERE workspace=?", (workspace,))
+        store.db.execute("DELETE FROM repo_modules WHERE workspace=?", (workspace,))
+        store.db.execute("DELETE FROM repo_module_deps WHERE workspace=?", (workspace,))
+        if nodes:
+            store.db.executemany(
+                "INSERT INTO repo_graph_nodes VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                nodes.values(),
+            )
+        if edge_rows:
+            store.db.executemany(
+                "INSERT INTO repo_graph_edges VALUES (?,?,?,?,?,?)",
+                edge_rows,
+            )
+        if mod_rows:
+            store.db.executemany(
+                "INSERT OR REPLACE INTO repo_modules VALUES (?,?,?,?,?,?,?,?)",
+                mod_rows,
+            )
+        if dep_rows:
+            store.db.executemany(
+                "INSERT OR IGNORE INTO repo_module_deps VALUES (?,?,?,?)",
+                dep_rows,
+            )
+
+    return {
+        "files": len(files),
+        "nodes": len(nodes),
+        "symbols": len(nodes) - len(files),
+        "edges": len(edge_rows),
+        "implements_edges": implements_count,
+        "modules": len(mod_rows),
+        "module_deps": len(dep_rows),
+    }
+
+
+def _walk_workspace_files(root: Path, start_rel: Optional[str], stop: float) -> Tuple[List[str], bool]:
+    """Walk all permitted files under root (or start_rel) pruning IGNORED/private/symlinks."""
+    discovered: List[str] = []
+    if start_rel:
+        anchor = root / start_rel
+        if anchor.is_symlink() or not anchor.exists():
+            return [], False
+        if anchor.is_file():
+            rel = Path(start_rel)
+            return ([start_rel] if permitted(rel) and role(rel) else []), False
+        queue: deque = deque([start_rel])
+    else:
+        queue = deque([""])
+
+    timed_out = False
+    while queue:
+        if time.monotonic() >= stop:
+            timed_out = True
+            break
+        rel_dir = queue.popleft()
+        folder = root / rel_dir if rel_dir else root
+        try:
+            if folder.resolve() != folder:
+                continue
+            with os.scandir(folder) as listing:
+                subdirs = []
+                for entry in listing:
+                    if entry.is_symlink():
+                        continue
+                    name = entry.name
+                    if name.lower() in IGNORED or PRIVATE.search(name):
+                        continue
+                    rel_str = f"{rel_dir}/{name}" if rel_dir else name
+                    rel_path = Path(rel_str)
+                    if not permitted(rel_path):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        subdirs.append(rel_str)
+                    elif entry.is_file(follow_symlinks=False) and role(rel_path):
+                        discovered.append(rel_str)
+                subdirs.sort()
+                queue.extend(subdirs)
+        except (OSError, RuntimeError):
+            continue
+    return discovered, timed_out
+
+
+def sync_repo(store: Store, workspace: str, *, scope: Optional[str] = None,
+              max_files: Optional[int] = None, max_bytes: Optional[int] = None,
+              max_seconds: int = 180, force: bool = False,
+              materialize: bool = True, key: Optional[bytes] = None) -> Dict[str, Any]:
+    """Incrementally index the full repository (or one subtree) and materialize SQLite graph tables."""
+    load_policy(store, workspace)
+    root = Path(store.workspace(workspace)["root"]).resolve()
+    require(root.is_dir(), "Workspace root unavailable")
+    clean_scope = None
+    if scope is not None:
+        clean_scope = scope.strip().strip("/").replace("\\", "/")
+        require(0 < len(clean_scope) <= 400 and permitted(Path(clean_scope)),
+                "Excluded or invalid sync scope")
+        raw_anchor = root / clean_scope
+        require(not raw_anchor.is_symlink() and raw_anchor.exists(), "Sync scope does not exist")
+        require(raw_anchor.resolve() == raw_anchor and raw_anchor.resolve().is_relative_to(root),
+                "Source links or out-of-workspace scopes are excluded")
+    require(type(max_seconds) is int and 1 <= max_seconds <= 3600, "max_seconds must be 1-3600")
+    if max_files is not None:
+        require(type(max_files) is int and max_files >= 1, "max_files must be >= 1")
+    if max_bytes is not None:
+        require(type(max_bytes) is int and max_bytes >= 1, "max_bytes must be >= 1")
+
+    t0 = time.monotonic()
+    stop = t0 + max_seconds
+    key = key or privacy_key(store)
+
+    idx_row = store.db.execute(
+        "SELECT body FROM repo_indexes WHERE workspace=?",
+        (workspace,),
+    ).fetchone()
+    snapshot = json.loads(idx_row["body"]) if idx_row else {}
+    cursor = dict(snapshot.get("cursor") or {}) if snapshot.get("format") == FORMAT else {}
+    excluded: Dict[str, str] = dict(cursor.get("excluded") or {})
+    known = {
+        r["path"]: (r["stamp"], r["sha256"])
+        for r in store.db.execute(
+            "SELECT path, stamp, sha256 FROM repo_files "
+            "WHERE workspace=? AND json_extract(body,'$.format')=?",
+            (workspace, FORMAT),
+        )
+    }
+    selected: Dict[str, str] = {
+        p: sha for p, sha in (snapshot.get("paths") or {}).items()
+        if p in known and known[p][1] == sha
+    }
+    for p, (_, sha) in known.items():
+        selected.setdefault(p, sha)
+
+    discovered, walk_timed_out = _walk_workspace_files(root, clean_scope, stop)
+    discovered_set = set(discovered)
+
+    reused = 0
+    parsed_new = 0
+    excluded_new = 0
+    unavailable = 0
+    bytes_read = 0
+    changed_paths: List[str] = []
+    budget_hit = walk_timed_out
+    pending_batch: List[Tuple[str, str, str, str, str, str]] = []
+    saved_at = now()
+
+    def flush_batch() -> None:
+        nonlocal pending_batch
+        if not pending_batch:
+            return
+        with store.transaction():
+            store.db.executemany("INSERT OR REPLACE INTO repo_files VALUES (?,?,?,?,?,?)", pending_batch)
+        pending_batch = []
+
+    for rel in discovered:
+        if time.monotonic() >= stop:
+            budget_hit = True
+            break
+        if max_files is not None and parsed_new >= max_files:
+            budget_hit = True
+            break
+        if max_bytes is not None and bytes_read >= max_bytes:
+            budget_hit = True
+            break
+        try:
+            full_path = checked_path(root, rel)
+            st = full_path.stat()
+            fp = stamp(st)
+        except (OSError, RuntimeErrorBase, RuntimeError):
+            unavailable += 1
+            continue
+        if not force:
+            old = known.get(rel)
+            if old is not None and old[0] == fp:
+                selected[rel] = old[1]
+                reused += 1
+                continue
+            if excluded.get(rel) == fp:
+                continue
+        remaining = min(MAX_FILE, (max_bytes - bytes_read) if max_bytes is not None else MAX_FILE)
+        if st.st_size > MAX_FILE:
+            excluded[rel] = fp
+            excluded_new += 1
+            continue
+        if remaining < st.st_size:
+            budget_hit = True
+            break
+        try:
+            data, read_fp = read_file(root, rel, remaining)
+        except (OSError, RuntimeErrorBase, RuntimeError):
+            unavailable += 1
+            continue
+        bytes_read += len(data)
+        sha = digest(data)
+        summary = summarize(Path(rel), data, key)
+        if summary is None:
+            excluded[rel] = read_fp
+            excluded_new += 1
+            selected.pop(rel, None)
+            continue
+        excluded.pop(rel, None)
+        if rel in known and known[rel][1] != sha:
+            changed_paths.append(rel)
+        selected[rel] = sha
+        pending_batch.append((workspace, rel, sha, read_fp, canonical(summary), saved_at))
+        parsed_new += 1
+        if len(pending_batch) >= SYNC_BATCH_SIZE:
+            flush_batch()
+
+    flush_batch()
+
+    removed_paths: List[str] = []
+    if not walk_timed_out:
+        for existing_path in list(selected):
+            if clean_scope is not None:
+                if existing_path != clean_scope and not existing_path.startswith(clean_scope + "/"):
+                    continue
+            if existing_path not in discovered_set:
+                selected.pop(existing_path, None)
+                removed_paths.append(existing_path)
+        for ex_path in list(excluded):
+            if clean_scope is not None:
+                if ex_path != clean_scope and not ex_path.startswith(clean_scope + "/"):
+                    continue
+            if ex_path not in discovered_set:
+                excluded.pop(ex_path, None)
+
+    head = snapshot.get("commit")
+    toplevel = _git_toplevel(root)
+    if toplevel is not None and time.monotonic() < stop - 2:
+        try:
+            head = _git(root, "rev-parse", "--verify", "HEAD").decode().strip()
+        except (RuntimeErrorBase, UnicodeError):
+            pass
+    co_changes = snapshot.get("co_changes") or {}
+    co_commit = snapshot.get("co_changes_commit")
+    if toplevel is not None and time.monotonic() < stop - 6:
+        co_changes, co_done = _collect_git_cochanges(root, toplevel, head, snapshot, stop)
+        if co_done:
+            co_commit = head
+
+    topology = extract_topology(root)
+    revision = digest(canonical([workspace, FORMAT, selected]).encode())
+    counts = {
+        "files": parsed_new,
+        "bytes": bytes_read,
+        "reused": reused,
+        "excluded": excluded_new,
+        "unavailable": unavailable,
+        "limited": 1 if budget_hit else 0,
+        "discovered": len(discovered),
+    }
+    new_snapshot = {
+        "format": FORMAT,
+        "commit": head,
+        "counts": counts,
+        "paths": selected,
+        "changed": changed_paths[:500],
+        "cursor": {"excluded": excluded},
+        "topology": topology,
+        "co_changes": co_changes,
+        "co_changes_commit": co_commit,
+    }
+    with store.transaction():
+        if removed_paths:
+            store.db.executemany(
+                "DELETE FROM repo_files WHERE workspace=? AND path=?",
+                ((workspace, p) for p in removed_paths),
+            )
+        store.db.execute(
+            "INSERT OR REPLACE INTO repo_indexes VALUES (?,?,?,?)",
+            (workspace, revision, canonical(new_snapshot), saved_at),
+        )
+
+    mat_stats: Dict[str, int] = {}
+    if materialize and (parsed_new > 0 or removed_paths or force or not has_materialized_graph(store, workspace)):
+        mat_stats = materialize_graph(store, workspace, topology=topology)
+    elif materialize:
+        # Refresh module table counts if topology changed even on zero file edits
+        mat_stats = {
+            "files": len(selected),
+            "nodes": store.db.execute("SELECT count(*) FROM repo_graph_nodes WHERE workspace=?", (workspace,)).fetchone()[0],
+            "edges": store.db.execute("SELECT count(*) FROM repo_graph_edges WHERE workspace=?", (workspace,)).fetchone()[0],
+            "implements_edges": store.db.execute(
+                "SELECT count(*) FROM repo_graph_edges WHERE workspace=? AND kind='implements'", (workspace,)
+            ).fetchone()[0],
+            "modules": store.db.execute("SELECT count(*) FROM repo_modules WHERE workspace=?", (workspace,)).fetchone()[0],
+            "module_deps": store.db.execute("SELECT count(*) FROM repo_module_deps WHERE workspace=?", (workspace,)).fetchone()[0],
+        }
+        mat_stats["symbols"] = max(0, mat_stats["nodes"] - mat_stats["files"])
+
+    return {
+        "schema": "llr.repo_sync.v1",
+        "workspace": workspace,
+        "scope": clean_scope,
+        "revision": revision,
+        "commit": head,
+        "discovered": len(discovered),
+        "indexed": len(selected),
+        "parsed_new": parsed_new,
+        "reused": reused,
+        "removed": len(removed_paths),
+        "excluded": excluded_new,
+        "partial": bool(budget_hit or unavailable),
+        "materialized": bool(materialize),
+        "elapsed_seconds": round(time.monotonic() - t0, 3),
+        **mat_stats,
+    }
+
+
+def _load_co_changes(store: Store, workspace: str) -> Dict[str, List[Dict[str, Any]]]:
+    row = store.db.execute("SELECT body FROM repo_indexes WHERE workspace=?", (workspace,)).fetchone()
+    git_co = (json.loads(row["body"]).get("co_changes") or {}) if row else {}
+    act_co = activity_cooccurrences(store, workspace)
+    return merge_cooccurrence(("git", git_co), ("activity", act_co)) if (git_co or act_co) else {}
+
+
+def _resolve_module_row(store: Store, workspace: str, query: str) -> Optional[Dict[str, Any]]:
+    clean = query.strip().strip("/").replace("\\", "/")
+    rows = store.db.execute(
+        "SELECT name, path, manifest, layer, public_surface, file_count, symbol_count "
+        "FROM repo_modules WHERE workspace=?",
+        (workspace,),
+    ).fetchall()
+    if not rows:
+        return None
+    # 1. Exact module name (with or without leading ':')
+    for r in rows:
+        if r["name"] == query.strip() or r["name"].lstrip(":") == clean.lstrip(":"):
+            return dict(r)
+    # 2. Exact module path
+    for r in rows:
+        if r["path"].strip("/") == clean:
+            return dict(r)
+    # 3. Deepest module owning a file/subpath
+    owning = [
+        dict(r) for r in rows
+        if clean.startswith(r["path"].strip("/") + "/")
+    ]
+    if owning:
+        owning.sort(key=lambda r: -len(r["path"]))
+        return owning[0]
+    # 4. Unique suffix match (e.g. "core" matching ":core")
+    suffix = [dict(r) for r in rows if r["name"].split(":")[-1] == clean or r["path"].split("/")[-1] == clean]
+    if len(suffix) == 1:
+        return suffix[0]
+    return None
+
+
+def _transitive_dependents(dep_map_rev: Dict[str, Set[str]], start: str) -> Set[str]:
+    visited: Set[str] = set()
+    queue: deque = deque(dep_map_rev.get(start, ()))
+    while queue:
+        cur = queue.popleft()
+        if cur in visited or cur == start:
+            continue
+        visited.add(cur)
+        for nxt in dep_map_rev.get(cur, ()):
+            if nxt not in visited:
+                queue.append(nxt)
+    return visited
+
+
+def query_module_dag(store: Store, workspace: str, module_or_path: Optional[str] = None, *,
+                     goal: str = "", limit: int = 16) -> Dict[str, Any]:
+    """Query declared module DAG (dependencies, blast-radius dependents, layer, public surface)."""
+    load_policy(store, workspace)
+    mod_rows = store.db.execute(
+        "SELECT name, path, manifest, layer, public_surface, file_count, symbol_count "
+        "FROM repo_modules WHERE workspace=?",
+        (workspace,),
+    ).fetchall()
+    dep_rows = store.db.execute(
+        "SELECT source, target, kind FROM repo_module_deps WHERE workspace=?",
+        (workspace,),
+    ).fetchall()
+
+    # Fallback: populate repo_modules on demand from repo_indexes.topology if not materialized yet
+    if not mod_rows:
+        idx = store.db.execute("SELECT body FROM repo_indexes WHERE workspace=?", (workspace,)).fetchone()
+        topo = (json.loads(idx["body"]).get("topology") or {}) if idx else {}
+        if topo.get("modules"):
+            materialize_graph(store, workspace, topology=topo)
+            mod_rows = store.db.execute(
+                "SELECT name, path, manifest, layer, public_surface, file_count, symbol_count "
+                "FROM repo_modules WHERE workspace=?",
+                (workspace,),
+            ).fetchall()
+            dep_rows = store.db.execute(
+                "SELECT source, target, kind FROM repo_module_deps WHERE workspace=?",
+                (workspace,),
+            ).fetchall()
+
+    by_name = {r["name"]: dict(r) for r in mod_rows}
+    out_edges: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+    in_edges: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+    rev_non_test: Dict[str, Set[str]] = defaultdict(set)
+    api_dep_count = 0
+    for r in dep_rows:
+        src, dst, kind = r["source"], r["target"], r["kind"]
+        out_edges[src].append((dst, kind))
+        in_edges[dst].append((src, kind))
+        if kind != "test":
+            rev_non_test[dst].add(src)
+        if kind == "api":
+            api_dep_count += 1
+
+    if module_or_path:
+        found = _resolve_module_row(store, workspace, module_or_path)
+        require(found is not None, "Unknown module in current topology: " + module_or_path)
+        mname = found["name"]
+        mpath = found["path"]
+        pub = json.loads(found["public_surface"]) if found["public_surface"] else []
+        deps_api = sorted(dst for dst, k in out_edges[mname] if k == "api")
+        deps_impl = sorted(dst for dst, k in out_edges[mname] if k == "implementation")
+        deps_test = sorted(dst for dst, k in out_edges[mname] if k == "test")
+        direct_dependents = sorted({src for src, k in in_edges[mname] if k != "test"})
+        transitive = _transitive_dependents(rev_non_test, mname)
+
+        # Top hub symbols inside this module (ranked by incoming calls + implements)
+        like_pat = mpath.strip("/") + "/%"
+        sym_rows = store.db.execute(
+            """SELECT n.id, n.name, n.path, n.line,
+                      (SELECT count(*) FROM repo_graph_edges e
+                        WHERE e.workspace=n.workspace AND e.target=n.id AND e.kind='calls') AS callers,
+                      (SELECT count(*) FROM repo_graph_edges e
+                        WHERE e.workspace=n.workspace AND e.target=n.id AND e.kind='implements') AS impls
+               FROM repo_graph_nodes n
+               WHERE n.workspace=? AND n.role='source' AND n.kind='symbol'
+                 AND (n.path=? OR n.path LIKE ?)
+               ORDER BY (impls * 4 + callers * 2) DESC, n.path ASC, n.line ASC
+               LIMIT ?""",
+            (workspace, mpath, like_pat, max(1, min(limit, 16))),
+        ).fetchall()
+        top_symbols = [
+            {"name": r["name"], "path": r["path"], "line": r["line"],
+             "callers": r["callers"], "implementations": r["impls"]}
+            for r in sym_rows
+        ]
+        return {
+            "schema": "llr.module_dag.v1",
+            "workspace": workspace,
+            "module": {
+                "name": mname, "path": mpath, "manifest": found["manifest"],
+                "layer": found["layer"], "public_surface": pub,
+                "file_count": found["file_count"], "symbol_count": found["symbol_count"],
+            },
+            "dependencies": {
+                "api": deps_api,
+                "implementation": deps_impl,
+                "test": deps_test,
+            },
+            "dependents": {
+                "direct_count": len(direct_dependents),
+                "transitive_count": len(transitive),
+                "direct": direct_dependents[:limit],
+            },
+            "top_symbols": top_symbols,
+        }
+
+    layer_counts = Counter(r["layer"] for r in mod_rows)
+    target = goal_terms(goal)
+    mod_list = list(by_name.values())
+    if target and mod_list:
+        mod_terms = [terms(m["name"] + " " + m["path"]) for m in mod_list]
+        idf, ratios = term_doc_stats(target, mod_terms)
+        scored = []
+        for m, mt in zip(mod_list, mod_terms):
+            sc = cooccurrence_score(
+                target, mt, idf,
+                header_terms=terms(m["name"].split(":")[-1].split("/")[-1]),
+                df_ratios=ratios,
+            )
+            scored.append((sc, len(rev_non_test[m["name"]]), m))
+        scored.sort(key=lambda item: (-item[0], -item[1], item[2]["path"]))
+        chosen = [m for _, _, m in scored[:limit]]
+    else:
+        mod_list.sort(key=lambda m: (
+            -len(rev_non_test[m["name"]]),
+            -len(out_edges[m["name"]]),
+            -m["file_count"],
+            m["path"],
+        ))
+        chosen = mod_list[:limit]
+
+    formatted = []
+    for m in chosen:
+        mname = m["name"]
+        formatted.append({
+            "name": mname, "path": m["path"], "layer": m["layer"],
+            "file_count": m["file_count"], "symbol_count": m["symbol_count"],
+            "in_degree": len(rev_non_test[mname]),
+            "out_degree": sum(1 for _, k in out_edges[mname] if k != "test"),
+            "api_deps": sorted(dst for dst, k in out_edges[mname] if k == "api")[:8],
+            "public_surface": json.loads(m["public_surface"]) if m["public_surface"] else [],
+        })
+
+    return {
+        "schema": "llr.module_dag.v1",
+        "workspace": workspace,
+        "total_modules": len(mod_rows),
+        "total_deps": len(dep_rows),
+        "api_deps_count": api_dep_count,
+        "layer_counts": dict(layer_counts),
+        "modules": formatted,
+    }
+
+
+def query_scope_sql(store: Store, workspace: str, scope: str, *,
+                    goal: str = "", limit: int = 8) -> Dict[str, Any]:
+    """Fast SQL-backed drilldown for one workspace-relative file or directory prefix."""
+    load_policy(store, workspace)
+    root = Path(store.workspace(workspace)["root"]).resolve()
+    clean = scope.strip().strip("/").replace("\\", "/")
+    like_pat = clean + "/%"
+
+    file_rows = store.db.execute(
+        "SELECT path, stamp FROM repo_files WHERE workspace=? AND (path=? OR path LIKE ?) ORDER BY path",
+        (workspace, clean, like_pat),
+    ).fetchall()
+    stamps = {r["path"]: r["stamp"] for r in file_rows}
+    in_scope_files = [r["path"] for r in file_rows]
+
+    node_rows = store.db.execute(
+        "SELECT id, path, name, short_name, line, role, kind, flags "
+        "FROM repo_graph_nodes WHERE workspace=? AND role='source' AND (path=? OR path LIKE ?)",
+        (workspace, clean, like_pat),
+    ).fetchall()
+    # Keep symbols, plus file nodes for files with no definitions
+    has_sym_paths = {r["path"] for r in node_rows if r["kind"] == "symbol"}
+    candidates = [
+        dict(r) for r in node_rows
+        if r["kind"] == "symbol" or r["path"] not in has_sym_paths
+    ]
+
+    # Fetch incoming & outgoing edge counts for candidate IDs in chunks
+    cand_ids = [c["id"] for c in candidates]
+    caller_cnt: Counter = Counter()
+    test_cnt: Counter = Counter()
+    impl_cnt: Counter = Counter()
+    out_cnt: Counter = Counter()
+    for start in range(0, len(cand_ids), 400):
+        chunk = cand_ids[start:start + 400]
+        ph = ",".join("?" for _ in chunk)
+        for er in store.db.execute(
+            f"SELECT target, kind, count(*) AS c FROM repo_graph_edges "
+            f"WHERE workspace=? AND target IN ({ph}) AND kind IN ('calls','tests','implements') "
+            f"GROUP BY target, kind",
+            (workspace, *chunk),
+        ):
+            if er["kind"] == "calls":
+                caller_cnt[er["target"]] = er["c"]
+            elif er["kind"] == "tests":
+                test_cnt[er["target"]] = er["c"]
+            elif er["kind"] == "implements":
+                impl_cnt[er["target"]] = er["c"]
+        for er in store.db.execute(
+            f"SELECT source, count(*) AS c FROM repo_graph_edges "
+            f"WHERE workspace=? AND source IN ({ph}) AND kind IN ('calls','entry') "
+            f"GROUP BY source",
+            (workspace, *chunk),
+        ):
+            out_cnt[er["source"]] = er["c"]
+
+    target = goal_terms(goal)
+    cand_terms = {c["id"]: terms(c["name"] + " " + c["path"]) for c in candidates} if target else {}
+    idf, ratios = term_doc_stats(target, list(cand_terms.values())) if target and cand_terms else ({}, {})
+
+    ranked = []
+    for c in candidates:
+        cid = c["id"]
+        gs = (
+            24.0 * cooccurrence_score(
+                target, cand_terms[cid], idf,
+                header_terms=terms(c["short_name"]), df_ratios=ratios,
+            ) if target else 0.0
+        )
+        score = (gs + 3 * min(4, caller_cnt[cid]) + 2 * min(3, test_cnt[cid])
+                 + 4 * min(4, impl_cnt[cid]) + min(5, out_cnt[cid]))
+        ranked.append((score, c))
+    ranked.sort(key=lambda pair: (-pair[0], pair[1]["path"], pair[1]["line"]))
+
+    verified_cache: Dict[str, bool] = {}
+
+    def is_fresh(path: str) -> bool:
+        if path not in verified_cache:
+            fp = stamps.get(path)
+            if fp is None:
+                row = store.db.execute(
+                    "SELECT stamp FROM repo_files WHERE workspace=? AND path=?",
+                    (workspace, path),
+                ).fetchone()
+                fp = row["stamp"] if row else None
+            verified_cache[path] = bool(fp and _current_file_fast(root, path, fp))
+        return verified_cache[path]
+
+    symbols = []
+    seen_paths: Counter = Counter()
+    for _, c in ranked:
+        if not is_fresh(c["path"]):
+            continue
+        if seen_paths[c["path"]] >= 3 and len(ranked) > limit:
+            continue
+        seen_paths[c["path"]] += 1
+        cid = c["id"]
+        callers = [
+            {"name": r["name"], "path": r["path"], "line": json.loads(r["lines"])[0]}
+            for r in store.db.execute(
+                "SELECT n.name, n.path, e.lines FROM repo_graph_edges e "
+                "JOIN repo_graph_nodes n ON n.workspace=e.workspace AND n.id=e.source "
+                "WHERE e.workspace=? AND e.target=? AND e.kind='calls' LIMIT 3",
+                (workspace, cid),
+            )
+        ]
+        deps = [
+            {"name": r["name"], "path": r["path"], "line": json.loads(r["lines"])[0]}
+            for r in store.db.execute(
+                "SELECT n.name, n.path, e.lines FROM repo_graph_edges e "
+                "JOIN repo_graph_nodes n ON n.workspace=e.workspace AND n.id=e.target "
+                "WHERE e.workspace=? AND e.source=? AND e.kind IN ('calls','entry') LIMIT 3",
+                (workspace, cid),
+            )
+        ]
+        impls = [
+            {"name": r["name"], "path": r["path"], "line": json.loads(r["lines"])[0]}
+            for r in store.db.execute(
+                "SELECT n.name, n.path, e.lines FROM repo_graph_edges e "
+                "JOIN repo_graph_nodes n ON n.workspace=e.workspace AND n.id=e.source "
+                "WHERE e.workspace=? AND e.target=? AND e.kind='implements' "
+                "ORDER BY (n.role!='source'), (n.path=?), n.name LIMIT 4",
+                (workspace, cid, c["path"]),
+            )
+        ]
+        supers = [
+            {"name": r["name"], "path": r["path"], "line": r["line"]}
+            for r in store.db.execute(
+                "SELECT n.name, n.path, n.line FROM repo_graph_edges e "
+                "JOIN repo_graph_nodes n ON n.workspace=e.workspace AND n.id=e.target "
+                "WHERE e.workspace=? AND e.source=? AND e.kind='implements' LIMIT 3",
+                (workspace, cid),
+            )
+        ]
+        tests = [
+            {"name": r["name"], "path": r["path"], "line": json.loads(r["lines"])[0]}
+            for r in store.db.execute(
+                "SELECT n.name, n.path, e.lines FROM repo_graph_edges e "
+                "JOIN repo_graph_nodes n ON n.workspace=e.workspace AND n.id=e.source "
+                "WHERE e.workspace=? AND e.target=? AND e.kind='tests' LIMIT 3",
+                (workspace, cid),
+            )
+        ]
+        symbols.append({
+            "name": c["name"], "path": c["path"], "line": c["line"],
+            "callers": callers, "dependencies": deps,
+            "implementations": impls, "supertypes": supers, "tests": tests,
+        })
+        if len(symbols) >= limit:
+            break
+
+    # Cross-file interfaces/base classes inside scope
+    iface_rows = store.db.execute(
+        """SELECT t.id, t.name, t.path, t.line, s.name AS impl_name, s.path AS impl_path, s.line AS impl_line
+           FROM repo_graph_edges e
+           JOIN repo_graph_nodes t ON t.workspace=e.workspace AND t.id=e.target
+           JOIN repo_graph_nodes s ON s.workspace=e.workspace AND s.id=e.source
+           WHERE e.workspace=? AND e.kind='implements'
+             AND t.role='source' AND s.role='source' AND s.path != t.path
+             AND (t.path=? OR t.path LIKE ?)
+           ORDER BY t.name, s.path""",
+        (workspace, clean, like_pat),
+    ).fetchall()
+    iface_map: Dict[str, Dict[str, Any]] = {}
+    for r in iface_rows:
+        entry = iface_map.setdefault(
+            r["id"],
+            {"name": r["name"], "path": r["path"], "line": r["line"], "implementations": []},
+        )
+        if len(entry["implementations"]) < 6:
+            entry["implementations"].append({
+                "name": r["impl_name"], "path": r["impl_path"], "line": r["impl_line"],
+            })
+    interfaces = sorted(iface_map.values(), key=lambda x: (-len(x["implementations"]), x["name"]))[:8]
+
+    co_map = _load_co_changes(store, workspace)
+    companions, seen_comp = [], set()
+    for p in in_scope_files:
+        for comp in co_map.get(p, ())[:4]:
+            pair = (p, comp["path"])
+            if pair not in seen_comp:
+                seen_comp.add(pair)
+                companions.append({"source_path": p, **comp})
+            if len(companions) >= 8:
+                break
+        if len(companions) >= 8:
+            break
+
+    matching_mods = [
+        {"name": r["name"], "path": r["path"], "layer": r["layer"],
+         "file_count": r["file_count"], "symbol_count": r["symbol_count"]}
+        for r in store.db.execute(
+            "SELECT name, path, layer, file_count, symbol_count FROM repo_modules WHERE workspace=?",
+            (workspace,),
+        )
+        if r["path"] == clean or r["path"].startswith(clean + "/") or clean.startswith(r["path"] + "/")
+    ][:8]
+
+    return {
+        "scope": clean,
+        "files_indexed": len(in_scope_files),
+        "modules": matching_mods,
+        "symbols": symbols,
+        "interfaces": interfaces,
+        "companions": companions,
+    }
+
+
+def query_symbol_sql(store: Store, workspace: str, subject: str) -> Optional[Dict[str, Any]]:
+    """Fast SQL lookup for one symbol by id, qualified name, or unique short name."""
+    load_policy(store, workspace)
+    row = store.db.execute(
+        "SELECT id, path, name, short_name, line, role, kind, flags "
+        "FROM repo_graph_nodes WHERE workspace=? AND (id=? OR name=?) LIMIT 2",
+        (workspace, subject, subject),
+    ).fetchall()
+    if len(row) != 1:
+        row = store.db.execute(
+            "SELECT id, path, name, short_name, line, role, kind, flags "
+            "FROM repo_graph_nodes WHERE workspace=? AND short_name=? AND role='source' LIMIT 2",
+            (workspace, subject),
+        ).fetchall()
+        if len(row) != 1:
+            return None
+    node = dict(row[0])
+    nid = node["id"]
+
+    def fetch_rel(direction: str, kinds: Tuple[str, ...], lim: int) -> List[Dict[str, Any]]:
+        ph = ",".join("?" for _ in kinds)
+        if direction == "in":
+            sql = (f"SELECT n.name, n.path, n.line, e.kind, e.lines FROM repo_graph_edges e "
+                   f"JOIN repo_graph_nodes n ON n.workspace=e.workspace AND n.id=e.source "
+                   f"WHERE e.workspace=? AND e.target=? AND e.kind IN ({ph}) LIMIT ?")
+        else:
+            sql = (f"SELECT n.name, n.path, n.line, e.kind, e.lines FROM repo_graph_edges e "
+                   f"JOIN repo_graph_nodes n ON n.workspace=e.workspace AND n.id=e.target "
+                   f"WHERE e.workspace=? AND e.source=? AND e.kind IN ({ph}) LIMIT ?")
+        return [
+            {"name": r["name"], "path": r["path"], "line": json.loads(r["lines"])[0], "relation": r["kind"]}
+            for r in store.db.execute(sql, (workspace, nid, *kinds, lim))
+        ]
+
+    mod = _resolve_module_row(store, workspace, node["path"])
+    co_map = _load_co_changes(store, workspace)
+    return {
+        "schema": "llr.symbol_sql.v1",
+        "workspace": workspace,
+        "symbol": {"id": nid, "name": node["name"], "path": node["path"], "line": node["line"], "role": node["role"]},
+        "module": {"name": mod["name"], "path": mod["path"], "layer": mod["layer"]} if mod else None,
+        "callers": fetch_rel("in", ("calls", "entry"), 8),
+        "dependencies": fetch_rel("out", ("calls", "entry"), 8),
+        "implementations": fetch_rel("in", ("implements",), 12),
+        "supertypes": fetch_rel("out", ("implements",), 6),
+        "tests": fetch_rel("in", ("tests",), 8),
+        "companions": co_map.get(node["path"], ())[:6],
+    }
+
+
+def audit_module_boundaries(store: Store, workspace: str,
+                            changed_files: Sequence[str]) -> Dict[str, Any]:
+    """Deterministic module-boundary and blast-radius audit over SQLite module & edge tables."""
+    mod_rows = store.db.execute(
+        "SELECT name, path, manifest, layer, public_surface, file_count, symbol_count "
+        "FROM repo_modules WHERE workspace=?",
+        (workspace,),
+    ).fetchall()
+    if not mod_rows:
+        return {"touched_modules": [], "high_blast_radius": [], "undeclared_cross_module_edges": []}
+
+    mods_by_name = {r["name"]: dict(r) for r in mod_rows}
+    owner_of = _module_owner_fn(list(mods_by_name.values()))
+    dep_rows = store.db.execute(
+        "SELECT source, target, kind FROM repo_module_deps WHERE workspace=?",
+        (workspace,),
+    ).fetchall()
+    direct_deps: Dict[str, Set[str]] = defaultdict(set)
+    api_deps: Dict[str, Set[str]] = defaultdict(set)
+    rev_non_test: Dict[str, Set[str]] = defaultdict(set)
+    for r in dep_rows:
+        src, dst, kind = r["source"], r["target"], r["kind"]
+        direct_deps[src].add(dst)
+        if kind == "api":
+            api_deps[src].add(dst)
+        if kind != "test":
+            rev_non_test[dst].add(src)
+
+    def allowed_targets(mod_name: str) -> Set[str]:
+        """Direct declared dependencies plus transitive `api` re-exports."""
+        allowed: Set[str] = {mod_name}
+        queue: deque = deque(direct_deps.get(mod_name, ()))
+        while queue:
+            cur = queue.popleft()
+            if cur in allowed:
+                continue
+            allowed.add(cur)
+            for reexp in api_deps.get(cur, ()):
+                if reexp not in allowed:
+                    queue.append(reexp)
+        return allowed
+
+    touched_map: Dict[str, List[str]] = defaultdict(list)
+    clean_files = [p.strip().strip("/").replace("\\", "/") for p in changed_files if isinstance(p, str) and p.strip()]
+    for p in clean_files:
+        m = owner_of(p)
+        if m:
+            touched_map[m].append(p)
+
+    touched_modules = []
+    high_blast_radius = []
+    for mname in sorted(touched_map):
+        rec = mods_by_name[mname]
+        pub = json.loads(rec["public_surface"]) if rec["public_surface"] else []
+        direct_dep_list = sorted(rev_non_test.get(mname, ()))
+        trans_count = len(_transitive_dependents(rev_non_test, mname))
+        entry = {
+            "name": mname, "path": rec["path"], "layer": rec["layer"],
+            "public_surface": pub,
+            "changed_files": touched_map[mname][:8],
+            "direct_dependents": len(direct_dep_list),
+            "transitive_dependents": trans_count,
+            "dependent_samples": direct_dep_list[:6],
+        }
+        touched_modules.append(entry)
+        if rec["layer"] in ("contract", "core") and (len(direct_dep_list) >= 3 or pub):
+            high_blast_radius.append(entry)
+        elif len(direct_dep_list) >= 8:
+            high_blast_radius.append(entry)
+
+    # Check undeclared cross-module symbol/import edges for changed source files
+    undeclared: List[Dict[str, Any]] = []
+    seen_pairs: Set[Tuple[str, str, str]] = set()
+    allowed_cache: Dict[str, Set[str]] = {}
+    for p in clean_files:
+        src_mod = owner_of(p)
+        if not src_mod or not mods_by_name[src_mod].get("manifest"):
+            continue
+        if src_mod not in allowed_cache:
+            allowed_cache[src_mod] = allowed_targets(src_mod)
+        allowed = allowed_cache[src_mod]
+        src_manifest = mods_by_name[src_mod]["manifest"]
+        edge_rows = store.db.execute(
+            """SELECT e.kind, e.lines, t.path AS target_path, t.name AS target_name
+               FROM repo_graph_edges e
+               JOIN repo_graph_nodes s ON s.workspace=e.workspace AND s.id=e.source
+               JOIN repo_graph_nodes t ON t.workspace=e.workspace AND t.id=e.target
+               WHERE e.workspace=? AND s.path=? AND s.role='source' AND t.role='source'
+                 AND e.kind IN ('imports','calls','implements')""",
+            (workspace, p),
+        ).fetchall()
+        for er in edge_rows:
+            dst_mod = owner_of(er["target_path"])
+            if not dst_mod or dst_mod == src_mod:
+                continue
+            if mods_by_name[dst_mod].get("manifest") != src_manifest:
+                continue
+            if dst_mod not in allowed:
+                sig = (p, src_mod, dst_mod)
+                if sig in seen_pairs:
+                    continue
+                seen_pairs.add(sig)
+                undeclared.append({
+                    "source_path": p,
+                    "source_module": src_mod,
+                    "target_module": dst_mod,
+                    "target_symbol": er["target_name"],
+                    "edge_kind": er["kind"],
+                    "line": json.loads(er["lines"])[0],
+                })
+                if len(undeclared) >= 12:
+                    break
+        if len(undeclared) >= 12:
+            break
+
+    return {
+        "touched_modules": touched_modules,
+        "high_blast_radius": high_blast_radius,
+        "undeclared_cross_module_edges": undeclared,
+    }

@@ -485,7 +485,7 @@ def _read_small_text(root, relative, max_bytes=262144):
 
 
 def _safe_subdir(root, rel_str):
-    rel = rel_str.strip().strip("/").replace("\\", "/")
+    rel = re.sub(r"/+", "/", rel_str.strip().replace("\\", "/")).strip("/")
     if not rel or rel == ".":
         return None
     p = Path(rel)
@@ -504,113 +504,395 @@ def _norm_mod_key(name):
     return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
+MAX_TOPOLOGY_MODULES = 1000
+MAX_MODULE_DEPS = 64
+_PUBLIC_SURFACE_FILES = ("consumer-rules.pro", "proguard-rules.pro", "index.d.ts", "module-info.java")
+_PUBLIC_SURFACE_DIRS = ("api", "contracts", "contract", "public", "exported")
+
+
+def _strip_slash_comments(text):
+    """Strip // line comments outside string literals without altering URLs or quoted paths."""
+    out = []
+    for line in text.splitlines():
+        quote = None
+        escaped = False
+        cut = len(line)
+        for i, ch in enumerate(line):
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and quote is not None:
+                escaped = True
+                continue
+            if quote is not None:
+                if ch == quote:
+                    quote = None
+                continue
+            if ch in ('"', "'"):
+                quote = ch
+                continue
+            if ch == "/" and i + 1 < len(line) and line[i + 1] == "/":
+                cut = i
+                break
+        out.append(line[:cut])
+    return "\n".join(out)
+
+
+def _detect_public_surface(root, rel_dir):
+    """Detect generic exported/contract surface markers inside a module directory."""
+    found = []
+    mod_dir = root / rel_dir
+    if not mod_dir.is_dir():
+        return found
+    for fname in _PUBLIC_SURFACE_FILES:
+        cand = mod_dir / fname
+        if cand.is_file() and not cand.is_symlink():
+            found.append(fname)
+    for dname in _PUBLIC_SURFACE_DIRS:
+        cand = mod_dir / dname
+        if cand.is_dir() and not cand.is_symlink():
+            found.append(dname + "/")
+    try:
+        for entry in sorted(os.scandir(mod_dir), key=lambda e: e.name):
+            if entry.is_file(follow_symlinks=False) and entry.name.endswith(".api"):
+                found.append(entry.name)
+                if len(found) >= 8:
+                    break
+    except OSError:
+        pass
+    return found[:8]
+
+
+def _infer_module_layer(name, path, public_surface=(), in_degree=0, out_degree=0):
+    """Assign a vendor-neutral architectural layer from module path tokens and DAG centrality."""
+    tokens = {
+        tok for tok in re.split(r"[^a-z0-9]+", (name + " " + path).lower())
+        if tok
+    }
+    if tokens & {"test", "tests", "testing", "instrumentationtests", "androidtest", "flaky", "benchmark", "benchmarks", "baselineprofile"}:
+        return "test"
+    if tokens & {"contract", "contracts", "api", "facade", "interfaces", "schema", "schemas", "proto", "protos"}:
+        return "contract"
+    if tokens & {"sample", "samples", "demo", "tools", "plugin", "plugins", "buildsrc", "scripts", "docs", "doc", "coverage"}:
+        return "support"
+    if tokens & {"app", "apk", "application", "host", "shell", "cli", "server", "entrypoint", "launcher"}:
+        return "app"
+    if tokens & {"service", "services", "transport", "network", "networking", "http", "rpc", "client", "sdk", "data", "repository", "storage"}:
+        return "service"
+    if tokens & {"feature", "features", "ui", "ux", "screen", "screens", "view", "views", "widget", "widgets", "component", "components", "compose"}:
+        return "feature"
+    if tokens & {"core", "common", "shared", "base", "foundation", "util", "utils", "model", "models", "designsystem", "theme", "theming", "logging", "telemetry"}:
+        return "core"
+    if public_surface and in_degree >= 3:
+        return "contract"
+    if in_degree >= 4 and in_degree >= out_degree * 2:
+        return "core"
+    if out_degree >= 4 and in_degree == 0:
+        return "app"
+    return "domain"
+
+
+def _discover_manifests(root, filenames, max_depth=2):
+    """Find manifest files at root or shallow non-ignored subdirectories (up to max_depth)."""
+    found = []
+    for fname in filenames:
+        cand = root / fname
+        if cand.is_file() and not cand.is_symlink() and permitted(Path(fname)):
+            found.append((0, fname))
+    if found or max_depth <= 0:
+        return found
+    queue = deque([(root, "", 0)])
+    visited = 0
+    while queue and visited < 512:
+        folder, rel_prefix, depth = queue.popleft()
+        if depth >= max_depth:
+            continue
+        try:
+            entries = sorted(os.scandir(folder), key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            visited += 1
+            if visited >= 512:
+                break
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+            name = entry.name
+            if name.startswith(".") or name.lower() in IGNORED or PRIVATE.search(name):
+                continue
+            sub_rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            if not permitted(Path(sub_rel)):
+                continue
+            sub_path = folder / name
+            for fname in filenames:
+                mf_rel = f"{sub_rel}/{fname}"
+                cand = sub_path / fname
+                if cand.is_file() and not cand.is_symlink() and permitted(Path(mf_rel)):
+                    found.append((depth + 1, mf_rel))
+            if depth + 1 < max_depth:
+                queue.append((sub_path, sub_rel, depth + 1))
+    return found
+
+
+def _parse_gradle_settings(root, manifest_rel):
+    """Parse Gradle settings.gradle(.kts) resolving nested subproject directories."""
+    text = _read_small_text(root, manifest_rel, max_bytes=524288)
+    if not text:
+        return []
+    clean = _strip_slash_comments(text)
+    manifest_dir = Path(manifest_rel).parent.as_posix()
+    manifest_prefix = "" if manifest_dir in ("", ".") else manifest_dir + "/"
+    overrides = {}
+    for m in re.finditer(
+        r'''project\(\s*["'](:[^"']+)["']\s*\)\.projectDir\s*=\s*(?:file|File)\(\s*(?:(?:rootDir|settingsDir)\s*,\s*)?["']([^"']+)["']\s*\)''',
+        clean,
+    ):
+        overrides[m.group(1)] = m.group(2)
+    seen_names = []
+    seen_set = set()
+    for inc in re.finditer(r"\binclude\s*(?:\(([^)]*)\)|([^\n;]+))", clean):
+        chunk = inc.group(1) or inc.group(2) or ""
+        for raw in re.findall(r'''["'](:?[A-Za-z0-9_.:/-]+)["']''', chunk):
+            mod_name = raw if raw.startswith(":") else ":" + raw
+            if mod_name not in seen_set:
+                seen_set.add(mod_name)
+                seen_names.append(mod_name)
+    modules = []
+    for mod_name in seen_names[:MAX_TOPOLOGY_MODULES]:
+        raw_dir = overrides.get(mod_name, mod_name.lstrip(":").replace(":", "/"))
+        if raw_dir.startswith("./"):
+            raw_dir = raw_dir[2:]
+        rel_dir = _safe_subdir(root, manifest_prefix + raw_dir)
+        if not rel_dir:
+            continue
+        modules.append({
+            "name": mod_name,
+            "path": rel_dir,
+            "manifest": manifest_rel,
+            "deps": [],
+            "api_deps": [],
+            "test_deps": [],
+            "public_surface": _detect_public_surface(root, rel_dir),
+        })
+    return modules
+
+
+def _parse_gradle_build_deps(btxt, self_name, mod_by_norm):
+    """Extract typed (api, implementation, test) inter-module dependencies from build.gradle(.kts)."""
+    clean = _strip_slash_comments(btxt)
+    api_deps, impl_deps, test_deps = [], [], []
+    seen_api, seen_impl, seen_test = set(), set(), set()
+
+    def record(dep, kind):
+        if not dep or dep == self_name:
+            return
+        if kind == "test":
+            if dep not in seen_test and len(test_deps) < MAX_MODULE_DEPS:
+                seen_test.add(dep)
+                test_deps.append(dep)
+        elif kind == "api":
+            if dep not in seen_api and len(api_deps) < MAX_MODULE_DEPS:
+                seen_api.add(dep)
+                api_deps.append(dep)
+            if dep not in seen_impl and len(impl_deps) < MAX_MODULE_DEPS:
+                seen_impl.add(dep)
+                impl_deps.append(dep)
+        else:
+            if dep not in seen_impl and len(impl_deps) < MAX_MODULE_DEPS:
+                seen_impl.add(dep)
+                impl_deps.append(dep)
+
+    def cfg_kind(cfg):
+        low = (cfg or "").lower()
+        if "test" in low:
+            return "test"
+        if low == "api" or low.endswith("api"):
+            return "api"
+        return "implementation"
+
+    for line in clean.splitlines():
+        if "project" not in line:
+            continue
+        cfg_m = re.match(r"\s*([A-Za-z][A-Za-z0-9_]*)\s*(?:\(|\s)", line)
+        kind = cfg_kind(cfg_m.group(1) if cfg_m else "")
+        for dm in re.finditer(r'''project\(\s*(?:path\s*=\s*)?["'](:[^"']+)["']\s*\)''', line):
+            record(dm.group(1), kind)
+        for am in re.finditer(r"\bprojects\.([a-zA-Z0-9_.]+)", line):
+            dep = mod_by_norm.get(_norm_mod_key(am.group(1)))
+            if dep:
+                record(dep, kind)
+    return impl_deps, api_deps, test_deps
+
+
+def _finalize_topology_layers(modules):
+    """Refine module layers with DAG in-degree / out-degree across declared modules."""
+    known = {m["name"] for m in modules}
+    in_deg, out_deg = Counter(), Counter()
+    for m in modules:
+        for d in m.get("deps", ()):
+            if d in known and d != m["name"]:
+                out_deg[m["name"]] += 1
+                in_deg[d] += 1
+    for m in modules:
+        m["layer"] = _infer_module_layer(
+            m["name"], m["path"], m.get("public_surface", ()),
+            in_degree=in_deg[m["name"]], out_degree=out_deg[m["name"]],
+        )
+    return modules
+
+
 def extract_topology(root):
-    """Read tiny declarative workspace/build manifests first to map L1 modules and export files."""
+    """Read declarative workspace/build manifests (root or nested) to map full module DAG and export files."""
+    root = Path(root).resolve()
     manifests, modules, export_files = [], [], []
     kind = "directory"
-    for marker in ("gradle/libs.versions.toml", "CMakeLists.txt", "INTEGRATION_GUIDE.md",
-                   "README.md", "STRINGS.md", "DESIGN.md"):
+    marker_names = ("gradle/libs.versions.toml", "CMakeLists.txt", "INTEGRATION_GUIDE.md",
+                    "README.md", "STRINGS.md", "DESIGN.md", "AGENTS.md")
+    for marker in marker_names:
         if (root / marker).is_file() and not (root / marker).is_symlink() and permitted(Path(marker)):
             export_files.append(marker)
 
-    # 1. Gradle multi-module workspace (settings.gradle.kts / settings.gradle)
-    gradle_name = next((n for n in ("settings.gradle.kts", "settings.gradle") if (root / n).is_file()), None)
-    if gradle_name:
-        text = _read_small_text(root, gradle_name)
-        if text:
-            kind = "gradle"
-            manifests.append(gradle_name)
-            overrides = {}
-            for m in re.finditer(
-                r'''project\(\s*["'](:[^"']+)["']\s*\)\.projectDir\s*=\s*(?:file|File)\(\s*(?:rootDir\s*,\s*)?["']([^"']+)["']\s*\)''',
-                text,
-            ):
-                overrides[m.group(1)] = m.group(2)
-            seen_names = []
-            for inc in re.finditer(r"\binclude\s*(?:\(([^)]*)\)|([^\n;]+))", text):
-                chunk = inc.group(1) or inc.group(2) or ""
-                for raw in re.findall(r'''["'](:?[A-Za-z0-9_.:/-]+)["']''', chunk):
-                    mod_name = raw if raw.startswith(":") else ":" + raw
-                    if mod_name not in seen_names:
-                        seen_names.append(mod_name)
-            mod_by_norm = {}
-            for mod_name in seen_names[:160]:
-                raw_dir = overrides.get(mod_name, mod_name.lstrip(":").replace(":", "/"))
-                rel_dir = _safe_subdir(root, raw_dir)
-                if not rel_dir:
+    # 1. Gradle multi-module workspace (root or nested up to depth 2, e.g. android/settings.gradle.kts)
+    gradle_candidates = _discover_manifests(root, ("settings.gradle.kts", "settings.gradle"), max_depth=2)
+    best_gradle = None
+    for depth, mf_rel in gradle_candidates:
+        parsed_mods = _parse_gradle_settings(root, mf_rel)
+        if not parsed_mods:
+            continue
+        score = (depth, -len(parsed_mods), mf_rel)
+        if best_gradle is None or score < best_gradle[0]:
+            best_gradle = (score, mf_rel, parsed_mods)
+    if best_gradle is not None:
+        _, mf_rel, modules = best_gradle
+        kind = "gradle"
+        manifests.append(mf_rel)
+        mf_dir = Path(mf_rel).parent.as_posix()
+        if mf_dir not in ("", "."):
+            for marker in ("gradle/libs.versions.toml", "README.md", "DESIGN.md", "AGENTS.md"):
+                nested_marker = f"{mf_dir}/{marker}"
+                if (nested_marker not in export_files and (root / nested_marker).is_file()
+                        and not (root / nested_marker).is_symlink() and permitted(Path(nested_marker))):
+                    export_files.append(nested_marker)
+        mod_by_norm = {_norm_mod_key(rec["name"]): rec["name"] for rec in modules}
+        for rec in modules:
+            for bf in ("build.gradle.kts", "build.gradle"):
+                btxt = _read_small_text(root, rec["path"] + "/" + bf, max_bytes=131072)
+                if not btxt:
                     continue
-                rec = {"name": mod_name, "path": rel_dir, "deps": []}
-                modules.append(rec)
-                mod_by_norm[_norm_mod_key(mod_name)] = mod_name
-            # Parse bounded inter-module dependencies from build.gradle(.kts)
-            for rec in modules[:80]:
-                for bf in ("build.gradle.kts", "build.gradle"):
-                    btxt = _read_small_text(root, rec["path"] + "/" + bf, max_bytes=65536)
-                    if not btxt:
-                        continue
-                    deps = []
-                    for dm in re.finditer(r'''project\(\s*["'](:[^"']+)["']\s*\)''', btxt):
-                        dep = dm.group(1)
-                        if dep != rec["name"] and dep not in deps:
-                            deps.append(dep)
-                    for am in re.finditer(r"\bprojects\.([a-zA-Z0-9_.]+)", btxt):
-                        dep = mod_by_norm.get(_norm_mod_key(am.group(1)))
-                        if dep and dep != rec["name"] and dep not in deps:
-                            deps.append(dep)
-                    rec["deps"] = deps[:16]
-                    break
+                impl_deps, api_deps, test_deps = _parse_gradle_build_deps(btxt, rec["name"], mod_by_norm)
+                rec["deps"] = impl_deps
+                rec["api_deps"] = api_deps
+                rec["test_deps"] = test_deps
+                break
 
-    # 2. Cargo workspace (Cargo.toml)
-    if not modules and (root / "Cargo.toml").is_file():
-        text = _read_small_text(root, "Cargo.toml")
-        if text and "[workspace]" in text:
-            kind = "cargo"
-            manifests.append("Cargo.toml")
+    # 2. Cargo workspace (Cargo.toml, root or depth 1)
+    if not modules:
+        for _, mf_rel in _discover_manifests(root, ("Cargo.toml",), max_depth=1):
+            text = _read_small_text(root, mf_rel)
+            if not text or "[workspace]" not in text:
+                continue
+            mf_dir = Path(mf_rel).parent.as_posix()
+            mf_prefix = "" if mf_dir in ("", ".") else mf_dir + "/"
             m = re.search(r"members\s*=\s*\[([^\]]*)\]", text, re.S)
-            if m:
-                for pat in re.findall(r'''["']([^"']+)["']''', m.group(1))[:64]:
-                    candidates_dirs = (
-                        [p.relative_to(root).as_posix() for p in sorted(root.glob(pat)) if p.is_dir()]
-                        if "*" in pat else [pat]
-                    )
-                    for d in candidates_dirs[:32]:
-                        rel = _safe_subdir(root, d)
-                        if rel:
-                            modules.append({"name": rel, "path": rel, "deps": []})
+            if not m:
+                continue
+            found_mods = []
+            base_dir = root if not mf_prefix else (root / mf_dir)
+            for pat in re.findall(r'''["']([^"']+)["']''', m.group(1))[:128]:
+                candidates_dirs = (
+                    [p.relative_to(root).as_posix() for p in sorted(base_dir.glob(pat)) if p.is_dir()]
+                    if "*" in pat else [mf_prefix + pat]
+                )
+                for d in candidates_dirs[:64]:
+                    rel = _safe_subdir(root, d)
+                    if rel:
+                        found_mods.append({
+                            "name": rel, "path": rel, "manifest": mf_rel,
+                            "deps": [], "api_deps": [], "test_deps": [],
+                            "public_surface": _detect_public_surface(root, rel),
+                        })
+            if found_mods:
+                kind = "cargo"
+                manifests.append(mf_rel)
+                modules = found_mods[:MAX_TOPOLOGY_MODULES]
+                break
 
-    # 3. Node / TypeScript workspaces (package.json)
-    if not modules and (root / "package.json").is_file():
-        text = _read_small_text(root, "package.json")
-        if text:
+    # 3. Node / TypeScript workspaces (package.json, root or depth 1)
+    if not modules:
+        for _, mf_rel in _discover_manifests(root, ("package.json",), max_depth=1):
+            text = _read_small_text(root, mf_rel)
+            if not text:
+                continue
             try:
                 pkg = json.loads(text)
             except ValueError:
-                pkg = {}
+                continue
             ws = pkg.get("workspaces")
             pats = ws if isinstance(ws, list) else (ws.get("packages", []) if isinstance(ws, dict) else [])
-            if pats:
+            if not pats:
+                continue
+            mf_dir = Path(mf_rel).parent.as_posix()
+            mf_prefix = "" if mf_dir in ("", ".") else mf_dir + "/"
+            base_dir = root if not mf_prefix else (root / mf_dir)
+            found_mods = []
+            pkg_name_to_mod = {}
+            for pat in pats[:64]:
+                if not isinstance(pat, str) or pat.startswith("!"):
+                    continue
+                hits = ([p.relative_to(root).as_posix() for p in sorted(base_dir.glob(pat)) if p.is_dir()]
+                        if "*" in pat else [mf_prefix + pat])
+                for d in hits[:64]:
+                    rel = _safe_subdir(root, d)
+                    if rel:
+                        rec = {
+                            "name": rel, "path": rel, "manifest": mf_rel,
+                            "deps": [], "api_deps": [], "test_deps": [],
+                            "public_surface": _detect_public_surface(root, rel),
+                        }
+                        found_mods.append(rec)
+                        sub_txt = _read_small_text(root, rel + "/package.json", max_bytes=65536)
+                        if sub_txt:
+                            try:
+                                sp = json.loads(sub_txt)
+                                if isinstance(sp.get("name"), str) and sp["name"]:
+                                    pkg_name_to_mod[sp["name"]] = rel
+                                rec["_raw_deps"] = list((sp.get("dependencies") or {}).keys())
+                                rec["_raw_dev"] = list((sp.get("devDependencies") or {}).keys())
+                            except ValueError:
+                                pass
+            if found_mods:
                 kind = "npm"
-                manifests.append("package.json")
-                for pat in pats[:32]:
-                    if not isinstance(pat, str) or pat.startswith("!"):
-                        continue
-                    hits = ([p.relative_to(root).as_posix() for p in sorted(root.glob(pat)) if p.is_dir()]
-                            if "*" in pat else [pat])
-                    for d in hits[:32]:
-                        rel = _safe_subdir(root, d)
-                        if rel:
-                            modules.append({"name": rel, "path": rel, "deps": []})
+                manifests.append(mf_rel)
+                for rec in found_mods:
+                    rec["deps"] = [pkg_name_to_mod[d] for d in rec.pop("_raw_deps", ())
+                                   if d in pkg_name_to_mod and pkg_name_to_mod[d] != rec["name"]][:MAX_MODULE_DEPS]
+                    rec["test_deps"] = [pkg_name_to_mod[d] for d in rec.pop("_raw_dev", ())
+                                        if d in pkg_name_to_mod and pkg_name_to_mod[d] != rec["name"]][:MAX_MODULE_DEPS]
+                modules = found_mods[:MAX_TOPOLOGY_MODULES]
+                break
 
-    # 4. Go workspace (go.work)
-    if not modules and (root / "go.work").is_file():
-        text = _read_small_text(root, "go.work")
-        if text:
-            kind = "go"
-            manifests.append("go.work")
+    # 4. Go workspace (go.work, root or depth 1)
+    if not modules:
+        for _, mf_rel in _discover_manifests(root, ("go.work",), max_depth=1):
+            text = _read_small_text(root, mf_rel)
+            if not text:
+                continue
+            mf_dir = Path(mf_rel).parent.as_posix()
+            mf_prefix = "" if mf_dir in ("", ".") else mf_dir + "/"
+            found_mods = []
             for m in re.finditer(r"(?:^|\s)\./([A-Za-z0-9_./-]+)", text):
-                rel = _safe_subdir(root, m.group(1))
+                rel = _safe_subdir(root, mf_prefix + m.group(1))
                 if rel:
-                    modules.append({"name": rel, "path": rel, "deps": []})
+                    found_mods.append({
+                        "name": rel, "path": rel, "manifest": mf_rel,
+                        "deps": [], "api_deps": [], "test_deps": [],
+                        "public_surface": _detect_public_surface(root, rel),
+                    })
+            if found_mods:
+                kind = "go"
+                manifests.append(mf_rel)
+                modules = found_mods[:MAX_TOPOLOGY_MODULES]
+                break
 
     # 5. Directory-level L1 fallback (works for Python, non-manifest repos, and docs trees)
     if not modules:
@@ -619,13 +901,19 @@ def extract_topology(root):
                 if entry.is_dir(follow_symlinks=False) and not entry.is_symlink():
                     rel = _safe_subdir(root, entry.name)
                     if rel:
-                        modules.append({"name": rel, "path": rel, "deps": []})
+                        modules.append({
+                            "name": rel, "path": rel, "manifest": "",
+                            "deps": [], "api_deps": [], "test_deps": [],
+                            "public_surface": _detect_public_surface(root, rel),
+                        })
         except OSError:
             pass
         if (root / "pyproject.toml").is_file():
             manifests.append("pyproject.toml")
 
-    return {"kind": kind, "manifests": manifests[:8], "modules": modules[:160], "export_files": export_files[:12]}
+    _finalize_topology_layers(modules)
+    return {"kind": kind, "manifests": manifests[:8], "modules": modules[:MAX_TOPOLOGY_MODULES],
+            "export_files": export_files[:16]}
 
 
 def _module_matcher(topology):
@@ -896,6 +1184,9 @@ def scan(store, workspace, goal, max_files, max_bytes, stop, key, guard):
         store.db.executemany("INSERT OR REPLACE INTO repo_files VALUES (?,?,?,?,?,?)", updates)
         store.db.execute("INSERT OR REPLACE INTO repo_indexes VALUES (?,?,?,?)",
                          (workspace, revision, canonical(snapshot), saved_at))
+    if len(selected) <= 1500:
+        from .repo_full_graph import materialize_graph
+        materialize_graph(store, workspace, topology=topology)
     return {"kind": "repo_index", "revision": revision, "commit": head, "counts": dict(counts),
             "indexed": len(selected), "changed": len(changed), "partial": bool(counts["limited"] or counts["unavailable"])}
 
@@ -1010,5 +1301,8 @@ def scan_scope(store, workspace, scope, *, goal="", max_files=60,
             store.db.executemany("INSERT OR REPLACE INTO repo_files VALUES (?,?,?,?,?,?)", updates)
             store.db.execute("INSERT OR REPLACE INTO repo_indexes VALUES (?,?,?,?)",
                              (workspace, revision, canonical(new_snap), saved_at))
+        if len(selected) <= 1500:
+            from .repo_full_graph import materialize_graph
+            materialize_graph(store, workspace, topology=topology)
     in_scope = sum(1 for p in selected if p == clean or p.startswith(clean + "/"))
     return {"scope": clean, "indexed_new": new_count, "reused": reused, "total_in_scope": in_scope}

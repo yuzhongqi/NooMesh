@@ -14,7 +14,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 MAX_EVIDENCE_BYTES = 16 * 1024 * 1024
 MAX_PACKET_BYTES = 12_000
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}\Z")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -471,6 +471,61 @@ class Store:
                 PRIMARY KEY(workspace, review_id, comment_id));
             CREATE INDEX IF NOT EXISTS review_feedback_ws
                 ON review_feedback_items(workspace, completed_at);
+            CREATE TABLE IF NOT EXISTS repo_graph_nodes (
+                workspace TEXT NOT NULL REFERENCES workspaces(id),
+                id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                name TEXT NOT NULL,
+                short_name TEXT NOT NULL,
+                line INTEGER NOT NULL,
+                end_line INTEGER,
+                role TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                parsed TEXT NOT NULL,
+                flags TEXT NOT NULL,
+                PRIMARY KEY(workspace, id));
+            CREATE INDEX IF NOT EXISTS repo_graph_nodes_path
+                ON repo_graph_nodes(workspace, path);
+            CREATE INDEX IF NOT EXISTS repo_graph_nodes_name
+                ON repo_graph_nodes(workspace, name);
+            CREATE INDEX IF NOT EXISTS repo_graph_nodes_short
+                ON repo_graph_nodes(workspace, short_name);
+            CREATE TABLE IF NOT EXISTS repo_graph_edges (
+                workspace TEXT NOT NULL REFERENCES workspaces(id),
+                source TEXT NOT NULL,
+                target TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                path TEXT NOT NULL,
+                lines TEXT NOT NULL,
+                PRIMARY KEY(workspace, source, target, kind));
+            CREATE INDEX IF NOT EXISTS repo_graph_edges_src
+                ON repo_graph_edges(workspace, source, kind);
+            CREATE INDEX IF NOT EXISTS repo_graph_edges_dst
+                ON repo_graph_edges(workspace, target, kind);
+            CREATE INDEX IF NOT EXISTS repo_graph_edges_path
+                ON repo_graph_edges(workspace, path);
+            CREATE TABLE IF NOT EXISTS repo_modules (
+                workspace TEXT NOT NULL REFERENCES workspaces(id),
+                name TEXT NOT NULL,
+                path TEXT NOT NULL,
+                manifest TEXT NOT NULL,
+                layer TEXT NOT NULL,
+                public_surface TEXT NOT NULL DEFAULT '[]',
+                file_count INTEGER NOT NULL DEFAULT 0,
+                symbol_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(workspace, name));
+            CREATE INDEX IF NOT EXISTS repo_modules_path
+                ON repo_modules(workspace, path);
+            CREATE TABLE IF NOT EXISTS repo_module_deps (
+                workspace TEXT NOT NULL REFERENCES workspaces(id),
+                source TEXT NOT NULL,
+                target TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                PRIMARY KEY(workspace, source, target, kind));
+            CREATE INDEX IF NOT EXISTS repo_module_deps_src
+                ON repo_module_deps(workspace, source);
+            CREATE INDEX IF NOT EXISTS repo_module_deps_dst
+                ON repo_module_deps(workspace, target);
         """)
         with self.transaction():
             trace_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(tool_traces)")}
