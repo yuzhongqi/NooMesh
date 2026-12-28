@@ -293,6 +293,83 @@ class RepoNormsAndSeamsTests(unittest.TestCase):
         self.assertIn("Stop leaked session on cancel", txt)
         self.assertNotIn("Posted by bot", txt)
 
+    def test_monorepo_root_guidelines_upward_inheritance_and_callee_invariants(self):
+        from local_learning_runtime.repo_full_graph import find_cross_module_callees
+
+        mono = self.root / "monorepo"
+        sub_android = mono / "apps" / "android"
+        sub_android.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q"], cwd=str(mono), check=True)
+
+        # Monorepo-root Android guideline (multiline YAML list applyTo + prose under # rule-slug)
+        (mono / ".github" / "guidelines").mkdir(parents=True)
+        (mono / ".github" / "guidelines" / "android-checkout.guidelines.md").write_text(
+            "---\n"
+            "name: android-checkout\n"
+            "description: Android checkout concurrency and telemetry guidelines\n"
+            "applyTo:\n"
+            "  - \"apps/android/mobile/features/checkout/**\"\n"
+            "  - \"otherapp/word/**\"\n"
+            "---\n"
+            "# avoid-blocking-main-thread\n"
+            "  - Category: Concurrency\n\n"
+            "  Always dispatch native checkout initialization off the main thread and verify cancellation.\n",
+            encoding="utf-8",
+        )
+        # Sibling iOS-only guideline MUST NOT pollute Android workspace
+        (mono / ".github" / "guidelines" / "ios-swiftui.guidelines.md").write_text(
+            "---\n"
+            "name: ios-swiftui\n"
+            "description: iOS SwiftUI guidelines\n"
+            "applyTo:\n"
+            "  - \"apps/ios/**\"\n"
+            "---\n"
+            "# swiftui-rule\n"
+            "  Never mutate SwiftUI state off MainActor.\n",
+            encoding="utf-8",
+        )
+        (sub_android / "mobile" / "features" / "checkout").mkdir(parents=True)
+
+        s2 = Store(self.root / "state2")
+        try:
+            s2.register("mono/android", sub_android, "android")
+            authorize(s2, ["mono/android"], True)
+            st = sync_repo_norms(s2, "mono/android")
+            self.assertEqual(st["norms"], 1)
+            norms = query_applicable_norms(
+                s2, "mono/android", ["mobile/features/checkout/src/Checkout.kt"],
+            )
+            self.assertEqual(len(norms), 1)
+            self.assertEqual(norms[0]["path"], "@repo_root/.github/guidelines/android-checkout.guidelines.md")
+            self.assertEqual(norms[0]["scope_pattern"], "mobile/features/checkout/**")
+            self.assertIn("Always dispatch native checkout initialization", norms[0]["clauses"][0]["text"])
+        finally:
+            s2.close()
+
+        # Cross-module callee detection + async-cancel & bidirectional-error-isolation invariants
+        sync_repo(self.store, "arch/android")
+        callees = find_cross_module_callees(
+            self.store, "arch/android",
+            ["mobile/features/checkout/src/main/java/demo/checkout/CheckoutCoordinator.kt"],
+        )
+        self.assertTrue(any(c["target_module"] == ":core" and c["target_symbol"].endswith("PaymentGateway.charge")
+                            for c in callees), f"Expected :core callee, got {callees}")
+
+        diff_snippet = (
+            "+    fun start() = delegate.start().flowOn(Dispatchers.IO.limitedParallelism(1))\n"
+            "+    fun onText(raw: String) { try { codec.responseId(raw) } catch (e: Exception) {} }\n"
+        )
+        chk = build_review_checklist(
+            self.store, "arch/android",
+            ["mobile/features/checkout/src/main/java/demo/checkout/CheckoutCoordinator.kt"],
+            diff_text=diff_snippet,
+            max_items=16,
+        )
+        ref_ids = {it.get("ref_id") for it in chk["items"]}
+        self.assertIn("inv-cross-module-callee", ref_ids)
+        self.assertIn("inv-async-cancel-and-cleanup", ref_ids)
+        self.assertIn("inv-bidirectional-error-isolation", ref_ids)
+
 
 if __name__ == "__main__":
     unittest.main()
