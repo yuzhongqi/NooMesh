@@ -731,17 +731,21 @@ def _parse_gradle_build_deps(btxt, self_name, mod_by_norm):
             return "api"
         return "implementation"
 
-    for line in clean.splitlines():
-        if "project" not in line:
-            continue
-        cfg_m = re.match(r"\s*([A-Za-z][A-Za-z0-9_]*)\s*(?:\(|\s)", line)
-        kind = cfg_kind(cfg_m.group(1) if cfg_m else "")
-        for dm in re.finditer(r'''project\(\s*(?:path\s*=\s*)?["'](:[^"']+)["']\s*\)''', line):
-            record(dm.group(1), kind)
-        for am in re.finditer(r"\bprojects\.([a-zA-Z0-9_.]+)", line):
-            dep = mod_by_norm.get(_norm_mod_key(am.group(1)))
-            if dep:
-                record(dep, kind)
+    # Match single-line and multiline configuration calls: api(\n project(":a")\n) or implementation(projects.foo.bar)
+    for m in re.finditer(
+        r'''\b([A-Za-z][A-Za-z0-9_]*)\s*(?:\(\s*|\s+)project\(\s*(?:path\s*=\s*)?["'](:[^"']+)["']\s*\)''',
+        clean,
+        re.S,
+    ):
+        record(m.group(2), cfg_kind(m.group(1)))
+    for m in re.finditer(
+        r"\b([A-Za-z][A-Za-z0-9_]*)\s*(?:\(\s*|\s+)projects\.([a-zA-Z0-9_.]+)",
+        clean,
+        re.S,
+    ):
+        dep = mod_by_norm.get(_norm_mod_key(m.group(2)))
+        if dep:
+            record(dep, cfg_kind(m.group(1)))
     return impl_deps, api_deps, test_deps
 
 

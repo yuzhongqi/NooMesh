@@ -24,6 +24,20 @@ _BOT_NOISE_AUTHOR_RE = re.compile(
     r"validator|auto-merge|release[-_\s]?bot)"
 )
 _AI_REVIEW_RE = re.compile(r"(?i)(?:ai-generated|agency\s+review|pr\s+assistant|copilot\s+code\s+review)")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+_HTML_BADGE_RE = re.compile(r"<(?:span|sub|small)\b[^>]*>.*?</(?:span|sub|small)>", re.I | re.S)
+_HTML_TAG_RE = re.compile(r"</?(?:br|p|div|span|sub|small|code|strong|em|b|i|a)\b[^>]*>", re.I)
+_AI_HEADER_LINE_RE = re.compile(r"(?im)^\s*(?:🤖\s*)?ai-generated\s*$")
+
+
+def _clean_review_content(content: str) -> str:
+    """Strip inline HTML badges, comments, and bot boilerplate so summaries lead with the real finding."""
+    text = _HTML_COMMENT_RE.sub(" ", content)
+    text = _HTML_BADGE_RE.sub(" ", text)
+    text = _HTML_TAG_RE.sub(" ", text)
+    text = _AI_HEADER_LINE_RE.sub("", text)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return "\n".join(lines).strip()
 
 
 def _strip_prefix(raw_path: Optional[str], path_prefix: str) -> Optional[str]:
@@ -148,13 +162,14 @@ def normalize_ado_pr(
                 elif not raw_fp and later_iter:
                     caused_edit = True
 
+        cleaned_text = _clean_review_content(content) or content
         comments_out.append({
             "id": str(thread.get("id") or len(comments_out)),
             "author_kind": author_kind,
             "status": status,
             "path": rel_fp or "",
             "line": line if isinstance(line, int) else None,
-            "text": content,
+            "text": cleaned_text,
             "caused_edit": caused_edit,
             "replies_count": max(0, len(t_comments) - 1),
         })

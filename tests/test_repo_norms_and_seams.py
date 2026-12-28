@@ -240,6 +240,59 @@ class RepoNormsAndSeamsTests(unittest.TestCase):
         cnt = self.store.db.execute("SELECT count(*) FROM repo_norms WHERE workspace='arch/android'").fetchone()[0]
         self.assertEqual(cnt, 0)
 
+    def test_multiline_gradle_deps_hub_leaf_filtering_and_html_badge_stripping(self):
+        from local_learning_runtime.repo_index import extract_topology
+        from local_learning_runtime.repo_reviews import normalize_ado_pr
+
+        # Multiline Gradle dependency call
+        self._write(
+            "mobile/features/checkout/build.gradle.kts",
+            """
+            dependencies {
+                api(
+                    project(":core")
+                )
+            }
+            """,
+        )
+        topo = extract_topology(self.repo)
+        by_name = {m["name"]: m for m in topo["modules"]}
+        self.assertIn(":core", by_name[":features:checkout"]["api_deps"])
+
+        # Generic sealed/helper names (Success/send) should not crowd out real hubs
+        self._write(
+            "mobile/features/checkout/src/main/java/demo/checkout/CheckoutOutcome.kt",
+            """
+            package demo.checkout
+            sealed class CheckoutOutcome {
+                object Success : CheckoutOutcome()
+                object Failure : CheckoutOutcome()
+                fun send() {}
+                fun helper() { send(); send(); send(); send() }
+            }
+            """,
+        )
+        sync_repo(self.store, "arch/android")
+        dag = query_module_dag(self.store, "arch/android", ":features:checkout")
+        hub_shorts = {h["name"].split(".")[-1] for h in dag["architectural_hubs"]}
+        self.assertNotIn("send", hub_shorts)
+        self.assertIn("CheckoutCoordinator", hub_shorts)
+
+        # Inline HTML badges / footers are stripped from ADO review summaries
+        norm = normalize_ado_pr(
+            {"pullRequestId": 99, "closedDate": "2026-12-28T00:00:00Z",
+             "changedFilesSummary": {"secondComparingIteration": 2, "changeEntries": [{"item": {"path": "/a/Foo.kt"}}]}},
+            [{"id": 1, "status": 2,
+              "threadContext": {"filePath": "/a/Foo.kt", "rightFileStart": {"line": 10}},
+              "pullRequestThreadContext": {"iterationContext": {"secondComparingIteration": 1}},
+              "comments": [{"author": {"displayName": "Agency Review"}, "commentType": 1,
+                            "content": "<span style='color:red'>Iteration #1</span>\n🤖 AI-generated\n**Blocking** Stop leaked session on cancel\n<sub>Posted by bot</sub><!-- hidden -->"}]}],
+        )
+        txt = norm["comments"][0]["text"]
+        self.assertFalse(txt.startswith("<span"))
+        self.assertIn("Stop leaked session on cancel", txt)
+        self.assertNotIn("Posted by bot", txt)
+
 
 if __name__ == "__main__":
     unittest.main()

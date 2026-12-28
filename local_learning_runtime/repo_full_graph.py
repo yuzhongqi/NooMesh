@@ -1024,8 +1024,9 @@ def query_seams_and_exemplars(store: Store, workspace: str, scope_prefix: str, *
                 "name": rec["name"], "path": rec["path"], "line": rec["line"], "markers": markers,
             })
 
-    # Aggregate incoming calls, implements, and DI bindings for symbols in scope
+    # Aggregate incoming cross-file calls, implements, and DI bindings for symbols in scope
     in_calls: Counter = Counter()
+    in_caller_files: Counter = Counter()
     in_impls: Counter = Counter()
     in_di: Counter = Counter()
     out_impls_by_path: Dict[str, Set[str]] = defaultdict(set)
@@ -1036,13 +1037,17 @@ def query_seams_and_exemplars(store: Store, workspace: str, scope_prefix: str, *
         chunk = node_ids[start:start + 400]
         ph = ",".join("?" for _ in chunk)
         for er in store.db.execute(
-            f"SELECT target, kind, count(*) AS c FROM repo_graph_edges "
-            f"WHERE workspace=? AND target IN ({ph}) AND kind IN ('calls','implements','binds','provides') "
-            f"GROUP BY target, kind",
+            f"SELECT e.target, e.kind, count(*) AS c, "
+            f"count(DISTINCT CASE WHEN e.path != t.path THEN e.path END) AS xfiles "
+            f"FROM repo_graph_edges e "
+            f"JOIN repo_graph_nodes t ON t.workspace=e.workspace AND t.id=e.target "
+            f"WHERE e.workspace=? AND e.target IN ({ph}) AND e.kind IN ('calls','implements','binds','provides') "
+            f"GROUP BY e.target, e.kind",
             (workspace, *chunk),
         ):
             if er["kind"] == "calls":
                 in_calls[er["target"]] = er["c"]
+                in_caller_files[er["target"]] = er["xfiles"]
             elif er["kind"] == "implements":
                 in_impls[er["target"]] = er["c"]
             else:
@@ -1063,22 +1068,34 @@ def query_seams_and_exemplars(store: Store, workspace: str, scope_prefix: str, *
                 if len(di_targets_by_src[er["source"]]) < 6:
                     di_targets_by_src[er["source"]].append(f"{er['kind']}:{er['tgt_short']}")
 
+    generic_leaf_names = frozenset((
+        "success", "failure", "error", "loading", "empty", "none", "unknown", "idle", "ready",
+        "send", "call", "invoke", "run", "get", "set", "apply", "build", "create", "copy",
+        "equals", "hashcode", "tostring", "close", "dispose", "start", "stop", "reset",
+    ))
     target = goal_terms(goal)
-    # 1. Architectural Hubs (interfaces, DI modules, singletons, high-fan-in coordinators)
+    # 1. Architectural Hubs (type-first: interfaces, DI modules, singletons, cross-file coordinators)
     hub_scored = []
     for rec in parsed_nodes:
         nid = rec["id"]
         anns = set(rec["annotations"])
+        short_low = rec["short_name"].lower()
         di_cnt = in_di[nid] + len(di_targets_by_src.get(nid, ()))
-        is_hub = (in_impls[nid] >= 1 or di_cnt >= 1 or "Module" in anns or "Singleton" in anns or in_calls[nid] >= 3)
-        if not is_hub:
-            continue
+        xfiles = in_caller_files[nid]
+        has_structural_role = (in_impls[nid] >= 1 or di_cnt >= 1 or "Module" in anns or "Singleton" in anns)
+        if not has_structural_role:
+            if short_low in generic_leaf_names:
+                continue
+            if not rec["is_class"] and xfiles < 3:
+                continue
+            if rec["is_class"] and xfiles < 2:
+                continue
         goal_hit = len(target & terms(rec["name"] + " " + rec["path"])) if target else 0
         score = (
-            in_impls[nid] * 4.5 + di_cnt * 3.5 + min(in_calls[nid], 15) * 1.5
-            + (4.0 if "Module" in anns else 0.0)
-            + (3.0 if "Singleton" in anns else 0.0)
-            + (2.0 if rec["is_class"] else 0.0)
+            in_impls[nid] * 5.0 + di_cnt * 4.0 + min(xfiles, 15) * 2.5
+            + (5.0 if "Module" in anns else 0.0)
+            + (4.0 if "Singleton" in anns else 0.0)
+            + (3.0 if rec["is_class"] else 0.0)
             + goal_hit * 5.0
         )
         hub_scored.append((score, rec, di_cnt))
