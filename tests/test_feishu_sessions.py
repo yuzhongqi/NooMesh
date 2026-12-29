@@ -6,7 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 from local_learning_runtime import feishu, feishu_sessions as sessions
 from local_learning_runtime.clients import hook
@@ -28,6 +28,10 @@ class FeishuSessionTests(unittest.TestCase):
         feishu.configure_feishu(self.store, True, "cli_demo", "dummy")
         self.connection = feishu.read_config(self.store.home)["connection"]
         self.counter = 0
+        mock = patch("local_learning_runtime.feishu_codex.list_codex_threads", return_value=[{
+            "id": CODEX, "name": "Codex title", "cwd": str(self.cwd), "status": {"type": "notLoaded"}}])
+        self.recents = mock.start()
+        self.addCleanup(mock.stop)
         code = feishu.pair_feishu(self.store, True)["code"]
         self.assertIn("配对成功", self.dm("/pair " + code))
         register_live_session(self.store, CODEX, "codex-hooks", str(self.cwd), "Codex title")
@@ -61,7 +65,9 @@ class FeishuSessionTests(unittest.TestCase):
         self.assertIn("已选择", self.dm("/use " + CODEX))
         seen = []
 
-        def run(session, cwd, prompt, *, on_started):
+        def run(session, cwd, prompt, *, on_started, workspace_write, on_approval):
+            self.assertIs(workspace_write, session is None)
+            self.assertTrue(callable(on_approval))
             seen.append((session, cwd, prompt))
             if session is None:
                 on_started(direct)
@@ -89,6 +95,7 @@ class FeishuSessionTests(unittest.TestCase):
         self.assertNotIn("dialog", config)
 
     def test_direct_without_live_sessions_and_no_transfer_after_unpair(self):
+        self.recents.return_value = []
         with self.store.transaction():
             self.store.db.execute("DELETE FROM live_sessions")
         old = feishu.feishu_binding(self.store)
@@ -99,9 +106,88 @@ class FeishuSessionTests(unittest.TestCase):
         self.assertNotIn("direct_thread", feishu.read_config(self.store.home))
         feishu.unpair_feishu(self.store, True)
         self.dm("/pair " + feishu.pair_feishu(self.store, True)["code"])
-        feishu.remember_direct_thread(self.store, old, CODEX)
+        feishu.remember_direct_thread(self.store, old, CODEX, "f" * 32)
         self.assertNotIn("direct_thread", feishu.read_config(self.store.home))
         self.assertIn("Mac 上的 Codex", self.dm("新对话"))
+
+    def test_new_chat_preserves_the_previous_chat_and_starts_in_an_empty_folder(self):
+        first = "01940000-1234-7000-8000-000000000011"
+        second = "01940000-1234-7000-8000-000000000022"
+        calls = []
+
+        def run(sid, cwd, prompt, *, on_started=None, on_approval=None, workspace_write=False):
+            calls.append((sid, cwd, prompt))
+            if sid is None:
+                if any(Path(cwd).iterdir()):
+                    raise ValueError("Not an empty directory")
+                on_started(first if len(calls) == 1 else second)
+            return "answer"
+
+        with patch("local_learning_runtime.feishu_codex.run_codex", side_effect=run):
+            self.dm("one")
+            self.assertEqual(self.wait_reply()["text"], "answer")
+            self.assertIn("已选择", self.dm("/use " + CODEX))
+            self.assertIn("新会话", self.dm("/new"))
+            config = feishu.read_config(self.store.home)
+            self.assertNotIn("session", config)
+            self.assertNotIn("direct_thread", config)
+            self.assertFalse(self.store.db.execute("SELECT 1 FROM feishu_jobs").fetchone())
+            self.assertIn("新会话", self.dm("/status"))
+            self.dm("two")
+            self.assertEqual(self.wait_reply()["text"], "answer")
+            self.assertNotEqual(calls[0][1], calls[1][1])
+            self.assertEqual(feishu.read_config(self.store.home)["direct_thread"], second)
+            self.recents.return_value = [
+                {"id": first, "name": "previous", "cwd": calls[0][1], "status": {"type": "idle"}},
+                {"id": second, "name": "latest", "cwd": calls[1][1], "status": {"type": "idle"}}]
+            self.assertIn("previous", self.dm("/sessions"))
+            self.assertIn("已选择", self.dm("/use " + first))
+            self.dm("again")
+            self.wait_reply()
+            self.dm("/codex")
+            self.dm("continue")
+            self.wait_reply()
+            self.assertEqual([c[0] for c in calls], [None, None, first, second])
+            self.assertEqual([c[2] for c in calls], ["one", "two", "again", "continue"])
+        feishu.configure_feishu(self.store, True, enabled=False)
+        feishu.configure_feishu(self.store, True, enabled=True)
+        self.assertEqual(len(sessions.list_sessions(self.store)), 2)
+        feishu.unpair_feishu(self.store, True)
+        self.assertEqual(sessions.list_sessions(self.store), [])
+        self.assertFalse(self.store.db.execute("SELECT 1 FROM state WHERE key GLOB 'feishu:dialog:*'").fetchone())
+
+    def test_new_inline_never_moves_pending_prompts_or_binds_late_answers_to_new_chat(self):
+        self.dm("previous")
+        self.dm("follow up")
+        cfg = feishu.read_config(self.store.home)
+        self.assertIn("4000", self.dm("/new " + "x" * 4001))
+        self.assertEqual(feishu.read_config(self.store.home), cfg)
+        self.assertIn("新 Codex 会话", self.dm("/new first line\nsecond line"))
+        with self.store.transaction():
+            old = sessions._claim(self.store, cfg["binding"], "codex")
+            new = sessions._claim(self.store, cfg["binding"], "codex")
+            self.assertIsNone(sessions._claim(self.store, cfg["binding"], "codex"))
+        self.assertEqual((old["text"], new["text"]), ("previous", "first line\nsecond line"))
+        self.assertNotEqual(old["cwd"], new["cwd"])
+        first = "01940000-1234-7000-8000-000000000011"
+        second = "01940000-1234-7000-8000-000000000022"
+        seen = []
+        def run(sid, cwd, prompt, *, on_started, on_approval, workspace_write):
+            seen.append(sid)
+            if sid is None:
+                on_started(first if cwd == old["cwd"] else second)
+            return "result"
+        with patch("local_learning_runtime.feishu_codex.run_codex", side_effect=run):
+            sessions._codex_turn(self.store.home, new)
+            sessions._codex_turn(self.store.home, old)
+            with self.store.transaction():
+                follow_up = sessions._claim(self.store, cfg["binding"], "codex")
+            sessions._codex_turn(self.store.home, follow_up)
+        self.assertEqual(seen, [None, None, first])
+        self.assertEqual(feishu.read_config(self.store.home)["direct_thread"], second)
+        replies = {r["message_id"]: r for r in sessions.collect_replies(self.store)}
+        self.assertEqual(replies[old["message_id"]]["session"], first)
+        self.assertEqual(replies[new["message_id"]]["session"], feishu.DIRECT)
 
     def test_capable_adapter_and_exact_addressing_required(self):
         self.assertNotIn("Copilot title", self.dm("/sessions"))
@@ -128,11 +214,12 @@ class FeishuSessionTests(unittest.TestCase):
         sessions.heartbeat(self.store, VSCODE, False)
         for i in range(40):
             session = f"01940000-1001-7000-8000-{i:012d}"
-            register_live_session(self.store, session, "codex", str(self.cwd))
+            self.recents.return_value.append({"id": session, "name": "Test", "cwd": str(self.cwd),
+                                              "status": {"type": "idle"}})
         available = sessions.list_sessions(self.store)
-        self.assertEqual(len(available), 32)
-        self.assertEqual(available[0]["session"], VSCODE)
-        self.assertEqual(available[1]["client"], "codex")
+        self.assertEqual(len(available), 42)
+        self.assertEqual(available[-1]["session"], VSCODE)
+        self.assertEqual(available[0]["client"], "codex")
 
     def test_copilot_order_private_reply_and_single_delivery(self):
         sessions.heartbeat(self.store, VSCODE, False)
@@ -173,6 +260,25 @@ class FeishuSessionTests(unittest.TestCase):
         feishu.unpair_feishu(self.store, True)
         self.assertEqual(self.store.db.execute("SELECT count(*) FROM feishu_jobs").fetchone()[0], 0)
 
+    def test_codex_without_hook_uses_the_native_working_directory(self):
+        with self.store.transaction():
+            self.store.db.execute("DELETE FROM live_sessions")
+        self.assertIn("已选择", self.dm("/use " + CODEX))
+        with patch("local_learning_runtime.feishu_codex.run_codex", return_value="完成") as run:
+            self.assertIn("Codex", self.dm("原会话"))
+            self.assertEqual(self.wait_reply()["text"], "完成")
+            run.assert_called_once_with(CODEX, str(self.cwd), "原会话", on_approval=ANY)
+        self.assertFalse(self.store.db.execute("SELECT 1 FROM live_sessions").fetchone())
+        self.recents.return_value = []
+        self.assertIn("离线", self.dm("不要转移"))
+
+    def test_no_access_to_another_pairings_private_chat(self):
+        folder = self.store.home / "feishu-chats" / ("f" * 32)
+        folder.mkdir(parents=True)
+        self.recents.return_value[0]["cwd"] = str(folder)
+        self.assertNotIn("Codex title", self.dm("/sessions"))
+        self.assertIn("下线", self.dm("/use " + CODEX))
+
     def test_busy_codex_turn_resumes_in_its_own_directory_once(self):
         register_live_session(self.store, CODEX, "codex", str(self.cwd), state="active")
         self.assertIn("等当前任务", self.dm("#" + CODEX + " 测试"))
@@ -186,7 +292,7 @@ class FeishuSessionTests(unittest.TestCase):
                 if result:
                     break
                 time.sleep(0.01)
-            run.assert_called_once_with(CODEX, str(self.cwd), "测试")
+            run.assert_called_once_with(CODEX, str(self.cwd), "测试", on_approval=ANY)
             self.assertEqual(result[0]["text"], "完成")
             self.assertEqual(result[0]["session"], CODEX)
 

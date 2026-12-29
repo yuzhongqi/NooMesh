@@ -10,7 +10,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterable, Optional
 
 from .core import RuntimeErrorBase, Store, canonical, digest, require
 from .learning import privacy_key
@@ -22,8 +22,9 @@ APP_ID = re.compile(r"cli_[A-Za-z0-9_-]{1,120}")
 APP_SECRET = re.compile(r"[!-~]{1,512}")
 PAIR_SECONDS = 600
 DIRECT = "@codex"
-HELP = ("直接发文字就能和 Mac 上的 Codex 聊天，后续消息会沿用同一对话。\n"
-        "如需切换项目，发 /sessions 查看列表，用 /use 编号 选中会话，或用 #编号 指令 临时发送。\n"
+HELP = ("直接发文字继续当前对话。发 /new 开启新会话，也可用 /new 加上第一条消息。\n"
+        "发送 /projects 选择项目新建读写会话，或发 /sessions 点编号切换已有会话。\n"
+        "如需额外权限，请核对审批卡片后选择仅允许本次或拒绝。\n"
         "发 /codex 返回飞书专属对话，/status 查看当前会话。")
 
 
@@ -48,6 +49,10 @@ def read_config(home: Path) -> Dict[str, Any]:
             return {}
         if "direct_thread" in cfg and ("dialog" not in cfg or not isinstance(cfg["direct_thread"], str)):
             return {}
+        if "project" in cfg and (not cfg.get("dialog") or not isinstance(cfg["project"], str) or not cfg["project"]):
+            return {}
+        if "history_id" in cfg and (not cfg.get("user") or not re.fullmatch(r"[a-f0-9]{32}", cfg["history_id"])):
+            return {}
         if "pair" in cfg:
             pair = cfg["pair"]
             if (not re.fullmatch(r"[a-f0-9]{64}", pair["hash"])
@@ -60,10 +65,11 @@ def read_config(home: Path) -> Dict[str, Any]:
 
 
 @contextmanager
-def _locked(store: Store):
+def _locked(store: Store, timeout: Optional[float] = None):
     # A CLI process may revoke access while the independent WS worker routes a DM.
     with (store.home / "feishu.lock").open("a+b") as lock:
-        lock_file_exclusive(lock)
+        if not lock_file_exclusive(lock, timeout=timeout):
+            raise TimeoutError("Feishu configuration busy")
         try:
             yield read_config(store.home)
         finally:
@@ -158,7 +164,8 @@ def unpair_feishu(store: Store, approve: bool) -> Dict[str, Any]:
     require(approve, "Explicit approval required to unpair Feishu")
     with _locked(store) as cfg:
         if cfg:
-            for key in ("pair", "user", "tenant", "chat", "binding", "session", "dialog", "direct_thread"):
+            for key in ("pair", "user", "tenant", "chat", "binding", "session", "dialog",
+                        "direct_thread", "history_id", "project"):
                 cfg.pop(key, None)
             _save(store, cfg)
             from .feishu_sessions import revoke
@@ -166,17 +173,69 @@ def unpair_feishu(store: Store, approve: bool) -> Dict[str, Any]:
     return feishu_status(store)
 
 
-def remember_direct_thread(store: Store, binding: str, thread: str) -> None:
-    # A delayed completion must never replace another pairing or a manual /use selection.
+def _dialog_key(cfg: dict, dialog: str) -> str:
+    return f"feishu:dialog:{cfg['history_id']}:{dialog}"
+
+
+def dialog_thread(store: Store, cfg: dict, dialog: str) -> Optional[str]:
+    """An empty ID is a pending first turn. None means the pairing does not own this chat."""
+    if dialog == cfg.get("dialog"):
+        return cfg.get("direct_thread", "")
+    if not cfg.get("history_id"):
+        return None
+    row = store.db.execute("SELECT value FROM state WHERE key=?", (_dialog_key(cfg, dialog),)).fetchone()
+    return row[0] if row else None
+
+
+def _new_dialog(store: Store, cfg: dict, project: Optional[dict] = None) -> str:
+    """Called under the pairing lock. The first prompt creates the actual Codex thread."""
+    from .feishu_sessions import _ensure_table
+    from .feishu_projects import bind_project
+    _ensure_table(store)
+    dialog = secrets.token_hex(16)
+    if project is not None:
+        bind_project(store, dialog, project)
+    previous = cfg.get("dialog")
+    if previous:
+        # Preserve completed chats and any first turn that is still queued or running.
+        cwd = store.home / "feishu-chats" / previous
+        if cfg.get("direct_thread") or store.db.execute(
+                "SELECT 1 FROM feishu_jobs WHERE session=? AND (dialog=? OR (dialog='' AND cwd=?)) "
+                "AND state!='ready' LIMIT 1", (DIRECT, previous, str(cwd))).fetchone():
+            cfg.setdefault("history_id", secrets.token_hex(16))
+            with store.transaction():
+                store.db.execute("INSERT OR REPLACE INTO state VALUES (?,?)",
+                                 (_dialog_key(cfg, previous), cfg.get("direct_thread", "")))
+    cfg.pop("session", None)
+    cfg.pop("direct_thread", None)
+    cfg["dialog"] = dialog
+    cfg.pop("project", None)
+    if project is not None:
+        cfg["project"] = project["id"]
+    _save(store, cfg)
+    return "已切到独立工作区的新会话，发送第一条消息即可开始。发 /projects 可选项目，/sessions 可切回旧会话。"
+
+
+def remember_direct_thread(store: Store, binding: str, thread: str, dialog: str) -> None:
     with _locked(store) as cfg:
-        if cfg.get("enabled") and cfg.get("binding") == binding and not cfg.get("direct_thread"):
+        if not cfg.get("enabled") or cfg.get("binding") != binding:
+            return
+        if dialog == cfg.get("dialog") and not cfg.get("direct_thread"):
             cfg["direct_thread"] = thread
             _save(store, cfg)
+        elif cfg.get("history_id"):
+            # A late answer from before /new must never take over the new conversation.
+            with store.transaction():
+                store.db.execute("UPDATE state SET value=? WHERE key=? AND value=''",
+                                 (thread, _dialog_key(cfg, dialog)))
 
 
-def session_prefix(store: Store, session_id: str) -> str:
+def session_prefix(store: Store, session_id: str, visible: Iterable[str] = ()) -> str:
     """Compare neighboring IDs so UUIDs remain distinct even when one session goes idle."""
     size = 13
+    for sid in visible:
+        if sid != session_id and sid.startswith(session_id[:size]):
+            size = 1 + len(os.path.commonprefix([session_id, sid]))
     for query in ("SELECT session FROM live_sessions WHERE session<? ORDER BY session DESC LIMIT 1",
                   "SELECT session FROM live_sessions WHERE session>? ORDER BY session ASC LIMIT 1"):
         other = store.db.execute(query, (session_id,)).fetchone()
@@ -185,21 +244,34 @@ def session_prefix(store: Store, session_id: str) -> str:
     return session_id[:size]
 
 
-def _session_labels(store: Store) -> Dict[str, str]:
-    from .feishu_sessions import list_sessions
-    sessions = list_sessions(store)
+def _session_labels(store: Store, sessions: list) -> Dict[str, str]:
+    visible = [item["session"] for item in sessions]
     labels = {}
     for item in sessions:
         sid = item["session"]
         title = item.get("display_title") or item.get("title") or item.get("workspace") or "未命名"
         client = "VS Code" if item["client"] == "copilot" else "Codex"
-        busy = "（忙碌）" if item["state"] != "idle" else ""
-        labels[sid] = f"#{session_prefix(store, sid)} {client}{busy} · {' '.join(title.split())[:70]}"
+        state = "（忙碌）" if item["state"] != "idle" else ""
+        if not item["available"]:
+            state = "（不可用）"
+        labels[sid] = f"#{session_prefix(store, sid, visible)} {client}{state} · {' '.join(title.split())[:256]}"
     return labels
 
 
+def _select_session(store: Store, cfg: dict, target: str, labels: Dict[str, str]) -> str:
+    if target == DIRECT or target == cfg.get("direct_thread"):
+        cfg.pop("session", None)
+        where = " · " + cfg["project"] if cfg.get("project") else ""
+        answer = f"已切回 Mac 上的 Codex 专属对话{where}，直接发消息即可。"
+    else:
+        cfg["session"] = target
+        answer = "已选择 " + labels[target] + "。直接发送文字即可继续对话。"
+    _save(store, cfg)
+    return answer
+
+
 def _route(store: Store, cfg: dict, message_id: str, text: str) -> str:
-    from .feishu_sessions import dispatch
+    from .feishu_sessions import dispatch, list_sessions
     if text == "/help":
         return HELP
     # A repeated pairing code must never become a prompt for a selected session.
@@ -207,13 +279,27 @@ def _route(store: Store, cfg: dict, message_id: str, text: str) -> str:
         return "已配对。" + HELP
     if len(text) > 4096:
         return "请将指令控制在 4000 个字符以内。"
+    new = re.fullmatch(r"/new(?:\s+(.+))?", text, re.S)
+    if new:
+        prompt = (new[1] or "").strip()
+        if len(prompt) > 4000:
+            return "请将指令控制在 4000 个字符以内。"
+        notice = _new_dialog(store, cfg)
+        if not prompt:
+            return notice
+        try:
+            dispatch(store, DIRECT, message_id, prompt)
+            return "已将第一条消息发往 Mac 上的新 Codex 会话。"
+        except RuntimeErrorBase as exc:
+            return str(exc)
     if text == "/codex":
-        cfg.pop("session", None)
-        _save(store, cfg)
-        return "已切回 Mac 上的 Codex 专属对话，直接发消息即可。"
+        return _select_session(store, cfg, DIRECT, {})
     selected = cfg.get("session")
     if not selected and text == "/status":
-        return "当前会话 · Mac Codex（飞书专属）。直接发消息即可。"
+        where = cfg.get("project") or "独立工作区"
+        phase = "新会话" if cfg.get("dialog") and not cfg.get("direct_thread") else ""
+        return (f"当前会话 · Mac Codex（飞书专属{phase}）\n工作区 · {where}\n"
+                "请求工作区读写，受 Mac 本机策略限制。额外操作需逐次审批。")
     if not selected and not text.startswith(("/", "#")):
         if not cfg.get("dialog"):
             cfg["dialog"] = secrets.token_hex(16)
@@ -222,11 +308,9 @@ def _route(store: Store, cfg: dict, message_id: str, text: str) -> str:
             return dispatch(store, DIRECT, message_id, text)
         except RuntimeErrorBase as exc:
             return str(exc)
-    labels = _session_labels(store)
-    if text in ("/sessions", "/list"):
-        if not labels:
-            return "没有可切换的项目会话。发送 /codex 可继续飞书专属对话。"
-        return "发送 /use 会话编号 选择会话。\n" + "\n".join(labels.values())
+    sessions = list_sessions(store)
+    labels = _session_labels(store, sessions)
+
     if text == "/status":
         return ("当前会话 " + labels[selected] if selected in labels
                 else "已选的项目会话已离线。发送 /codex 回到飞书专属对话。")
@@ -243,15 +327,15 @@ def _route(store: Store, cfg: dict, message_id: str, text: str) -> str:
         if len(matches) != 1:
             return "编号不唯一或会话已下线。请发送 /sessions 查看列表。"
         selected = matches[0]
+        if not any(item["session"] == selected and item["available"] for item in sessions):
+            return "这条会话的工作目录或状态不可用，请在 Mac 上检查。"
         if use:
-            cfg["session"] = selected
-            _save(store, cfg)
-            return "已选择 " + labels[selected] + "。直接发送文字即可继续对话。"
+            return _select_session(store, cfg, selected, labels)
         text = match[2].strip()
     if selected not in labels:
         return "请先确认目标。已选的会话离线了，发 /codex 可切回飞书专属对话。"
     try:
-        return dispatch(store, selected, message_id, text)
+        return dispatch(store, selected, message_id, text, sessions)
     except RuntimeErrorBase as exc:
         return str(exc)
 
@@ -309,6 +393,14 @@ def handle_event(store: Store, envelope: dict, connection: str) -> Optional[dict
             answer = "配对成功。" + HELP
         elif ((user, chat, tenant) == (cfg["user"], cfg["chat"], cfg["tenant"])
               and _first_delivery(store, message_id)):
+            if text in ("/projects", "/project", "/new"):
+                from .feishu_cards import project_list
+                if text == "/new":
+                    _new_dialog(store, cfg)
+                return project_list(store, cfg, message_id, fresh=text == "/new")
+            if text in ("/sessions", "/list"):
+                from .feishu_cards import session_list
+                return session_list(store, cfg, message_id)
             answer = _route(store, cfg, message_id, text)
         else:
             return None
