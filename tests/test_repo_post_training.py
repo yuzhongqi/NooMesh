@@ -307,6 +307,59 @@ class RepoPostTrainingTests(unittest.TestCase):
         self.assertEqual(doc_brief["schema"], PRE_CODING_BRIEF_SCHEMA)
         self.assertEqual(doc_brief["in_context_dpo_pairs"][0]["pair_id"], doc_pair["pair_id"])
 
+    def test_brief_budget_preserves_dpo_pairs_over_secondary_module_bloat(self):
+        sync_repo(self.store, self.ws)
+        # Inflate stored module priors to simulate large real-world modules (>5KB each)
+        for mod_key in (":features:banner", ":features:feed"):
+            row = self.store.db.execute(
+                "SELECT body FROM repo_module_priors WHERE workspace=? AND module_key=?",
+                (self.ws, mod_key),
+            ).fetchone()
+            card = json.loads(row["body"])
+            card["governing_norms"] = [
+                {"path": f"docs/norm_{i}.md", "title": f"Norm {i}", "clauses": [{"line": i, "text": "x" * 700}]}
+                for i in range(6)
+            ]
+            card["verified_memos"] = [
+                {"id": f"m-{i}", "workspace": self.ws, "title": f"Memo {i}", "rule": "r" * 400}
+                for i in range(6)
+            ]
+            with self.store.transaction():
+                self.store.db.execute(
+                    "UPDATE repo_module_priors SET body=? WHERE workspace=? AND module_key=?",
+                    (canonical(card), self.ws, mod_key),
+                )
+
+        # Ingest 4 real code-contrast DPO pairs in :features:banner
+        pairs = [
+            extract_dpo_pair_from_hunks(
+                f"ado-pr-910{i}",
+                "features/banner/src/main/java/demo/banner/BannerController.kt",
+                f"BannerController rule {i}: consume atomic messagesSnapshotFlow instead of independent streams.",
+                rejected_snippet=f"// rejected variant {i}\ncombine(messagesFlow, isPrivateMode) {{ a, b -> handle{i}(a, b) }}",
+                chosen_snippet=f"// chosen variant {i}\nsession.messagesSnapshotFlow().collect {{ snap -> handle{i}(snap) }}",
+                completed_at=f"2026-12-28T1{i}:00:00Z",
+            )
+            for i in range(4)
+        ]
+        ingest_preference_pairs(self.store, self.ws, {"schema": PREFERENCE_PAIR_BATCH_SCHEMA, "pairs": pairs})
+
+        brief = build_pre_coding_brief(
+            self.store,
+            self.ws,
+            module=":features:banner",
+            goal="BannerController messagesSnapshotFlow private chat handling",
+            max_pairs=4,
+            max_modules=2,
+        )
+        self.assertLessEqual(len(canonical(brief).encode("utf-8")), MAX_PACKET_BYTES)
+        # Secondary module prior is dropped before DPO pairs so all 4 target-module DPO pairs survive!
+        self.assertEqual(len(brief["module_priors"]), 1)
+        self.assertEqual(brief["module_priors"][0]["module_key"], ":features:banner")
+        self.assertGreaterEqual(len(brief["in_context_dpo_pairs"]), 3)
+        self.assertTrue(any(f"Inspect {len(brief['in_context_dpo_pairs'])} historical contrast" in d
+                            for d in brief["design_directives"]))
+
 
 if __name__ == "__main__":
     unittest.main()
