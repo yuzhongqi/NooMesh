@@ -206,6 +206,8 @@ def parser() -> argparse.ArgumentParser:
         commands.add_parser(action).add_argument("--approve", action="store_true")
     commands.add_parser("feishu-status")
     commands.add_parser("feishu-start-if-enabled")
+    for action in ("feishu-connect", "feishu-install-sdk"):
+        commands.add_parser(action).add_argument("--approve", action="store_true")
     feishu_reply = commands.add_parser("feishu-reply")
     feishu_reply.add_argument("--session", required=True)
     feishu_reply.add_argument("--message-id", required=True)
@@ -1279,6 +1281,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             output = ensure_host(args.home)
         elif args.command == "host-stop":
             output = stop_host(args.home)
+        elif args.command == "feishu-connect":
+            from .feishu_connect import connect
+            return connect(args.home, args.approve)
+        elif args.command == "feishu-install-sdk":
+            from .feishu_connect import install
+            output = install(args.home, args.approve)
         elif args.command == "feishu-start-if-enabled":
             from .feishu import read_config
             output = (ensure_host(args.home) if read_config(args.home.expanduser()).get("enabled")

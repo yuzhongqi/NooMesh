@@ -1,7 +1,6 @@
 """Supervise a single outbound Feishu connection from the existing NooMesh Host."""
 
 import contextlib
-import importlib.util
 import json
 import os
 import queue
@@ -14,7 +13,8 @@ from pathlib import Path
 
 from . import feishu_approval
 from .core import Store, canonical, digest
-from .feishu import DIRECT, handle_event, read_config, session_prefix
+from .feishu import DIRECT, _locked, _save, handle_event, read_config, session_prefix
+from .feishu_sdk import activate_sdk, sdk_available
 from .feishu_sessions import advance_reply, collect_replies, mark_sent, pending_job, remember_loading
 
 
@@ -44,7 +44,7 @@ class FeishuListener:
             self.stop()
             self.connection = current
             self.retry_at = 0.0
-        if not current or importlib.util.find_spec("lark_oapi") is None:
+        if not current or not sdk_available(store.home):
             return False
         if self.process is not None and self.process.poll() is not None:
             self.process = None
@@ -198,7 +198,33 @@ def _send(store: Store, client, connection: str, reply: dict) -> bool:
     return True
 
 
+def _welcome(store: Store, client, connection: str) -> bool:
+    """Open the bot DM only for the verified scanner once the listener is ready."""
+    from lark_oapi.api.im.v1 import CreateMessageRequest, CreateMessageRequestBody
+    cfg = read_config(store.home)
+    owner = cfg.get("pending_owner")
+    if not owner or cfg.get("pending_chat") or not cfg.get("enabled") or cfg["connection"] != connection:
+        return True
+    try:
+        text = "NooMesh 已连接这台 Mac。直接回复第一条消息即可开始，也可以发 /sessions 选择会话。"
+        body = (CreateMessageRequestBody.builder().receive_id(owner).msg_type("text")
+                .content(canonical({"text": text})).uuid(digest(("welcome:" + cfg["app_id"]).encode())[:32]).build())
+        request = CreateMessageRequest.builder().receive_id_type("open_id").request_body(body).build()
+        response = client.im.v1.message.create(request)
+        if not response.success() or not re.fullmatch(r"oc_[A-Za-z0-9_-]{1,197}", response.data.chat_id):
+            return False
+        with _locked(store) as latest:
+            if (latest.get("enabled") and latest.get("connection") == connection
+                    and latest.get("pending_owner") == owner):
+                latest["pending_chat"] = response.data.chat_id
+                _save(store, latest)
+        return True
+    except Exception:
+        return False
+
+
 def _clients(cfg: dict, events: queue.Queue, home: Path):
+    activate_sdk(home)
     import lark_oapi as lark
     from lark_oapi.event.callback.model.p2_card_action_trigger import P2CardActionTriggerResponse
     from .feishu_cards import handle_click
@@ -252,7 +278,7 @@ def _listen(store: Store, parent: int, connection: str) -> None:
     ws, api = _clients(cfg, events, store.home)
     thread = threading.Thread(target=ws.start, daemon=True)
     thread.start()
-    last_health, next_poll = 0.0, 0.0
+    last_health, next_poll, next_welcome = 0.0, 0.0, 0.0
     offline_since = time.monotonic()
     health, error = None, ""
     while thread.is_alive() and os.getppid() == parent:
@@ -272,6 +298,9 @@ def _listen(store: Store, parent: int, connection: str) -> None:
         else:
             status = ("connecting", "")
         if status[0] == "connected":
+            if current.get("pending_owner") and not current.get("pending_chat") and clock >= next_welcome:
+                next_welcome = clock + 60
+                error = "" if _welcome(store, api, connection) else "欢迎消息未送达，可主动私聊机器人或检查应用发布状态。"
             if not _deliver_approvals(store, api, connection):
                 error = SEND_ERROR
         else:

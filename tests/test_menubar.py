@@ -1160,7 +1160,7 @@ class MenuBarDashboardTests(unittest.TestCase):
         configure_feishu(self.store, True, app_id="cli_demo", app_secret="private-token", enabled=True)
         ticket = pair_feishu(self.store, True)
         cfg = read_config(self.store.home)
-        with patch("local_learning_runtime.feishu.importlib.util.find_spec", return_value=object()):
+        with patch("local_learning_runtime.feishu.sdk_available", return_value=True):
             host = menubar_snapshot(self.store)["host"]
         self.assertTrue(host["feishu"]["enabled"])
         self.assertFalse(host["feishu"]["paired"])
