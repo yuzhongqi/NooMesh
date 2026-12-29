@@ -524,7 +524,7 @@ class FeishuTests(unittest.TestCase):
 
     def test_host_supervises_one_listener_only_while_enabled(self):
         listener = feishu_ws.FeishuListener()
-        with patch("subprocess.Popen") as spawn, patch("importlib.util.find_spec", return_value=object()):
+        with patch("subprocess.Popen") as spawn, patch.object(feishu_ws, "sdk_available", return_value=True):
             spawn.return_value.poll.return_value = None
             self.assertFalse(listener.tick(self.store))
             self.enable()

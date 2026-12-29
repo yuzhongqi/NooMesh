@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CoreImage.CIFilterBuiltins
 import Darwin
 import Foundation
 import SwiftUI
@@ -9,6 +10,7 @@ import UniformTypeIdentifiers
 
 struct FeishuStatus: Decodable, Equatable {
     let configured, enabled, paired, sdk_available: Bool
+    let awaiting_owner: Bool?
     let status: String
     let app_id, paired_user, session_id, last_error: String?
     let approval_mode: String?
@@ -20,6 +22,7 @@ struct FeishuStatus: Decodable, Equatable {
         if !configured { return "未配置" }
         if !enabled { return "已暂停" }
         if !connected { return "连接中" }
+        if awaiting_owner == true { return "待发首条消息" }
         return paired ? "已连接" : "待配对"
     }
     var dotColor: Color {
@@ -32,6 +35,31 @@ struct FeishuStatus: Decodable, Equatable {
 private struct FeishuPairing: Decodable {
     let code: String
     let expires_at: TimeInterval
+}
+
+private struct FeishuConnectEvent: Decodable {
+    enum Status: String, Decodable { case preparing, installing, waiting, connected, error }
+    let status: Status
+    let message, url: String?
+    let expires_at: TimeInterval?
+
+    func qrImage() -> CGImage? {
+        guard let url = url, let parts = URLComponents(string: url), parts.scheme == "https",
+              parts.host == "open.feishu.cn" || parts.host == "accounts.feishu.cn",
+              parts.user == nil, parts.password == nil, parts.port == nil else { return nil }
+        let generator = CIFilter.qrCodeGenerator()
+        generator.message = Data(url.utf8)
+        generator.correctionLevel = "M"
+        guard let code = generator.outputImage else { return nil }
+        // Keep one pixel per module and at least four white modules on every side.
+        let bounds = code.extent.insetBy(dx: -4, dy: -4)
+        let padded = code.composited(over: CIImage(color: .white).cropped(to: bounds))
+        return CIContext().createCGImage(padded, from: bounds)
+    }
+}
+
+private enum FeishuScan {
+    case idle, preparing, installing, waiting(CGImage, Date), connected(String), failed(String)
 }
 
 struct HostStatusSnapshot: Decodable, Equatable {
@@ -827,6 +855,9 @@ final class DashboardViewModel: ObservableObject {
     @Published var panelHeight: CGFloat = DashboardPanelMetrics.preferredHeight
     // Retain the public ID across panel dismissals while fetching the secret in the browser.
     var feishuAppIDDraft: String?
+    // The popover can disappear while the user confirms on their phone.
+    @Published fileprivate private(set) var feishuScan = FeishuScan.idle
+    private var feishuProcess: Process?
 
     let cli: RuntimeCLI
     var onStatusBarChange: ((MenuBarSnapshot?) -> Void)?
@@ -845,6 +876,81 @@ final class DashboardViewModel: ObservableObject {
 
     init(cli: RuntimeCLI) {
         self.cli = cli
+    }
+
+    func startFeishuScan() {
+        guard !isBusyAction, feishuProcess == nil, snapshot?.host.feishu?.configured == false else { return }
+        feishuAppIDDraft = nil
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: cli.pythonBin)
+        process.arguments = [cli.llrScript, "--home", cli.homePath, "feishu-connect", "--approve"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.standardOutput = output
+        feishuProcess = process
+        feishuScan = .preparing
+
+        Task { [self, process] in
+            guard feishuProcess === process else { return }
+            do {
+                try await Task.detached(priority: .userInitiated) { try process.run() }.value
+                // Cancellation or retry may have happened during process launch.
+                guard feishuProcess === process else {
+                    if process.isRunning { process.terminate() }
+                    return
+                }
+                for try await line in output.fileHandleForReading.bytes.lines {
+                    guard feishuProcess === process else { return }
+                    let event = try JSONDecoder().decode(FeishuConnectEvent.self, from: Data(line.utf8))
+                    switch event.status {
+                    case .preparing: feishuScan = .preparing
+                    case .installing: feishuScan = .installing
+                    case .waiting:
+                        let image = await Task.detached(priority: .userInitiated) { event.qrImage() }.value
+                        guard feishuProcess === process else { return }
+                        guard let image = image, let seconds = event.expires_at else {
+                            stopFeishuScan(.failed("无法生成飞书二维码，请重试。"))
+                            return
+                        }
+                        let expiry = Date(timeIntervalSince1970: seconds)
+                        feishuScan = .waiting(image, expiry)
+                        let deadline = DispatchWallTime.now() + max(0, expiry.timeIntervalSinceNow)
+                        DispatchQueue.main.asyncAfter(wallDeadline: deadline) { [weak self, weak process] in
+                            guard let self = self, let process = process, self.feishuProcess === process,
+                                  case .waiting(_, expiry) = self.feishuScan else { return }
+                            self.stopFeishuScan(.failed("二维码已过期，请重新扫码。"))
+                        }
+                    case .connected:
+                        feishuProcess = nil
+                        let message = event.message ?? "扫码成功，正在同步飞书设置。"
+                        feishuScan = snapshot?.host.feishu?.configured == true ? .idle : .connected(message)
+                        showTemporaryToast(message)
+                        refreshNow(allowReorder: false)
+                        return
+                    case .error:
+                        feishuProcess = nil
+                        feishuScan = .failed(event.message ?? "未能连接飞书，请重试。")
+                        return
+                    }
+                }
+            } catch {
+                // Never surface pipe contents or the temporary authorization URL.
+            }
+            if feishuProcess === process {
+                stopFeishuScan(.failed("飞书连接中断，请检查网络后重试。"))
+            }
+        }
+    }
+
+    func cancelFeishuScan() {
+        stopFeishuScan(.idle)
+    }
+
+    private func stopFeishuScan(_ state: FeishuScan) {
+        if let process = feishuProcess, process.isRunning { process.terminate() }
+        feishuProcess = nil
+        feishuScan = state
     }
 
     func startPolling() {
@@ -925,6 +1031,9 @@ final class DashboardViewModel: ObservableObject {
                 guard let self = self else { return }
                 self.fetchInFlight = false
                 if var decoded = decoded {
+                    if decoded.host.feishu?.configured == true, case .connected = self.feishuScan {
+                        self.feishuScan = .idle
+                    }
                     decoded.live_sessions = self.stabilizeSessionOrder(
                         decoded.live_sessions,
                         allowReorder: allowReorder
@@ -1432,7 +1541,7 @@ final class DashboardViewModel: ObservableObject {
         selectedRef = nil
         detailError = nil
         isLoadingDetail = false
-        listScreen = .overview
+        if listScreen != .feishu || feishuProcess == nil { listScreen = .overview }
         hitsError = nil
         isLoadingHits = false
     }
@@ -4356,14 +4465,18 @@ private struct FeishuRelayView: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    connection
-                    if !status.sdk_available { installSDK }
-                    if status.configured && !editing {
-                        account
-                        if status.paired { approvalSettings }
-                        usage
+                    if status.configured {
+                        connection
+                        if !status.sdk_available { installSDK }
+                        if editing {
+                            credentials.disabled(vm.isBusyAction)
+                        } else {
+                            account
+                            if status.paired { approvalSettings }
+                            if status.awaiting_owner != true { usage }
+                        }
                     } else {
-                        credentials.disabled(vm.isBusyAction)
+                        scanSetup
                     }
                 }
                 .padding(.vertical, 2)
@@ -4376,6 +4489,89 @@ private struct FeishuRelayView: View {
         .onDisappear { secret = ""; pairing = nil }
         .onChange(of: status.paired) { _ in pairing = nil; confirmUnpair = false }
         .onChange(of: status.app_id) { _ in pairing = nil; confirmUnpair = false }
+    }
+
+    @ViewBuilder private var scanSetup: some View {
+        VStack(spacing: 12) {
+            switch vm.feishuScan {
+            case .idle:
+                Image(systemName: "qrcode.viewfinder").font(.system(size: 36)).foregroundColor(.accentColor)
+                Text("用飞书连接这台 Mac").font(.headline)
+                Text("扫码确认后，私聊机器人即可使用这台 Mac 上的 Codex。")
+                scanButton("扫码连接飞书")
+                if !status.sdk_available { Text("首次连接会自动安装飞书 SDK。") }
+            case .preparing:
+                ProgressView("正在准备飞书二维码…")
+                Button("取消", action: vm.cancelFeishuScan)
+            case .installing:
+                ProgressView("正在为 NooMesh 安装飞书 SDK…")
+                Button("取消", action: vm.cancelFeishuScan)
+            case .waiting(let image, let expiry):
+                Text("打开手机飞书「扫一扫」，扫码后确认").font(.headline)
+                Text("只用自己的账号扫码，该账号可操作这台 Mac 的会话。请勿分享二维码。")
+                TimelineView(.periodic(from: Date(), by: 1)) { context in
+                    let left = Int(exactly: ceil(expiry.timeIntervalSince(context.date))) ?? 0
+                    if left > 0 {
+                        let modules = CGFloat(image.width)
+                        let side = modules * max(1, (248 / modules).rounded())
+                        Image(image, scale: 1, label: Text("飞书连接二维码"))
+                            .interpolation(.none).resizable().frame(width: side, height: side)
+                            .privacySensitive()
+                        HStack(spacing: 12) {
+                            Text(String(format: "%02d:%02d 后过期", left / 60, left % 60)).monospacedDigit()
+                            Button("取消", action: vm.cancelFeishuScan)
+                        }
+                    } else {
+                        Text("二维码已过期。")
+                    }
+                }
+            case .connected(let message):
+                Label(message, systemImage: "checkmark.circle.fill").font(.headline)
+            case .failed(let message):
+                Label(message, systemImage: "exclamationmark.circle").foregroundColor(.orange)
+                scanButton("重新扫码")
+            }
+        }
+        .font(.system(size: 12))
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(16)
+        .liquidDroplet(cornerRadius: 16, interactiveHover: false)
+
+        switch vm.feishuScan {
+        case .idle, .failed:
+            if let error = failure ?? status.last_error, !error.isEmpty {
+                Text(error).font(.caption).foregroundColor(.red)
+            }
+            DisclosureGroup("手动配置已有机器人", isExpanded: Binding(get: { editing }, set: { expanded in
+                editing = expanded
+                if !expanded { secret = ""; vm.feishuAppIDDraft = nil }
+            })) {
+                if vm.isBusyAction { ProgressView().controlSize(.small) }
+                if !status.sdk_available { installSDK }
+                credentials
+            }
+            .font(.system(size: 12, weight: .medium))
+            .disabled(vm.isBusyAction)
+            .padding(8)
+        default:
+            EmptyView()
+        }
+    }
+
+    private func scanButton(_ title: String) -> some View {
+        Button {
+            secret = ""
+            editing = false
+            failure = nil
+            vm.startFeishuScan()
+        } label: {
+            Label(title, systemImage: "qrcode").font(.system(size: 13, weight: .semibold))
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.large)
+        .disabled(vm.isBusyAction)
     }
 
     private var connection: some View {
@@ -4426,11 +4622,9 @@ private struct FeishuRelayView: View {
     }
 
     private var installSDK: some View {
-        section("先安装飞书 SDK") {
-            Text("在终端运行安装命令，完成后回到这里连接机器人。")
-            LiquidCapsuleButton(title: "复制安装命令", systemImage: "terminal", disabled: false) {
-                let python = vm.cli.pythonBin.replacingOccurrences(of: "'", with: "'\\''")
-                vm.copyText("'\(python)' -m pip install 'lark-oapi>=1.10,<2'", toast: "已复制飞书 SDK 安装命令")
+        section("此 Mac 缺少飞书 SDK") {
+            LiquidCapsuleButton(title: "安装飞书 SDK", systemImage: "arrow.down.circle", disabled: vm.isBusyAction) {
+                run(["feishu-install-sdk"])
             }
         }
     }
@@ -4499,9 +4693,15 @@ private struct FeishuRelayView: View {
     }
 
     private var account: some View {
-        section(status.paired ? "已配对的飞书账号" : "2   发布应用并配对手机") {
-            if status.paired {
-                if let user = status.paired_user, !user.isEmpty { Text(user).monospaced() }
+        let awaitingOwner = status.awaiting_owner == true
+        return section(awaitingOwner ? "扫码成功" : status.paired ? "已配对的飞书账号" : "2   发布应用并配对手机") {
+            if status.paired || awaitingOwner {
+                if awaitingOwner {
+                    Text("用刚才扫码的账号私聊新机器人，直接发第一条消息即可。无需配对码。")
+                        .font(.system(size: 13, weight: .medium)).foregroundColor(GlassPalette.primaryLabel)
+                } else if let user = status.paired_user, !user.isEmpty {
+                    Text(user).monospaced()
+                }
                 if confirmUnpair {
                     Text("解除后，该账号将无法继续控制这台 Mac。")
                     HStack {
@@ -4604,6 +4804,9 @@ private struct FeishuRelayView: View {
             if command.first == "feishu-pair" {
                 pairing = try? JSONDecoder().decode(FeishuPairing.self, from: data)
                 if pairing == nil { failure = "未能生成配对码，请确认机器人已连接且尚未配对。" }
+            } else if command.first == "feishu-install-sdk" {
+                let updated = try? JSONDecoder().decode(FeishuStatus.self, from: data)
+                if updated?.sdk_available != true { failure = "飞书 SDK 安装失败，请检查网络后重试。" }
             } else if (try? JSONDecoder().decode(FeishuStatus.self, from: data)) != nil {
                 vm.feishuAppIDDraft = nil
                 editing = false
@@ -5889,6 +6092,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var globalClickMonitor: Any?
     private var localKeyMonitor: Any?
     private var suspendAutoDismiss: Bool = false
+
+    func applicationWillTerminate(_ notification: Notification) {
+        viewModel?.cancelFeishuScan()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let cli = RuntimeCLI.parseFromCommandLine()

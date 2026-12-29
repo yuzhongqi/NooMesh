@@ -1,7 +1,6 @@
 """Local authorization and routing for the opt-in Feishu private-chat bridge."""
 
 import hmac
-import importlib.util
 import json
 import os
 import re
@@ -13,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
 
 from .core import RuntimeErrorBase, Store, canonical, digest, require
+from .feishu_sdk import sdk_available
 from .learning import privacy_key
 from .platform_compat import lock_file_exclusive, unlock_file
 from .privacy import redact_text
@@ -41,6 +41,10 @@ def read_config(home: Path) -> Dict[str, Any]:
             return {}
         if "approval_mode" in cfg and (not cfg.get("user") or cfg["approval_mode"] not in ("manual", "auto_review")):
             return {}
+        if "pending_owner" in cfg or "pending_chat" in cfg:
+            if ("user" in cfg or "pair" in cfg or not re.fullmatch(r"ou_[A-Za-z0-9_-]{1,197}", cfg["pending_owner"])
+                    or ("pending_chat" in cfg and not re.fullmatch(r"oc_[A-Za-z0-9_-]{1,197}", cfg["pending_chat"]))):
+                return {}
         if cfg.keys() & {"user", "chat", "tenant", "binding", "session"}:
             if (not all(isinstance(cfg[key], str) and 0 < len(cfg[key]) <= 200
                         for key in ("user", "chat", "tenant"))
@@ -104,12 +108,12 @@ def review_hint(cfg: dict) -> str:
 def feishu_status(store: Store) -> Dict[str, Any]:
     cfg = read_config(store.home)
     enabled = bool(cfg.get("enabled"))
-    available = importlib.util.find_spec("lark_oapi") is not None
+    available = sdk_available(store.home)
     status, error = "disabled", ""
     if not cfg and (store.home / "feishu.json").exists():
         status, error = "error", "飞书配置损坏，请重新保存。"
     elif enabled and not available:
-        status, error = "error", "请在 NooMesh 的 Python 环境中安装飞书 SDK。"
+        status, error = "error", "请点安装按钮准备飞书组件。"
     elif enabled:
         status = "connecting"
         row = store.db.execute("SELECT value FROM state WHERE key='feishu:ws'").fetchone()
@@ -128,7 +132,27 @@ def feishu_status(store: Store) -> Dict[str, Any]:
             "app_id": cfg.get("app_id", ""), "has_secret": bool(cfg.get("app_secret")),
             "status": status, "last_error": error, "paired": bool(user),
             "approval_mode": cfg.get("approval_mode", "manual"),
+            "awaiting_owner": bool(cfg.get("pending_owner")),
             "paired_user": "…" + user[-6:] if user else "", "session_id": cfg.get("session", "")}
+
+
+def save_registration(store: Store, result: dict) -> bool:
+    """Install only a new app. The scanner's app-scoped Open ID is supplied by Feishu."""
+    app = result.get("client_id")
+    secret = result.get("client_secret")
+    info = result.get("user_info") or {}
+    require(isinstance(app, str) and APP_ID.fullmatch(app) and
+            isinstance(secret, str) and APP_SECRET.fullmatch(secret), "飞书未返回有效的应用凭据。")
+    require(isinstance(info, dict) and info.get("tenant_brand") != "lark", "请使用国内飞书账号扫码。")
+    owner = info.get("open_id")
+    cfg = {"schema": "llr.feishu.v1", "app_id": app, "app_secret": secret, "enabled": True,
+           "connection": secrets.token_hex(16), "since": int(time.time() * 1000)}
+    if isinstance(owner, str) and re.fullmatch(r"ou_[A-Za-z0-9_-]{1,197}", owner):
+        cfg["pending_owner"] = owner
+    with _locked(store):
+        require(not (store.home / "feishu.json").exists(), "已有飞书配置，已保留原有连接。")
+        _save(store, cfg)
+    return bool(cfg.get("pending_owner"))
 
 
 def configure_feishu(store: Store, approve: bool, app_id: Optional[str] = None,
@@ -170,6 +194,7 @@ def pair_feishu(store: Store, approve: bool) -> Dict[str, Any]:
     with _locked(store) as cfg:
         require(cfg.get("enabled"), "请先启用飞书。")
         require(not cfg.get("user"), "请先解绑已关联的飞书用户。")
+        require(not cfg.get("pending_owner"), "请使用扫码账号给机器人发一条私聊消息。")
         code = f"{secrets.randbelow(100_000_000):08d}"
         expires_at = int(time.time()) + PAIR_SECONDS
         cfg["pair"] = {"hash": digest(code.encode()), "expires_at": expires_at, "remaining": 5}
@@ -182,7 +207,7 @@ def unpair_feishu(store: Store, approve: bool) -> Dict[str, Any]:
     with _locked(store) as cfg:
         if cfg:
             for key in ("pair", "user", "tenant", "chat", "binding", "session", "dialog",
-                        "direct_thread", "history_id", "project", "approval_mode"):
+                        "direct_thread", "history_id", "project", "approval_mode", "pending_owner", "pending_chat"):
                 cfg.pop(key, None)
             _save(store, cfg)
             from .feishu_sessions import revoke
@@ -395,6 +420,15 @@ def handle_event(store: Store, envelope: dict, connection: str) -> Optional[dict
                 or header.get("app_id") != cfg["app_id"] or created < cfg["since"]):
             return None
         message_id = "feishu:" + mid
+        # A QR registration claims exactly the verified scanner. Only the SDK's
+        # first matching DM supplies the tenant/chat IDs. Route that message too.
+        if cfg.get("pending_owner"):
+            if user != cfg["pending_owner"] or cfg.get("pending_chat", chat) != chat:
+                return None
+            del cfg["pending_owner"]
+            cfg.pop("pending_chat", None)
+            cfg.update(user=user, chat=chat, tenant=tenant, since=created, binding=secrets.token_hex(16))
+            _save(store, cfg)
         if not cfg.get("user"):
             match = re.fullmatch(r"(?:/pair\s+)?([0-9]{8})", text)
             pair = cfg.get("pair")

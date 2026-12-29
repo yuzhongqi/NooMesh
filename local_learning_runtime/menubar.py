@@ -505,7 +505,7 @@ def _feishu_snapshot(store: Store) -> Dict[str, Any]:
     # The dashboard refreshes even when hidden. Keep credentials and one-time codes out of its payload.
     status = feishu_status(store)
     fields = ("configured", "enabled", "paired", "sdk_available", "status", "app_id",
-              "paired_user", "session_id", "last_error", "approval_mode")
+              "paired_user", "session_id", "last_error", "approval_mode", "awaiting_owner")
     return {key: status[key] for key in fields if key in status}
 
 
