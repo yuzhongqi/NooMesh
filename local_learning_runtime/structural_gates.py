@@ -458,12 +458,15 @@ def _eval_forbidden_pattern_in_layer(
 ) -> List[Dict[str, Any]]:
     violations: List[Dict[str, Any]] = []
     exts = rule.get("file_extensions", [".kt"])
+    ignore_suffixes = tuple(rule.get("ignore_file_suffixes", ()))
     target_layer = rule["layer"]
     forbidden_rx = re.compile(rule["forbidden_regex"])
     msg_tmpl = rule.get("message", "Forbidden pattern `{symbol}` added to layer `{layer}` (`{file}`).")
 
     for rel_file, added_lines in added_by_file.items():
         if not _is_main_source(rel_file) or not _matches_extensions(rel_file, exts):
+            continue
+        if ignore_suffixes and rel_file.endswith(ignore_suffixes):
             continue
         norm = rel_file.replace("\\", "/")
         if target_layer not in _matching_layers(norm, layers):

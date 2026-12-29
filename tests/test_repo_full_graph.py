@@ -326,6 +326,76 @@ class RepoFullGraphTests(unittest.TestCase):
             cnt = self.store.db.execute(f"SELECT count(*) FROM {tbl} WHERE workspace='poly/android'").fetchone()[0]
             self.assertEqual(cnt, 0, f"Table {tbl} not cleaned by forget_workspace")
 
+    def test_shared_surface_callers_and_semantic_doc_query_companions(self):
+        from local_learning_runtime.repo_full_graph import (
+            find_semantic_doc_and_query_companions,
+            find_shared_surface_callers,
+        )
+
+        # Add docs/ and a .kql analytics query referencing QuotaPolicy + a feature gate doc
+        docs_dir = self.repo / "docs"
+        docs_dir.mkdir(parents=True, exist_ok=True)
+        (docs_dir / "feature_gates.md").write_text(
+            "# Feature Gates\n\n| Gate | Default |\n|---|---|\n| ExistingGateCG | on |\n",
+            encoding="utf-8",
+        )
+        (docs_dir / "quota_telemetry.md").write_text(
+            "# Quota Telemetry\n\nEmits `QuotaPolicy` decisions and `QuotaExhaustedEvent` rows.\n",
+            encoding="utf-8",
+        )
+        (docs_dir / "quota_p95.kql").write_text(
+            "App_QuotaEvents | where Data_EventName == 'QuotaExhaustedEvent' | project Data_QuotaPolicy, LatencyMs\n",
+            encoding="utf-8",
+        )
+        (docs_dir / "unrelated_guide.md").write_text(
+            "# Unrelated Guide\n\nNothing to do with billing or gates.\n",
+            encoding="utf-8",
+        )
+
+        sync_repo(self.store, "poly/android")
+
+        shared = find_shared_surface_callers(
+            self.store,
+            "poly/android",
+            ["mobile/core/contracts/src/main/java/demo/contracts/QuotaPolicy.kt"],
+            min_caller_files=2,
+        )
+        self.assertTrue(
+            any("QuotaPolicy" in s["symbol"] and s["caller_files_count"] >= 2
+                and set(s["caller_modules"]) >= {":features:billing", ":services:sync"}
+                for s in shared),
+            f"Expected QuotaPolicy shared surface with >=2 callers across modules, got: {shared}",
+        )
+
+        diff = (
+            "diff --git a/mobile/core/contracts/src/main/java/demo/contracts/QuotaPolicy.kt "
+            "b/mobile/core/contracts/src/main/java/demo/contracts/QuotaPolicy.kt\n"
+            "+++ b/mobile/core/contracts/src/main/java/demo/contracts/QuotaPolicy.kt\n"
+            "@@ -1,0 +2,3 @@\n"
+            "+const val NEW_QUOTA_ROLLOUT_CG = \"NewQuotaRolloutCG\"\n"
+            "+const val TELEMETRY_EVENT = \"QuotaExhaustedEvent\"\n"
+        )
+        companions = find_semantic_doc_and_query_companions(
+            self.store,
+            "poly/android",
+            ["mobile/core/contracts/src/main/java/demo/contracts/QuotaPolicy.kt"],
+            diff_text=diff,
+        )
+        comp_paths = {c["path"] for c in companions}
+        self.assertIn("docs/quota_p95.kql", comp_paths)
+        self.assertIn("docs/quota_telemetry.md", comp_paths)
+        self.assertIn("docs/feature_gates.md", comp_paths)
+        self.assertNotIn("docs/unrelated_guide.md", comp_paths)
+
+        # Once a doc is included in changed_files, it is no longer flagged as missing.
+        companions_after = find_semantic_doc_and_query_companions(
+            self.store,
+            "poly/android",
+            ["mobile/core/contracts/src/main/java/demo/contracts/QuotaPolicy.kt", "docs/feature_gates.md"],
+            diff_text=diff,
+        )
+        self.assertNotIn("docs/feature_gates.md", {c["path"] for c in companions_after})
+
 
 if __name__ == "__main__":
     unittest.main()

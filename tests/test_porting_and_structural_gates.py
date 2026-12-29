@@ -646,6 +646,56 @@ class PortingAndStructuralGatesTests(unittest.TestCase):
             r"D:\other\Tool\MenuBar.swift", "android", ["ios"], repo_roots=win_roots,
         ))
 
+    def test_7_forbidden_pattern_in_layer_ignore_file_suffixes(self):
+        from local_learning_runtime.rulepacks import set_rulepack
+
+        set_rulepack(
+            self.store,
+            {
+                "schema": "llr.rulepack.v1",
+                "id": "demo-factory-exempt",
+                "workspace": "demo-sdk/android",
+                "layers": [{"name": "transport", "path_any_contains": ["services/transport/"]}],
+                "rules": [
+                    {
+                        "id": "transport_no_gates_except_factory",
+                        "kind": "forbidden_pattern_in_layer",
+                        "layer": "transport",
+                        "file_extensions": [".kt"],
+                        "ignore_file_suffixes": ["Factory.kt"],
+                        "forbidden_regex": r"\bAcmeGates\b",
+                        "severity": "ERROR",
+                        "message": "Transport service `{file}` must stay gate-free.",
+                    }
+                ],
+            },
+            approve=True,
+        )
+        # Factory.kt is exempted; Service.kt in the same layer still triggers ERROR!
+        factory_only_diff = (
+            "diff --git a/demo-sdk/android/services/transport/src/main/java/RealtimeFactory.kt "
+            "b/demo-sdk/android/services/transport/src/main/java/RealtimeFactory.kt\n"
+            "+++ b/demo-sdk/android/services/transport/src/main/java/RealtimeFactory.kt\n"
+            "@@ -1,0 +2,1 @@\n"
+            "+val enabled = { provider.isEnabled(AcmeGates.LIVE_PROGRESS) }\n"
+        )
+        res_factory = audit_diff(self.store, self.sdk_root, diff_text=factory_only_diff)
+        self.assertFalse(
+            any(v["rule"] == "transport_no_gates_except_factory" for v in res_factory["violations"]),
+            f"Factory.kt should be exempted, got: {res_factory['violations']}",
+        )
+
+        service_diff = (
+            "diff --git a/demo-sdk/android/services/transport/src/main/java/RealtimeService.kt "
+            "b/demo-sdk/android/services/transport/src/main/java/RealtimeService.kt\n"
+            "+++ b/demo-sdk/android/services/transport/src/main/java/RealtimeService.kt\n"
+            "@@ -1,0 +2,1 @@\n"
+            "+val enabled = provider.isEnabled(AcmeGates.LIVE_PROGRESS)\n"
+        )
+        res_service = audit_diff(self.store, self.sdk_root, diff_text=service_diff)
+        self.assertEqual(res_service["verdict"], "FAIL")
+        self.assertTrue(any(v["rule"] == "transport_no_gates_except_factory" for v in res_service["violations"]))
+
 
 if __name__ == "__main__":
     unittest.main()

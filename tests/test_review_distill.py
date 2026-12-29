@@ -416,6 +416,110 @@ class ReviewDistillTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_pr44_owner_state_shared_surface_semantic_companions_and_pass2_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            repo = root / "repo"
+            (repo / "src" / "main").mkdir(parents=True)
+            (repo / "docs").mkdir(parents=True)
+            (repo / "src" / "main" / "PickerState.kt").write_text(
+                "package demo\nclass PickerState {\n"
+                "    private val turnOwners = mutableMapOf<String, String>()\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (repo / "docs" / "feature_gates.md").write_text("# Feature Gates\n", encoding="utf-8")
+            (repo / "docs" / "picker_metrics.kql").write_text(
+                "Events | where Event == 'PickerMetricEvent' | project PickerState\n",
+                encoding="utf-8",
+            )
+            store = Store(home)
+            try:
+                ws = "demo/pr44"
+                store.register(ws, repo, "generic")
+                authorize(store, [ws], True)
+                diff_v1 = (
+                    "diff --git a/src/main/PickerState.kt b/src/main/PickerState.kt\n"
+                    "+++ b/src/main/PickerState.kt\n"
+                    "@@ -1,2 +1,7 @@\n"
+                    "+@Composable fun PickerSheet() {\n"
+                    "+    val turnOwners = mutableMapOf<String, String>()\n"
+                    "+    turnOwners[reqId] = turnId\n"
+                    "+    val flag = \"EnablePickerMetricsCG\"\n"
+                    "+    log(\"PickerMetricEvent\")\n"
+                    "+}\n"
+                )
+                chk = build_review_checklist(
+                    store, ws, ["src/main/PickerState.kt"], diff_text=diff_v1, cwd=repo, max_items=16,
+                )
+                self.assertIsNotNone(chk["diff_sha256"])
+                ref_ids = {it.get("ref_id") for it in chk["items"]}
+                self.assertIn("inv-owner-bound-state-and-revalidation", ref_ids)
+                self.assertIn("inv-shared-surface-opt-in-and-degradation", ref_ids)
+                self.assertTrue(any(it["source"] == "SEMANTIC_COMPANION" for it in chk["items"]))
+
+                base_verdicts = [
+                    {"item_id": it["item_id"], "verdict": "PASS",
+                     "proof": "src/main/PickerState.kt:3 verified owner map reuse and UI degradation"}
+                    for it in chk["items"]
+                ]
+
+                # 1. fixes_applied=True at review_pass=1 MUST fail and require Pass-2 re-check
+                pass1_with_fixes = {
+                    "checklist_id": chk["checklist_id"],
+                    "diff_sha256": chk["diff_sha256"],
+                    "fixes_applied": True,
+                    "review_pass": 1,
+                    "verdicts": base_verdicts,
+                }
+                res_p1 = verify_checklist_attestation(chk, pass1_with_fixes, current_diff_text=diff_v1)
+                self.assertEqual(res_p1["verdict"], "FAIL")
+                self.assertTrue(any("Pass-2 required" in r for r in res_p1["blocking_reasons"]))
+
+                # 1b. Invalid fixes_applied string ("true") and omitted diff_sha256 on modern attestation MUST fail
+                res_bad_type = verify_checklist_attestation(chk, {
+                    "checklist_id": chk["checklist_id"],
+                    "fixes_applied": "true",
+                    "review_pass": 1,
+                    "verdicts": base_verdicts,
+                }, current_diff_text=diff_v1)
+                self.assertEqual(res_bad_type["verdict"], "FAIL")
+                self.assertTrue(any("Invalid fixes_applied" in r for r in res_bad_type["blocking_reasons"]))
+                self.assertTrue(any("Missing attestation diff_sha256" in r for r in res_bad_type["blocking_reasons"]))
+
+                # 2. Mutating the diff after review invalidates stale attestation via current_diff_text
+                diff_v2 = diff_v1 + "+// post-fix edit\n"
+                res_stale = verify_checklist_attestation(chk, {
+                    "checklist_id": chk["checklist_id"],
+                    "diff_sha256": chk["diff_sha256"],
+                    "fixes_applied": True,
+                    "review_pass": 2,
+                    "verdicts": base_verdicts,
+                }, current_diff_text=diff_v2)
+                self.assertEqual(res_stale["verdict"], "FAIL")
+                self.assertTrue(any("Diff changed" in r for r in res_stale["blocking_reasons"]))
+
+                # 3. Regenerating checklist on diff_v2 and attesting with review_pass=2 PASSES cleanly!
+                chk_v2 = build_review_checklist(
+                    store, ws, ["src/main/PickerState.kt"], diff_text=diff_v2, cwd=repo, max_items=16,
+                )
+                v2_verdicts = [
+                    {"item_id": it["item_id"], "verdict": "PASS",
+                     "proof": "src/main/PickerState.kt:3 verified on post-fix diff_v2 in Pass 2"}
+                    for it in chk_v2["items"]
+                ]
+                res_p2 = verify_checklist_attestation(chk_v2, {
+                    "checklist_id": chk_v2["checklist_id"],
+                    "diff_sha256": chk_v2["diff_sha256"],
+                    "fixes_applied": True,
+                    "review_pass": 2,
+                    "verdicts": v2_verdicts,
+                }, current_diff_text=diff_v2)
+                self.assertEqual(res_p2["verdict"], "PASS")
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
