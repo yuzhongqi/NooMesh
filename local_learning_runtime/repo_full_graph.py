@@ -546,6 +546,10 @@ def sync_repo(store: Store, workspace: str, *, scope: Optional[str] = None,
 
     from .repo_norms import sync_repo_norms
     norm_stats = sync_repo_norms(store, workspace, root=root, key=key)
+    from .repo_post_training import synthesize_module_priors
+    prior_stats = synthesize_module_priors(store, workspace, force=force) if materialize else {
+        "synthesized": 0, "total_priors": 0,
+    }
 
     return {
         "schema": "llr.repo_sync.v1",
@@ -563,6 +567,8 @@ def sync_repo(store: Store, workspace: str, *, scope: Optional[str] = None,
         "materialized": bool(materialize),
         "norms": norm_stats["norms"],
         "norm_clauses": norm_stats["clauses"],
+        "priors_synthesized": prior_stats["synthesized"],
+        "total_priors": prior_stats["total_priors"],
         "elapsed_seconds": round(time.monotonic() - t0, 3),
         **mat_stats,
     }
@@ -993,12 +999,20 @@ def query_seams_and_exemplars(store: Store, workspace: str, scope_prefix: str, *
                               goal: str = "", limit: int = 6) -> Dict[str, Any]:
     """Compute Architectural Hubs (seams/DI), stateful/threading contracts, and Canonical Exemplars in scope."""
     clean = scope_prefix.strip().strip("/").replace("\\", "/")
-    like_pat = clean + "/%"
-    rows = store.db.execute(
-        "SELECT id, path, name, short_name, line, flags FROM repo_graph_nodes "
-        "WHERE workspace=? AND role='source' AND kind='symbol' AND (path=? OR path LIKE ?)",
-        (workspace, clean, like_pat),
-    ).fetchall()
+    if clean in ("", "."):
+        rows = store.db.execute(
+            "SELECT id, path, name, short_name, line, flags FROM repo_graph_nodes "
+            "WHERE workspace=? AND role='source' AND kind='symbol'",
+            (workspace,),
+        ).fetchall()
+    else:
+        lo_pat, hi_pat = clean + "/", clean + "0"
+        rows = store.db.execute(
+            "SELECT id, path, name, short_name, line, flags FROM repo_graph_nodes "
+            "WHERE workspace=? AND (path=? OR (path >= ? AND path < ?)) "
+            "AND role='source' AND kind='symbol'",
+            (workspace, clean, lo_pat, hi_pat),
+        ).fetchall()
     if not rows:
         return {"architectural_hubs": [], "stateful_singletons": [], "canonical_exemplars": []}
 

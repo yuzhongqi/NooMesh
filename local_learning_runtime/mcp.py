@@ -123,6 +123,19 @@ TOOLS = [
          "cwd": {"type": "string", "maxLength": 4096},
          "max_items": {"type": "integer", "minimum": 1, "maximum": 32}},
          "required": ["workspace", "changed_files"], "additionalProperties": False}},
+    {"name": "local_repo_brief",
+     "description": "Retrieve the pre-coding non-parametric post-training design brief for a workspace before writing "
+                    "code: returns target Module Architectural Priors (boundaries, authoritative internal APIs, "
+                    "canonical exemplars, scoped norms, mandatory companions) plus top In-Context DPO preference pairs "
+                    "(rejected -> critique -> chosen) and relevant Verified Memos. Read-only.",
+     "inputSchema": {"type": "object", "properties": {
+         "workspace": _TEXT,
+         "goal": {"type": "string", "maxLength": 2000},
+         "module": {"type": "string", "minLength": 1, "maxLength": 400},
+         "target_files": {"type": "array", "items": {"type": "string", "maxLength": 400}, "maxItems": 40},
+         "max_pairs": {"type": "integer", "minimum": 1, "maximum": 12},
+         "max_modules": {"type": "integer", "minimum": 1, "maximum": 4}},
+         "required": ["workspace"], "additionalProperties": False}},
     {"name": "local_repo_graph",
      "description": "Find current lessons explicitly shared in this workspace for PR planning or review. "
                     "Use goal for related callers, dependencies, precedents and tests, subject for one symbol, "
@@ -418,6 +431,17 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
                 diff_text=args.get("diff_text", ""),
                 cwd=Path(args["cwd"]) if args.get("cwd") else None,
                 max_items=args.get("max_items", 12),
+            )
+        elif params["name"] == "local_repo_brief":
+            from .repo_post_training import build_pre_coding_brief
+            object_fields(args, {"workspace"}, {"goal", "module", "target_files", "max_pairs", "max_modules"})
+            result = build_pre_coding_brief(
+                store, args["workspace"],
+                goal=args.get("goal", ""),
+                module=args.get("module"),
+                target_files=args.get("target_files") or (),
+                max_pairs=args.get("max_pairs", 4),
+                max_modules=args.get("max_modules", 2),
             )
         elif params["name"] == "local_repo_graph":
             object_fields(args, {"workspace"}, {"goal", "subject", "limit", "scope", "module"})

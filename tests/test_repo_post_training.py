@@ -1,0 +1,312 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from local_learning_runtime.cli import dispatch, parser
+from local_learning_runtime.core import MAX_PACKET_BYTES, Store, canonical
+from local_learning_runtime.learning import authorize, forget_workspace
+from local_learning_runtime.mcp import respond
+from local_learning_runtime.repo_full_graph import sync_repo
+from local_learning_runtime.repo_post_training import (
+    MODULE_PRIOR_SCHEMA,
+    PRE_CODING_BRIEF_SCHEMA,
+    PREFERENCE_PAIR_BATCH_SCHEMA,
+    backfill_preference_pairs_from_reviews,
+    build_pre_coding_brief,
+    extract_dpo_pair_from_hunks,
+    ingest_preference_pairs,
+    query_preference_pairs,
+    show_module_prior,
+    synthesize_module_priors,
+)
+from local_learning_runtime.repo_reviews import normalize_ado_pr
+from local_learning_runtime.review_distill import (
+    REVIEW_BATCH_SCHEMA,
+    build_review_checklist,
+    ingest_review_batch,
+)
+
+
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+class RepoPostTrainingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.store = Store(self.root / "home")
+        self.ws = "demo/android"
+
+        _write(
+            self.repo / "settings.gradle.kts",
+            'include(":core")\ninclude(":features:feed")\ninclude(":features:banner")\n',
+        )
+        _write(self.repo / "core/build.gradle.kts", "plugins {}\n")
+        _write(
+            self.repo / "features/feed/build.gradle.kts",
+            'dependencies { implementation(project(":core")) }\n',
+        )
+        _write(
+            self.repo / "features/banner/build.gradle.kts",
+            'dependencies { implementation(project(":core")) }\n',
+        )
+        _write(
+            self.repo / "core/src/main/java/demo/core/SessionContract.kt",
+            "package demo.core\n"
+            "interface SessionContract {\n"
+            "    fun messagesSnapshotFlow(): Any\n"
+            "    fun commitLock(): Any\n"
+            "}\n",
+        )
+        _write(
+            self.repo / "features/banner/src/main/java/demo/banner/BannerController.kt",
+            "package demo.banner\n"
+            "import demo.core.SessionContract\n"
+            "@Singleton\n"
+            "class BannerController(private val session: SessionContract) {\n"
+            "    private val lock = Any()\n"
+            "    fun observe() = synchronized(lock) { session.messagesSnapshotFlow() }\n"
+            "}\n",
+        )
+        _write(
+            self.repo / "features/feed/src/main/java/demo/feed/FeedAssembler.kt",
+            "package demo.feed\n"
+            "import demo.core.SessionContract\n"
+            "class FeedAssembler(private val session: SessionContract) {\n"
+            "    fun render() = session.messagesSnapshotFlow()\n"
+            "}\n",
+        )
+        _write(
+            self.repo / "features/banner/DESIGN.md",
+            "# Banner Design\n\n"
+            "- Must read `messagesSnapshotFlow` atomically instead of combining separate streams.\n"
+            "- Must clear active state when session changes.\n",
+        )
+
+        self.store.register(self.ws, self.repo, "android")
+        authorize(self.store, [self.ws], True)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_module_prior_synthesis_incremental_freshness_and_forget_cleanup(self):
+        sync_res = sync_repo(self.store, self.ws)
+        self.assertGreaterEqual(sync_res["priors_synthesized"], 3)
+        self.assertEqual(sync_res["total_priors"], 3)
+
+        # Warm re-sync skips unchanged modules completely
+        second = synthesize_module_priors(self.store, self.ws)
+        self.assertEqual(second["synthesized"], 0)
+        self.assertEqual(second["unchanged_skipped"], 3)
+
+        card = show_module_prior(self.store, self.ws, ":features:banner")
+        self.assertEqual(card["schema"], MODULE_PRIOR_SCHEMA)
+        self.assertEqual(card["module_key"], ":features:banner")
+        self.assertIn(":core", card["impl_deps"])
+        api_names = {a["short_name"] for a in card["authoritative_internal_apis"]}
+        self.assertIn("messagesSnapshotFlow", api_names)
+        self.assertTrue(any(n["path"].endswith("features/banner/DESIGN.md") for n in card["governing_norms"]))
+        self.assertTrue(any("BannerController" in s["name"] for s in card["stateful_and_concurrency_contracts"]))
+
+        # Modifying one file in :features:feed invalidates ONLY :features:feed
+        _write(
+            self.repo / "features/feed/src/main/java/demo/feed/FeedAssembler.kt",
+            "package demo.feed\n"
+            "import demo.core.SessionContract\n"
+            "class FeedAssembler(private val session: SessionContract) {\n"
+            "    fun render() = session.commitLock()\n"
+            "}\n",
+        )
+        resync = sync_repo(self.store, self.ws)
+        self.assertEqual(resync["priors_synthesized"], 1)
+
+        # forget_workspace cleans both new post-training tables
+        forget_workspace(self.store, self.ws, approve=True)
+        for tbl in ("repo_module_priors", "repo_preference_pairs"):
+            cnt = self.store.db.execute(f"SELECT count(*) FROM {tbl} WHERE workspace=?", (self.ws,)).fetchone()[0]
+            self.assertEqual(cnt, 0, f"{tbl} not cleaned on forget_workspace")
+
+    def test_dpo_preference_pair_extraction_sanitization_backfill_and_ranking(self):
+        sync_repo(self.store, self.ws)
+
+        # 1. Extract code-contrast DPO pair with a secret embedded in snippet -> must be redacted!
+        before_code = (
+            "fun watch() {\n"
+            "    val token = \"Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig\"\n"
+            "    combine(session.messagesFlow, session.isPrivateMode) { m, p -> handle(m, p) }\n"
+            "}\n"
+        )
+        after_code = (
+            "fun watch() {\n"
+            "    session.messagesSnapshotFlow().collect { snap -> handle(snap.messages, snap.isPrivate) }\n"
+            "}\n"
+        )
+        pair = extract_dpo_pair_from_hunks(
+            "ado-pr-9001",
+            "features/banner/src/main/java/demo/banner/BannerController.kt",
+            "Do not combine messagesFlow and isPrivateMode independently; consume atomic messagesSnapshotFlow.",
+            line=3,
+            before_text=before_code,
+            after_text=after_code,
+            author_reply="Switched BannerController to collect messagesSnapshotFlow atomically.",
+            symbol="BannerController.observe",
+            completed_at="2026-12-28T10:00:00Z",
+        )
+        ing = ingest_preference_pairs(
+            self.store,
+            self.ws,
+            {"schema": PREFERENCE_PAIR_BATCH_SCHEMA, "pairs": [pair]},
+        )
+        self.assertEqual(ing["ingested"], 1)
+        self.assertEqual(ing["with_code_contrast"], 1)
+        self.assertEqual(ing["modules_touched"], [":features:banner"])
+
+        # Verify secret redaction in stored SQLite row
+        stored_body = self.store.db.execute(
+            "SELECT body FROM repo_preference_pairs WHERE workspace=? AND pair_id=?",
+            (self.ws, pair["pair_id"]),
+        ).fetchone()["body"]
+        self.assertNotIn("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", stored_body)
+        self.assertIn("messagesSnapshotFlow", stored_body)
+
+        # 2. Ingest an ADO PR with an author reply and backfill into preference pairs
+        ado_pr = normalize_ado_pr(
+            {
+                "pullRequestId": 9002,
+                "title": "Keep FeedAssembler focused on assembly",
+                "closedDate": "2026-12-28T12:00:00Z",
+                "changedFilesSummary": {
+                    "secondComparingIteration": 2,
+                    "changeEntries": [
+                        {"item": {"path": "/features/feed/src/main/java/demo/feed/FeedAssembler.kt"}},
+                    ],
+                },
+            },
+            [
+                {
+                    "id": 55,
+                    "status": 2,
+                    "threadContext": {
+                        "filePath": "/features/feed/src/main/java/demo/feed/FeedAssembler.kt",
+                        "rightFileStart": {"line": 4},
+                    },
+                    "pullRequestThreadContext": {"iterationContext": {"secondComparingIteration": 1}},
+                    "comments": [
+                        {"author": {"displayName": "Reviewer"}, "commentType": 1,
+                         "content": "Move pager state coordination out of FeedAssembler into a dedicated helper file."},
+                        {"author": {"displayName": "Author"}, "commentType": 1,
+                         "content": "Extracted FeedPagerCoordinator.kt so FeedAssembler only assembles layout."},
+                    ],
+                }
+            ],
+        )
+        self.assertIn("author_reply", ado_pr["comments"][0])
+        ingest_review_batch(self.store, self.ws, {"schema": REVIEW_BATCH_SCHEMA, "reviews": [ado_pr]})
+        bf = backfill_preference_pairs_from_reviews(self.store, self.ws)
+        self.assertEqual(bf["ingested"], 1)
+        self.assertEqual(bf["modules_touched"], [":features:feed"])
+
+        # 3. Querying for banner ranks the banner code-contrast pair #1
+        hits = query_preference_pairs(
+            self.store,
+            self.ws,
+            goal="observe private chat messages in banner controller",
+            module=":features:banner",
+            limit=4,
+        )
+        self.assertTrue(hits)
+        self.assertEqual(hits[0]["pair_id"], pair["pair_id"])
+        self.assertIn("messagesSnapshotFlow", hits[0]["chosen_snippet"])
+
+        # 4. Pre-submission review_checklist surfaces the DPO preference pair automatically!
+        chk = build_review_checklist(
+            self.store,
+            self.ws,
+            ["features/banner/src/main/java/demo/banner/BannerController.kt"],
+            diff_text="+combine(session.messagesFlow, session.isPrivateMode) { m, p -> m }\n",
+            cwd=self.repo,
+            max_items=16,
+        )
+        self.assertTrue(
+            any(it["source"] == "DPO_PREFERENCE_PAIR" and it["ref_id"] == pair["pair_id"] for it in chk["items"]),
+            f"Expected DPO_PREFERENCE_PAIR in checklist, got: {[it['source'] for it in chk['items']]}",
+        )
+
+    def test_pre_coding_brief_cli_mcp_and_non_code_workspace(self):
+        sync_repo(self.store, self.ws)
+        pair_file = self.root / "pairs.json"
+        pair = extract_dpo_pair_from_hunks(
+            "gh-pr-42",
+            "features/banner/src/main/java/demo/banner/BannerController.kt",
+            "Prefer atomic snapshot observation over combining two independent StateFlows.",
+            rejected_snippet="combine(messagesFlow, isPrivateMode)",
+            chosen_snippet="messagesSnapshotFlow.collect { ... }",
+        )
+        pair["approved"] = True  # Untrusted input field MUST NOT spoof human_approved without explicit approve=True!
+        pair_file.write_text(
+            json.dumps({"schema": PREFERENCE_PAIR_BATCH_SCHEMA, "pairs": [pair]}),
+            encoding="utf-8",
+        )
+
+        p = parser()
+        ing = dispatch(self.store, p.parse_args(["repo-prior", "ingest-pairs", "--workspace", self.ws, "--file", str(pair_file)]))
+        self.assertEqual(ing["ingested"], 1)
+
+        brief = dispatch(self.store, p.parse_args([
+            "repo-prior", "brief", "--workspace", self.ws,
+            "--module", ":features:banner",
+            "--goal", "Add upsell banner observing private chat messages",
+        ]))
+        self.assertEqual(brief["schema"], PRE_CODING_BRIEF_SCHEMA)
+        self.assertIn("untrusted repository data", brief["trust_notice"])
+        self.assertLessEqual(len(canonical(brief).encode("utf-8")), MAX_PACKET_BYTES)
+        self.assertEqual(brief["module_priors"][0]["module_key"], ":features:banner")
+        self.assertEqual(brief["in_context_dpo_pairs"][0]["pair_id"], pair["pair_id"])
+        self.assertEqual(brief["in_context_dpo_pairs"][0]["trust_status"], "observed_review")
+        self.assertTrue(brief["design_directives"])
+
+        # MCP local_repo_brief returns the same structured pre-coding brief
+        mcp_out = respond(self.store, {
+            "method": "tools/call",
+            "params": {
+                "name": "local_repo_brief",
+                "arguments": {
+                    "workspace": self.ws,
+                    "module": ":features:banner",
+                    "goal": "Add upsell banner observing private chat messages",
+                },
+            },
+        })
+        mcp_brief = json.loads(mcp_out["content"][0]["text"])
+        self.assertEqual(mcp_brief["schema"], PRE_CODING_BRIEF_SCHEMA)
+        self.assertEqual(mcp_brief["in_context_dpo_pairs"][0]["pair_id"], pair["pair_id"])
+
+        # Non-code workspace (documents/specs only, no Gradle/code manifests) works seamlessly!
+        doc_repo = self.root / "specs"
+        _write(doc_repo / "rfcs/auth-rfc.md", "# Auth RFC\n\nAll specs require Threat Model and Rollback sections.\n")
+        doc_ws = "team/specs"
+        self.store.register(doc_ws, doc_repo, "generic")
+        authorize(self.store, [doc_ws], True)
+        doc_pair = extract_dpo_pair_from_hunks(
+            "doc-rev-7",
+            "rfcs/auth-rfc.md",
+            "Always include an explicit Rollback Strategy table before publishing an RFC.",
+            rejected_snippet="## Rollout\nShip to 100%.",
+            chosen_snippet="## Rollout & Rollback\n| Ring | Kill Switch |\n|---|---|\n| Dogfood | FlagOff |",
+        )
+        ingest_preference_pairs(self.store, doc_ws, {"schema": PREFERENCE_PAIR_BATCH_SCHEMA, "pairs": [doc_pair]})
+        doc_brief = build_pre_coding_brief(
+            self.store, doc_ws, goal="Draft a new RFC for token refresh", target_files=["rfcs/token-rfc.md"],
+        )
+        self.assertEqual(doc_brief["schema"], PRE_CODING_BRIEF_SCHEMA)
+        self.assertEqual(doc_brief["in_context_dpo_pairs"][0]["pair_id"], doc_pair["pair_id"])
+
+
+if __name__ == "__main__":
+    unittest.main()
