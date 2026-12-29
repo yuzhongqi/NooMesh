@@ -24,7 +24,42 @@ def _ensure_table(store: Store) -> None:
     store.db.execute("""CREATE TABLE IF NOT EXISTS feishu_jobs (
         message_id TEXT PRIMARY KEY, binding TEXT NOT NULL, session TEXT NOT NULL,
         client TEXT NOT NULL, cwd TEXT NOT NULL, state TEXT NOT NULL,
-        text TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+        text TEXT NOT NULL, updated_at TEXT NOT NULL,
+        reaction_id TEXT NOT NULL DEFAULT '', loading_message_id TEXT NOT NULL DEFAULT '',
+        reply_offset INTEGER NOT NULL DEFAULT 0)""")
+    # Preserve older queued and running turns across listener upgrades.
+    columns = {r[1] for r in store.db.execute("PRAGMA table_info(feishu_jobs)")}
+    for name in ("reaction_id", "loading_message_id"):
+        if name not in columns:
+            store.db.execute(f"ALTER TABLE feishu_jobs ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+    if "reply_offset" not in columns:
+        store.db.execute("ALTER TABLE feishu_jobs ADD COLUMN reply_offset INTEGER NOT NULL DEFAULT 0")
+
+
+def pending_job(store: Store, binding: str, message_id: str) -> bool:
+    """Only a prompt actually admitted to the queue can have a loading indicator."""
+    _ensure_table(store)
+    return store.db.execute(
+        "SELECT 1 FROM feishu_jobs WHERE binding=? AND message_id=? AND state IN ('queued','running')",
+        (binding, message_id)).fetchone() is not None
+
+
+def remember_loading(store: Store, binding: str, message_id: str, *,
+                     reaction_id: str = "", loading_message_id: str = "") -> None:
+    # Copilot may finish during the SDK call. Keep the IDs even for a ready job
+    # and leave updated_at untouched so the queue and turn deadlines stay fixed.
+    with store.transaction():
+        store.db.execute(
+            "UPDATE feishu_jobs SET reaction_id=?,loading_message_id=? WHERE binding=? AND message_id=?",
+            (reaction_id, loading_message_id, binding, message_id))
+
+
+def advance_reply(store: Store, binding: str, message_id: str, offset: int) -> None:
+    """A later chunk may need a retry after the first one replaced a placeholder."""
+    with store.transaction():
+        store.db.execute(
+            "UPDATE feishu_jobs SET reply_offset=? WHERE binding=? AND message_id=? AND state='ready'",
+            (offset, binding, message_id))
 
 
 def list_sessions(store: Store) -> List[Dict[str, Any]]:
@@ -73,14 +108,15 @@ def dispatch(store: Store, session_id: str, message_id: str, prompt: str) -> str
                                  (session_id,)).fetchone()[0]
         require(count < 8, "该会话已有 8 条消息待处理，请稍后再试。")
         inserted = store.db.execute(
-            "INSERT OR IGNORE INTO feishu_jobs VALUES (?,?,?,?,?,'queued',?,?)",
+            "INSERT OR IGNORE INTO feishu_jobs "
+            "(message_id,binding,session,client,cwd,state,text,updated_at) VALUES (?,?,?,?,?,'queued',?,?)",
             (message_id, binding, session_id, item["client"], cwd, prompt, now())).rowcount
     if not inserted:
         return "这条消息已收到，无需重复发送。"
     if session_id == DIRECT:
         if count:
             return "Mac 上的 Codex 正在处理上一条消息，随后会继续回复。"
-        return "正在连接 Mac 上的 Codex…" if not cfg.get("direct_thread") else ""
+        return "已发往 Mac 上的 Codex。" if not cfg.get("direct_thread") else ""
     client = "VS Code Copilot" if item["client"] == "copilot" else "Codex"
     when = "，等当前任务结束后处理" if count or item["state"] != "idle" else ""
     return f"已排队 → {client} #{session_prefix(store, session_id)}{when}。"
@@ -197,7 +233,8 @@ def collect_replies(store: Store) -> List[dict]:
             "SELECT count(*) FROM feishu_jobs WHERE client='codex' AND state='running'").fetchone()[0]
         job = _claim(store, binding, "codex") if running < 3 else None
         replies = [dict(row) for row in store.db.execute(
-            "SELECT binding,message_id,session,text FROM feishu_jobs WHERE state='ready' "
+            "SELECT binding,message_id,session,text,reaction_id,loading_message_id,reply_offset "
+            "FROM feishu_jobs WHERE state='ready' "
             "AND binding=? ORDER BY updated_at LIMIT 10", (binding,))]
     if job:
         threading.Thread(target=_codex_turn, args=(store.home, job), daemon=True).start()

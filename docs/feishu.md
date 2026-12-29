@@ -27,6 +27,13 @@
 
 编号有歧义或会话已离线时，重新发送 `/sessions`。手动选中的项目离线时，机器人会提示你重新选择。专属对话直接返回答案，项目回复会带上会话编号。每条指令最多 4000 个字符。忙碌会话会等待空闲，排队超过 10 分钟的消息不会再执行。只接收配对账号在同一租户、同一私聊里发来的文字。群消息、机器人消息和附件都会忽略。
 
+## 等待回复
+
+消息进入队列后，机器人会显示处理提示，直到发回结果或超时说明。每条消息的处理提示彼此独立。
+
+- 使用首次连接时的两项权限即可。机器人会发送一条带 ⏳ 的提示，随后[将这条提示改为回复](https://open.feishu.cn/document/server-docs/im-v1/message/update?lang=zh-CN)。如果飞书拒绝编辑，机器人会另发回复。
+- 如果希望在原消息下看到 [Typing 表情](https://open.feishu.cn/document/server-docs/im-v1/message-reaction/emojis-introduce?lang=zh-CN)，可在飞书开放平台申请[发送、删除消息表情回复](https://open.feishu.cn/document/server-docs/im-v1/message-reaction/create?lang=zh-CN)权限并重新发布。机器人会优先使用该表情，在回复完整发出后[移除表情](https://open.feishu.cn/document/server-docs/im-v1/message-reaction/delete?lang=zh-CN)。
+
 ## 离开前检查
 
 - 保持 Mac 登录、联网且系统唤醒。锁屏可用。系统睡眠、关机或合盖进入睡眠时，长连接无法收发。菜单栏登录启动时会恢复已启用的服务。NooMesh 不修改电源设置。
