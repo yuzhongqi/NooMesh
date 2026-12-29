@@ -57,6 +57,23 @@ class FeishuSessionTests(unittest.TestCase):
             time.sleep(0.01)
         self.fail("No reply from direct Codex worker")
 
+    def test_auto_review_routes_all_codex_requests_without_mobile_callbacks(self):
+        feishu.configure_feishu(self.store, True, approval_mode="auto_review")
+        with patch("local_learning_runtime.feishu_codex.run_codex", return_value="done") as run, \
+                patch("local_learning_runtime.feishu_approval.ask") as ask:
+            for prompt in ("one", "#" + CODEX + " two", "/new three"):
+                self.dm(prompt)
+                self.assertEqual(self.wait_reply()["text"], "done")
+            self.assertIn("已选择", self.dm("/use " + CODEX))
+            self.assertIn("自动审核", self.dm("/status"))
+            self.dm("four")
+            self.assertEqual(self.wait_reply()["text"], "done")
+            self.assertEqual(run.call_count, 4)
+            for invocation in run.call_args_list:
+                self.assertTrue(invocation.kwargs["auto_review"])
+                self.assertNotIn("on_approval", invocation.kwargs)
+            ask.assert_not_called()
+
     def test_direct_codex_is_dedicated_serial_and_survives_restart(self):
         direct = "01940000-0999-7000-8000-000000000012"
         self.assertIn("飞书专属", self.dm("/status"))

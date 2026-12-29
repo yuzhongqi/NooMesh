@@ -86,7 +86,7 @@ def _card(store: Store, cfg: dict, session: str, request: dict, yes: str, no: st
 
 
 def _owner(cfg: dict) -> tuple:
-    if not cfg.get("enabled") or not cfg.get("user"):
+    if not cfg.get("enabled") or not cfg.get("user") or cfg.get("approval_mode") == "auto_review":
         return ()
     return tuple(cfg[k] for k in ("binding", "connection", "app_id", "tenant", "user", "chat"))
 

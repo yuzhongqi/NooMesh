@@ -6,7 +6,7 @@ import time
 from . import feishu_approval
 from .core import RuntimeErrorBase, Store, canonical
 from .feishu import (DIRECT, _first_delivery, _locked, _new_dialog, _select_session,
-                     _session_labels, session_prefix)
+                     _session_labels, review_hint, session_prefix)
 from .feishu_projects import projects
 from .learning import privacy_key
 from .privacy import redact_text
@@ -36,7 +36,7 @@ def _project_card(store: Store, cfg: dict, items: list, page: int, *, fresh: boo
                 "behaviors": [{"type": "callback", "value": value}]}
 
     info = "已切到独立工作区，直接发消息即可。也可以选择下方项目。" if fresh else "选择项目后，下一条消息会开启新会话。"
-    elements = [{"tag": "div", "text": label(info + "将申请在项目内读写文件，额外操作需逐次审批。")}]
+    elements = [{"tag": "div", "text": label(info + "将申请在项目内读写文件。" + review_hint(cfg))}]
     if not items:
         elements.append({"tag": "div", "text": label("请先在 Mac 的 NooMesh 菜单栏添加项目文件夹。")})
     key = privacy_key(store)

@@ -267,6 +267,35 @@ class FeishuCodexTests(unittest.TestCase):
             self.assertEqual(bridge.run_codex(None, self.cwd, PROMPT, workspace_write="true"), bridge._NO_THREAD)
             launch.assert_not_called()
 
+    def test_native_review_for_new_and_resumed_turns_never_accepts_leftover_requests(self):
+        self.resume.update(approvalPolicy="on-request", approvalsReviewer="auto_review")
+        for sid, writable in ((None, True), (SESSION, True), (SESSION, False)):
+            with self.subTest(sid=sid, writable=writable):
+                mode = "workspaceWrite" if writable else "readOnly"
+                self.resume["sandbox"] = {"type": mode}
+                residual = approval(command="pwd", cwd=self.cwd)
+                result = self.run_fake([residual, "read", completed(items=[ANSWER])],
+                                       session=sid, workspace_write=writable, auto_review=True)
+                self.assertEqual(result, ANSWER["text"])
+                self.assertEqual(self.messages[2]["method"], "thread/resume" if sid else "thread/start")
+                for m in self.messages[2:4]:
+                    self.assertEqual(m["params"]["approvalsReviewer"], "auto_review")
+                    self.assertEqual(m["params"]["approvalPolicy"], "on-request")
+                sandbox = self.messages[3]["params"]["sandboxPolicy"]
+                self.assertEqual(sandbox["type"], mode)
+                self.assertFalse(sandbox["networkAccess"])
+                self.assertEqual(self.messages[4], {"id": 0, "result": {"decision": "decline"}})
+
+    def test_native_review_fails_closed_without_an_effective_reviewer(self):
+        self.resume.update(approvalPolicy="on-request", approvalsReviewer="user")
+        result = self.run_fake(None, auto_review=True)
+        self.assertIn("未启用自动审核", result)
+        self.assertFalse(any(m.get("method") == "turn/start" for m in self.messages))
+        with patch.object(bridge, "_app_server") as spawn:
+            self.assertEqual(bridge.run_codex(SESSION, self.cwd, PROMPT, on_approval=lambda r: True,
+                                               auto_review=True), bridge._NO_THREAD)
+            spawn.assert_not_called()
+
     def test_manual_review_keeps_read_only_and_accepts_only_one_action_per_decision(self):
         self.resume.update(approvalPolicy="on-request", approvalsReviewer="user")
         first = approval(command="pwd", cwd=self.cwd, environmentId="local", proposedExecpolicyAmendment=["pwd"],

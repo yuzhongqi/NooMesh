@@ -11,8 +11,10 @@ struct FeishuStatus: Decodable, Equatable {
     let configured, enabled, paired, sdk_available: Bool
     let status: String
     let app_id, paired_user, session_id, last_error: String?
+    let approval_mode: String?
 
     var connected: Bool { enabled && status == "connected" }
+    var autoReviewEnabled: Bool { approval_mode == "auto_review" }
     var label: String {
         if status == "error" { return configured ? "连接异常" : "配置异常" }
         if !configured { return "未配置" }
@@ -4358,6 +4360,7 @@ private struct FeishuRelayView: View {
                     if !status.sdk_available { installSDK }
                     if status.configured && !editing {
                         account
+                        if status.paired { approvalSettings }
                         usage
                     } else {
                         credentials.disabled(vm.isBusyAction)
@@ -4539,6 +4542,24 @@ private struct FeishuRelayView: View {
         }
     }
 
+    private var approvalSettings: some View {
+        section("操作审批") {
+            Toggle("Codex 自动审核", isOn: Binding(
+                get: { status.autoReviewEnabled },
+                set: { enabled in run(["feishu-config", enabled ? "--auto-review" : "--manual-review"]) }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .foregroundColor(GlassPalette.primaryLabel)
+            .disabled(vm.isBusyAction)
+            Text("开启后，Codex 自动审核受支持的额外权限请求，飞书不再发送审批卡片。未获批的操作会被拒绝，获批的命令可能在沙箱外运行。")
+            if !status.autoReviewEnabled {
+                Text("当前使用手机审批。请核对卡片上的工作目录和完整命令或文件改动，点「仅允许本次」或「拒绝」。请求无效、卡片无法送达或 3 分钟内未确认时，系统会拒绝该操作。")
+            }
+            Text("Codex 处理下一条飞书消息时使用新设置。在 Mac 上打开同一会话时可能沿用该模式。Codex 全局设置和 VS Code 权限保持不变。")
+        }
+    }
+
     private var usage: some View {
         section(status.paired ? "在飞书中聊天" : "3   在飞书中聊天") {
             if status.paired, let sid = status.session_id, !sid.isEmpty {
@@ -4560,11 +4581,6 @@ private struct FeishuRelayView: View {
             Text("手动切换示例   /use #45e0c88c-837a").font(.system(size: 11, design: .monospaced))
             Text("发送 /codex 返回最新的飞书专属 Codex 会话，发送 /status 查看当前会话。只发一条给其他会话时，在消息前加 #会话编号 和空格。")
             Text("有 Copilot 会话在线时，点卡片上的「VS Code」查看。首次更新后请完全退出并重新打开 VS Code，保持 Copilot 会话开启。")
-            Group {
-                Text("手机审批").fontWeight(.semibold).foregroundColor(GlassPalette.primaryLabel)
-                Text("收到 Codex 审批卡片后，核对工作目录和完整命令或文件改动，点「仅允许本次」或「拒绝」。获批的命令可能在沙箱外运行。")
-                Text("审批只对本次操作有效，不会自动提权。请求无效、卡片无法送达或 3 分钟内未确认时，系统会拒绝该操作。")
-            }
             if status.paired {
                 Text("已有机器人也需配置卡片回调才能使用按钮。")
                 feishuConsole

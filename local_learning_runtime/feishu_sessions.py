@@ -224,7 +224,8 @@ def _codex_turn(home: Path, job: dict) -> None:
     from .feishu_codex import run_codex
     store = Store(home)
     try:
-        if feishu_binding(store) != job["binding"]:
+        cfg = read_config(home)
+        if not cfg.get("enabled") or not cfg.get("user") or cfg.get("binding") != job["binding"]:
             return
         cwd = Path(job["cwd"])
         dialog = job.get("dialog") or cwd.name  # Legacy private jobs predate the dialog column.
@@ -246,11 +247,12 @@ def _codex_turn(home: Path, job: dict) -> None:
             thread = sid
             remember_direct_thread(store, job["binding"], sid, dialog)
 
+        # Only the Mac setting for this pairing selects the reviewer. The DM
+        # cannot change it, and one job never switches reviewers mid-turn.
+        review = {"auto_review": True} if cfg.get("approval_mode") == "auto_review" else {"on_approval": approve}
         try:
             if is_direct:
-                cfg = read_config(home)
-                if (cfg.get("binding") != job["binding"] or not cfg.get("enabled") or
-                        not _DIALOG.fullmatch(dialog) or cwd.resolve() != cwd):
+                if not _DIALOG.fullmatch(dialog) or cwd.resolve() != cwd:
                     raise ValueError("Unexpected Feishu workspace")
                 thread = dialog_thread(store, cfg, dialog)
                 if thread is None:
@@ -267,9 +269,9 @@ def _codex_turn(home: Path, job: dict) -> None:
                 # Legacy scratch threads may have been created read-only. On resume
                 # inherit that limit unless the user chose a writable project.
                 text = run_codex(thread or None, str(cwd), job["text"], on_started=started,
-                                 workspace_write=not thread or project is not None, on_approval=approve)
+                                 workspace_write=not thread or project is not None, **review)
             else:
-                text = run_codex(job["session"], str(cwd), job["text"], on_approval=approve)
+                text = run_codex(job["session"], str(cwd), job["text"], **review)
         except RuntimeErrorBase as exc:
             text = str(exc)
         except Exception:

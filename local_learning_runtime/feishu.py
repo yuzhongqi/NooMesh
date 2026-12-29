@@ -24,8 +24,8 @@ PAIR_SECONDS = 600
 DIRECT = "@codex"
 HELP = ("直接发文字继续当前对话。发 /new 开启新会话，也可用 /new 加上第一条消息。\n"
         "发送 /projects 选择项目新建读写会话，或发 /sessions 点编号切换已有会话。\n"
-        "如需额外权限，请核对审批卡片后选择仅允许本次或拒绝。\n"
-        "发 /codex 返回飞书专属对话，/status 查看当前会话。")
+        "发 /status 可查看当前会话和 Codex 审核模式。\n"
+        "发 /codex 返回飞书专属对话。")
 
 
 def read_config(home: Path) -> Dict[str, Any]:
@@ -38,6 +38,8 @@ def read_config(home: Path) -> Dict[str, Any]:
                 or not APP_ID.fullmatch(cfg["app_id"]) or not APP_SECRET.fullmatch(cfg["app_secret"])
                 or type(cfg["enabled"]) is not bool or type(cfg["since"]) is not int
                 or not re.fullmatch(r"[a-f0-9]{32}", cfg["connection"])):
+            return {}
+        if "approval_mode" in cfg and (not cfg.get("user") or cfg["approval_mode"] not in ("manual", "auto_review")):
             return {}
         if cfg.keys() & {"user", "chat", "tenant", "binding", "session"}:
             if (not all(isinstance(cfg[key], str) and 0 < len(cfg[key]) <= 200
@@ -93,6 +95,12 @@ def feishu_binding(store: Store) -> str:
     return cfg.get("binding", "") if cfg.get("enabled") and cfg.get("user") else ""
 
 
+def review_hint(cfg: dict) -> str:
+    if cfg.get("approval_mode") == "auto_review":
+        return "Codex 自动审核，不发送手机审批卡片。"
+    return "Codex 额外操作需手机逐次审批。"
+
+
 def feishu_status(store: Store) -> Dict[str, Any]:
     cfg = read_config(store.home)
     enabled = bool(cfg.get("enabled"))
@@ -119,11 +127,13 @@ def feishu_status(store: Store) -> Dict[str, Any]:
     return {"configured": bool(cfg), "enabled": enabled, "sdk_available": available,
             "app_id": cfg.get("app_id", ""), "has_secret": bool(cfg.get("app_secret")),
             "status": status, "last_error": error, "paired": bool(user),
+            "approval_mode": cfg.get("approval_mode", "manual"),
             "paired_user": "…" + user[-6:] if user else "", "session_id": cfg.get("session", "")}
 
 
 def configure_feishu(store: Store, approve: bool, app_id: Optional[str] = None,
-                     app_secret: Optional[str] = None, enabled: Optional[bool] = None) -> Dict[str, Any]:
+                     app_secret: Optional[str] = None, enabled: Optional[bool] = None,
+                     approval_mode: Optional[str] = None) -> Dict[str, Any]:
     require(approve, "Explicit approval required to configure Feishu")
     with _locked(store) as cfg:
         app_id = app_id.strip() if app_id is not None else cfg.get("app_id", "")
@@ -133,6 +143,10 @@ def configure_feishu(store: Store, approve: bool, app_id: Optional[str] = None,
         require(isinstance(app_secret, str) and bool(APP_SECRET.fullmatch(app_secret)),
                 "请使用 --secret-stdin 提供该应用的 App Secret。")
         changed = cfg.get("app_id") != app_id or cfg.get("app_secret") != app_secret
+        if approval_mode is not None:
+            require(approval_mode in ("manual", "auto_review"), "未知的 Codex 审核模式。")
+            require(not changed and bool(cfg.get("user")), "请先配对当前飞书账号。")
+            cfg["approval_mode"] = approval_mode
         active = enabled if enabled is not None else cfg.get("enabled", True)
         if changed or active != cfg.get("enabled"):
             if changed:
@@ -145,6 +159,9 @@ def configure_feishu(store: Store, approve: bool, app_id: Optional[str] = None,
             _save(store, cfg)
             from .feishu_sessions import revoke
             revoke(store)
+        elif approval_mode is not None:
+            # Mode changes do not rotate credentials, discard queued work or invalidate chat choices.
+            _save(store, cfg)
     return feishu_status(store)
 
 
@@ -165,7 +182,7 @@ def unpair_feishu(store: Store, approve: bool) -> Dict[str, Any]:
     with _locked(store) as cfg:
         if cfg:
             for key in ("pair", "user", "tenant", "chat", "binding", "session", "dialog",
-                        "direct_thread", "history_id", "project"):
+                        "direct_thread", "history_id", "project", "approval_mode"):
                 cfg.pop(key, None)
             _save(store, cfg)
             from .feishu_sessions import revoke
@@ -299,7 +316,7 @@ def _route(store: Store, cfg: dict, message_id: str, text: str) -> str:
         where = cfg.get("project") or "独立工作区"
         phase = "新会话" if cfg.get("dialog") and not cfg.get("direct_thread") else ""
         return (f"当前会话 · Mac Codex（飞书专属{phase}）\n工作区 · {where}\n"
-                "请求工作区读写，受 Mac 本机策略限制。额外操作需逐次审批。")
+                "请求工作区读写，受 Mac 本机策略限制。" + review_hint(cfg))
     if not selected and not text.startswith(("/", "#")):
         if not cfg.get("dialog"):
             cfg["dialog"] = secrets.token_hex(16)
@@ -312,8 +329,11 @@ def _route(store: Store, cfg: dict, message_id: str, text: str) -> str:
     labels = _session_labels(store, sessions)
 
     if text == "/status":
-        return ("当前会话 " + labels[selected] if selected in labels
-                else "已选的项目会话已离线。发送 /codex 回到飞书专属对话。")
+        if selected not in labels:
+            return "已选的项目会话已离线。发送 /codex 回到飞书专属对话。"
+        client = next(s["client"] for s in sessions if s["session"] == selected)
+        hint = review_hint(cfg) if client == "codex" else "权限由 VS Code Copilot 管理。"
+        return "当前会话 " + labels[selected] + "\n" + hint
     if text.startswith(("/", "#")):
         use = re.fullmatch(r"/use\s+#?(\S+)", text)
         once = re.fullmatch(r"#(\S+)\s+(.+)", text, re.S)

@@ -44,7 +44,8 @@ def _empty_directory(cwd: Path) -> bool:
             not any((parent / ".git").exists() for parent in cwd.parents))
 
 
-def _sandbox(response: dict, session: str, cwd: Path, *, workspace_write: bool, manual: bool) -> Optional[dict]:
+def _sandbox(response: dict, session: str, cwd: Path, *, workspace_write: bool,
+             reviewer: Optional[str]) -> Optional[dict]:
     thread = response.get("thread")
     if not isinstance(thread, dict) or thread.get("id") != session:
         return None
@@ -53,8 +54,8 @@ def _sandbox(response: dict, session: str, cwd: Path, *, workspace_write: bool, 
             return None
     if thread.get("status") != {"type": "idle"}:
         return None
-    if manual:
-        if response.get("approvalPolicy") != "on-request" or response.get("approvalsReviewer") != "user":
+    if reviewer is not None:
+        if response.get("approvalPolicy") != "on-request" or response.get("approvalsReviewer") != reviewer:
             return None
         environments = thread.get("environments")
         if environments and (not isinstance(environments, list) or len(environments) != 1 or
@@ -193,10 +194,10 @@ def _final_text(item: dict) -> str:
 
 
 class _Rpc:
-    def __init__(self, proc: subprocess.Popen, *, manual: bool = False):
+    def __init__(self, proc: subprocess.Popen, *, review_enabled: bool = False):
         self.proc = proc
         params = {"clientInfo": {"name": "noomesh_feishu", "version": "1.0"}}
-        if manual:
+        if review_enabled:
             # The stable projection omits additionalPermissions and availableDecisions.
             params["capabilities"] = {"experimentalApi": True}
         self.request(1, "initialize", params)
@@ -237,11 +238,12 @@ class _Rpc:
 
 def _exchange(proc: subprocess.Popen, session: Optional[str], cwd: Path, prompt: str,
               on_started: Optional[Callable[[str], None]], workspace_write: bool,
-              on_approval: Optional[Callable[[dict], bool]]) -> str:
-    manual = workspace_write or on_approval is not None
-    rpc = _Rpc(proc, manual=manual)
+              on_approval: Optional[Callable[[dict], bool]], auto_review: bool) -> str:
+    reviewer = "auto_review" if auto_review else "user"
+    review_enabled = workspace_write or on_approval is not None or auto_review
+    rpc = _Rpc(proc, review_enabled=review_enabled)
     creating = session is None
-    review = {"approvalPolicy": "on-request", "approvalsReviewer": "user"} if manual else {}
+    review = {"approvalPolicy": "on-request", "approvalsReviewer": reviewer} if review_enabled else {}
     options = dict(review)
     if workspace_write:
         options.update(sandbox="workspace-write", runtimeWorkspaceRoots=[str(cwd)], config={
@@ -249,7 +251,7 @@ def _exchange(proc: subprocess.Popen, session: Optional[str], cwd: Path, prompt:
                                         "exclude_slash_tmp": True, "exclude_tmpdir_env_var": True}})
     if creating:
         response = rpc.request(2, "thread/start", {
-            "cwd": str(cwd), "ephemeral": False, "approvalsReviewer": "user", **options})
+            "cwd": str(cwd), "ephemeral": False, "approvalsReviewer": reviewer, **options})
         thread = response["thread"]
         session = thread.get("id")
         if (not isinstance(session, str) or str(UUID(session)) != session or
@@ -259,13 +261,16 @@ def _exchange(proc: subprocess.Popen, session: Optional[str], cwd: Path, prompt:
             return _NO_THREAD
     else:
         response = rpc.request(2, "thread/resume", {"threadId": session, "excludeTurns": True, **options})
-    sandbox = _sandbox(response, session, cwd, workspace_write=workspace_write, manual=manual)
+    if auto_review and response.get("approvalsReviewer") != reviewer:
+        return "当前 Codex 未启用自动审核，消息未执行。请检查 Mac 的 Codex 审核策略。"
+    sandbox = _sandbox(response, session, cwd, workspace_write=workspace_write,
+                       reviewer=reviewer if review_enabled else None)
     if sandbox is None:
         return _NO_THREAD
     turn_options = {
         "threadId": session, "input": [{"type": "text", "text": prompt}],
-        "approvalsReviewer": "user", "sandboxPolicy": sandbox}
-    if manual:
+        "approvalsReviewer": reviewer, "sandboxPolicy": sandbox}
+    if review_enabled:
         turn_options.update(review, runtimeWorkspaceRoots=[str(cwd)])
     turn = rpc.request(3, "turn/start", turn_options)["turn"]
     turn_id = turn.get("id")
@@ -273,6 +278,8 @@ def _exchange(proc: subprocess.Popen, session: Optional[str], cwd: Path, prompt:
         return _FAILED
     answer = None
     last = ""
+    # Auto-review happens inside Codex. Never turn a residual human-only request
+    # into an acceptance or a Feishu prompt.
     approvals = _TurnApprovals(session, turn_id, cwd, on_approval)
 
     def remember(item: dict) -> None:
@@ -414,12 +421,15 @@ def list_codex_threads() -> Optional[List[dict]]:
 
 def run_codex(session: Optional[str], cwd: str, prompt: str, *,
               on_started: Optional[Callable[[str], None]] = None, workspace_write: bool = False,
-              on_approval: Optional[Callable[[dict], bool]] = None) -> str:
+              on_approval: Optional[Callable[[dict], bool]] = None, auto_review: bool = False) -> str:
     """Only None starts a chat. The caller must verify any opted-in writable directory.
 
     An approval callback gets one request for this turn. File requests include the
     matching changes and working directory in params. Only literal True accepts.
+    Native auto-review and manual callbacks are mutually exclusive.
     """
+    if type(auto_review) is not bool or (auto_review and on_approval is not None):
+        return _NO_THREAD
     try:
         if session is not None and (not isinstance(session, str) or str(UUID(session)) != session):
             return _NO_THREAD
@@ -429,7 +439,7 @@ def run_codex(session: Optional[str], cwd: str, prompt: str, *,
         directory = Path(cwd).resolve(strict=True)
         if type(workspace_write) is not bool or (workspace_write and Path(cwd) != directory):
             return _NO_THREAD
-        if (workspace_write or on_approval is not None) and directory == directory.parent:
+        if (workspace_write or auto_review or on_approval is not None) and directory == directory.parent:
             return _NO_THREAD
         if session is None and not workspace_write and (Path(cwd).is_symlink() or not _empty_directory(directory)):
             return "Codex 未完成，新对话需要独立的空目录。"
@@ -447,7 +457,8 @@ def run_codex(session: Optional[str], cwd: str, prompt: str, *,
             watchdog = threading.Timer(_TIMEOUT_SECONDS, expire)
             watchdog.start()
             try:
-                result = _exchange(proc, session, directory, prompt, on_started, workspace_write, on_approval)
+                result = _exchange(proc, session, directory, prompt, on_started, workspace_write,
+                                   on_approval, auto_review)
             except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
                 result = _FAILED
             finally:

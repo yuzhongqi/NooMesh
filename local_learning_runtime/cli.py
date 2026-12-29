@@ -198,6 +198,9 @@ def parser() -> argparse.ArgumentParser:
     enabled = feishu_cfg.add_mutually_exclusive_group()
     enabled.add_argument("--enable", dest="enabled", action="store_true", default=None)
     enabled.add_argument("--disable", dest="enabled", action="store_false")
+    review = feishu_cfg.add_mutually_exclusive_group()
+    review.add_argument("--auto-review", dest="approval_mode", action="store_const", const="auto_review")
+    review.add_argument("--manual-review", dest="approval_mode", action="store_const", const="manual")
     feishu_cfg.add_argument("--approve", action="store_true")
     for action in ("feishu-pair", "feishu-unpair"):
         commands.add_parser(action).add_argument("--approve", action="store_true")
@@ -783,7 +786,8 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
         return poll_proactive_inbox(store)
     if args.command == "feishu-config":
         from .feishu import configure_feishu
-        return configure_feishu(store, args.approve, args.app_id, getattr(args, "secret", None), args.enabled)
+        return configure_feishu(store, args.approve, args.app_id, getattr(args, "secret", None),
+                                args.enabled, args.approval_mode)
     if args.command == "feishu-pair":
         from .feishu import pair_feishu
         return pair_feishu(store, args.approve)

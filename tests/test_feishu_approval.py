@@ -99,6 +99,15 @@ class FeishuApprovalTests(unittest.TestCase):
         for private in (yes, no, self.params["command"], self.params["reason"], reply["approval_id"]):
             self.assertNotIn(private, persisted)
 
+    def test_auto_review_does_not_send_or_retroactively_grant_pending_actions(self):
+        future, reply, yes, _ = self.enqueue()
+        self.assertTrue(approvals.delivered(reply["approval_id"], "om_card"))
+        feishu.configure_feishu(self.store, True, approval_mode="auto_review")
+        self.assertEqual(self.click(yes)["toast"]["type"], "warning")
+        self.assertFalse(future.result(timeout=2))
+        self.assertFalse(approvals.ask(self.store, self.job, self.request))
+        self.assertEqual(approvals.pending_cards(self.store), [])
+
     def test_file_changes_include_full_patch_and_move_destination(self):
         job = self.running_job("feishu:om_direct", feishu.DIRECT)
         changes = [{"path": "a.txt", "kind": {"type": "add"}, "diff": "新增一行\n"},

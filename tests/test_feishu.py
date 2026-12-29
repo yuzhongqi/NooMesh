@@ -86,6 +86,29 @@ class FeishuTests(unittest.TestCase):
             self.assertFalse(feishu.feishu_binding(self.store))
             self.assertFalse(feishu_ws.FeishuListener().tick(self.store))
 
+    def test_approval_mode_only_changes_locally_for_current_pairing(self):
+        self.enable()
+        def configure(*args):
+            return cli.dispatch(self.store, cli.parser().parse_args(["feishu-config", *args]))
+        with self.assertRaises(RuntimeErrorBase):
+            configure("--auto-review", "--approve")
+        self.pair()
+        with self.assertRaises(RuntimeErrorBase):
+            configure("--auto-review")
+        self.receive(self.event("/auto-review"))
+        self.assertEqual(feishu.feishu_status(self.store)["approval_mode"], "manual")
+        self.receive(self.event("initial prompt"))
+        before = feishu.read_config(self.home)
+        self.assertEqual(configure("--auto-review", "--approve")["approval_mode"], "auto_review")
+        self.assertEqual(feishu.read_config(self.home), dict(before, approval_mode="auto_review"))
+        self.assertIn("自动审核", self.receive(self.event("/status"))["text"])
+        self.assertTrue(self.store.db.execute("SELECT 1 FROM feishu_jobs").fetchone())
+        self.assertEqual(configure("--manual-review", "--approve")["approval_mode"], "manual")
+        configure("--auto-review", "--approve")
+        feishu.unpair_feishu(self.store, True)
+        self.pair()
+        self.assertEqual(feishu.feishu_status(self.store)["approval_mode"], "manual")
+
     def test_standalone_pairing_digits_are_private_and_never_routed_as_prompts(self):
         self.enable()
         with patch.object(feishu.secrets, "randbelow", return_value=1234):
