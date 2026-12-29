@@ -11,8 +11,10 @@ struct FeishuStatus: Decodable, Equatable {
     let configured, enabled, paired, sdk_available: Bool
     let status: String
     let app_id, paired_user, session_id, last_error: String?
+    let approval_mode: String?
 
     var connected: Bool { enabled && status == "connected" }
+    var autoReviewEnabled: Bool { approval_mode == "auto_review" }
     var label: String {
         if status == "error" { return configured ? "连接异常" : "配置异常" }
         if !configured { return "未配置" }
@@ -4358,6 +4360,7 @@ private struct FeishuRelayView: View {
                     if !status.sdk_available { installSDK }
                     if status.configured && !editing {
                         account
+                        if status.paired { approvalSettings }
                         usage
                     } else {
                         credentials.disabled(vm.isBusyAction)
@@ -4490,6 +4493,11 @@ private struct FeishuRelayView: View {
         .accessibilityLabel(label).help(label)
     }
 
+    private var cardCallbackHelp: some View {
+        Text("在「事件与回调 → 回调配置」选择长连接，添加「卡片回传交互」card.action.trigger，再创建版本并发布。无需新增权限。")
+            .textSelection(.enabled)
+    }
+
     private var account: some View {
         section(status.paired ? "已配对的飞书账号" : "2   发布应用并配对手机") {
             if status.paired {
@@ -4507,8 +4515,9 @@ private struct FeishuRelayView: View {
                 }
             } else {
                 feishuConsole
-                Text("连接成功后，在飞书「事件与回调」中选择使用长连接接收事件，添加 im.message.receive_v1，再发布应用。")
+                Text("连接成功后，在飞书开发者后台「事件与回调 → 事件配置」选择长连接，添加「接收消息」im.message.receive_v1。")
                     .textSelection(.enabled)
+                cardCallbackHelp
                 Text("生成配对码后，用自己的飞书账号私聊机器人，直接发送这 8 位数字即可。配对后该账号可操作本机会话，请勿转发配对码。")
                 if let ticket = pairing {
                     TimelineView(.periodic(from: Date(), by: 1)) { context in
@@ -4533,6 +4542,24 @@ private struct FeishuRelayView: View {
         }
     }
 
+    private var approvalSettings: some View {
+        section("操作审批") {
+            Toggle("Codex 自动审核", isOn: Binding(
+                get: { status.autoReviewEnabled },
+                set: { enabled in run(["feishu-config", enabled ? "--auto-review" : "--manual-review"]) }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .foregroundColor(GlassPalette.primaryLabel)
+            .disabled(vm.isBusyAction)
+            Text("开启后，Codex 自动审核受支持的额外权限请求，飞书不再发送审批卡片。未获批的操作会被拒绝，获批的命令可能在沙箱外运行。")
+            if !status.autoReviewEnabled {
+                Text("当前使用手机审批。请核对卡片上的工作目录和完整命令或文件改动，点「仅允许本次」或「拒绝」。请求无效、卡片无法送达或 3 分钟内未确认时，系统会拒绝该操作。")
+            }
+            Text("Codex 处理下一条飞书消息时使用新设置。在 Mac 上打开同一会话时可能沿用该模式。Codex 全局设置和 VS Code 权限保持不变。")
+        }
+    }
+
     private var usage: some View {
         section(status.paired ? "在飞书中聊天" : "3   在飞书中聊天") {
             if status.paired, let sid = status.session_id, !sid.isEmpty {
@@ -4542,10 +4569,23 @@ private struct FeishuRelayView: View {
             } else if status.paired {
                 Text("当前会话 · 本机专属 Codex").foregroundColor(GlassPalette.primaryLabel)
             }
-            Text("直接发文字即可继续聊天。想接着处理已有项目时，发送 /sessions 查看 Codex 和 VS Code Copilot 会话，再用 /use 加空格和会话编号切换。")
-            Text("例如   /use #45e0c88c-837a").font(.system(size: 11, design: .monospaced))
-            Text("发送 /codex 回到专属 Codex 会话，发送 /status 查看当前会话。只发一条给其他会话时，在消息前加 #会话编号 和空格。")
-            Text("如需使用 VS Code，首次更新后请完全退出并重新打开 VS Code，保持 Copilot 会话开启。")
+            Group {
+                Text("新建会话").fontWeight(.semibold).foregroundColor(GlassPalette.primaryLabel)
+                Text("发送 /projects 或在 /sessions 卡片上点「选择项目新建」。列表只显示已在 NooMesh 注册并在本机授权的工作区。点目标项目的「新建读写会话」，再发第一条消息，即可在该目录开启 Codex 会话。")
+                Text("配对后直接发第一条普通消息，默认使用独立的空目录。发送 /new 或点「新建 Codex 会话」，下一条普通消息会在另一个空目录开启会话。也可直接发送「/new 帮我列一份出行清单」。")
+                Text("新建会话时，Codex 会申请工作目录内的读写权限，实际权限受本机和组织策略限制。旧会话保留原有权限上限，只读会话仍然只读。")
+            }
+            Text("继续旧会话").fontWeight(.semibold).foregroundColor(GlassPalette.primaryLabel)
+            Text("直接发文字即可继续当前对话。发送 /sessions 查看 Codex 的「最近」列表，标题和顺序与 Mac 一致。可在卡片上翻页，点会话 ID 切换。")
+            Text("最多显示 50 个未归档的主会话，每页 6 个。列表中的飞书专属对话保留原标题。工作目录不可用的会话仍会列出，但无法选中。")
+            Text("手动切换示例   /use #45e0c88c-837a").font(.system(size: 11, design: .monospaced))
+            Text("发送 /codex 返回最新的飞书专属 Codex 会话，发送 /status 查看当前会话。只发一条给其他会话时，在消息前加 #会话编号 和空格。")
+            Text("有 Copilot 会话在线时，点卡片上的「VS Code」查看。首次更新后请完全退出并重新打开 VS Code，保持 Copilot 会话开启。")
+            if status.paired {
+                Text("已有机器人也需配置卡片回调才能使用按钮。")
+                feishuConsole
+                cardCallbackHelp
+            }
         }
     }
 

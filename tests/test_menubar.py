@@ -1165,6 +1165,7 @@ class MenuBarDashboardTests(unittest.TestCase):
         self.assertTrue(host["feishu"]["enabled"])
         self.assertFalse(host["feishu"]["paired"])
         self.assertEqual(host["feishu"]["app_id"], "cli_demo")
+        self.assertEqual(host["feishu"]["approval_mode"], "manual")
         self.assertEqual(host["feishu"]["status"], "connecting")
         self.assertFalse(host["teams_connected"])
         for value in (cfg["app_secret"], ticket["code"], cfg["pair"]["hash"], cfg["connection"]):
