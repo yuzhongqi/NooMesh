@@ -863,8 +863,8 @@ def audit_change_readiness(store: Store, workspace: str, changed_files: Sequence
             break
 
     from .repo_full_graph import (audit_module_boundaries, detect_stateful_contracts,
-                                  find_cross_module_callees, find_semantic_doc_and_query_companions,
-                                  find_shared_surface_callers)
+                                  find_cross_module_callees, find_one_hop_callee_and_impl_contracts,
+                                  find_semantic_doc_and_query_companions, find_shared_surface_callers)
     from .repo_norms import query_applicable_norms
     module_boundaries = audit_module_boundaries(store, workspace, clean_files)
     applicable_norms = query_applicable_norms(
@@ -872,6 +872,7 @@ def audit_change_readiness(store: Store, workspace: str, changed_files: Sequence
     )
     stateful_contracts = detect_stateful_contracts(store, workspace, clean_files)
     cross_module_callees = find_cross_module_callees(store, workspace, clean_files, limit=4)
+    one_hop_contracts = find_one_hop_callee_and_impl_contracts(store, workspace, clean_files, limit=4)
     shared_surface_callers = find_shared_surface_callers(store, workspace, clean_files, limit=4)
     semantic_companions = find_semantic_doc_and_query_companions(
         store, workspace, clean_files, diff_text=diff_text, limit=4,
@@ -890,6 +891,7 @@ def audit_change_readiness(store: Store, workspace: str, changed_files: Sequence
         "applicable_norms": applicable_norms,
         "stateful_contracts": stateful_contracts,
         "cross_module_callees": cross_module_callees,
+        "one_hop_contracts": one_hop_contracts,
         "shared_surface_callers": shared_surface_callers,
         "total_alerts": len(missing_companions) + len(semantic_companions) + len(matched_memos) + len(review_signals),
         "model_calls": 0,
@@ -1232,11 +1234,11 @@ def build_review_checklist(
             ref_id="inv-stateful-contract",
         )
 
-    # 2d. Direct cross-module callees (capped at 1 summary item so downstream blocking/locking contracts are read!)
+    # 2d. Direct cross-module callees + 1-hop same-module callees & concrete interface implementations
     callees = readiness.get("cross_module_callees") or ()
     if callees:
         refs = ", ".join(
-            f"{c['target_symbol'].split('.')[-1]} ({c['target_path']}:{c['target_line']} in {c['target_module']})"
+            f"{_safe_label(c['target_symbol']).split('.')[-1]} ({_safe_label(c['target_path'])}:{c['target_line']} in {_safe_label(c['target_module'])})"
             for c in callees[:3]
         )
         add_item(
@@ -1244,8 +1246,38 @@ def build_review_checklist(
             f"Verify downstream cross-module callee contracts ({len(callees)} target(s))",
             (f"Changed files directly invoke cross-module callees: {refs}. Read the actual callee "
              f"implementation to verify blocking I/O, locking, cancellation, and thread-safety assumptions."),
-            target_paths=[c["target_path"] for c in callees[:4]],
+            target_paths=[_safe_label(c["target_path"]) for c in callees[:4]],
             ref_id="inv-cross-module-callee",
+        )
+    one_hop = readiness.get("one_hop_contracts") or {}
+    same_mod_callees = one_hop.get("same_module_callees") or ()
+    ref_impls = one_hop.get("referenced_interface_impls") or ()
+    if same_mod_callees or ref_impls:
+        parts = []
+        tpaths: List[str] = []
+        if same_mod_callees:
+            sm_desc = ", ".join(
+                f"{_safe_label(c['target_symbol']).split('.')[-1]} ({_safe_label(c['target_path'])}:{c['target_line']})"
+                for c in same_mod_callees[:2]
+            )
+            parts.append(f"same-module stateful/async callees: {sm_desc}")
+            tpaths.extend(_safe_label(c["target_path"]) for c in same_mod_callees[:2])
+        if ref_impls:
+            im_desc = ", ".join(
+                f"{_safe_label(im['short_name'])} ({im['impl_count']} impls e.g. {', '.join(_safe_label(s) for s in im['sample_impls'][:2])})"
+                for im in ref_impls[:2]
+            )
+            parts.append(f"concrete implementations behind referenced interfaces: {im_desc}")
+            for im in ref_impls[:2]:
+                tpaths.extend(_safe_label(s).split(":", 1)[0] for s in im.get("sample_impls", ())[:2])
+        add_item(
+            "ONE_HOP_CONTRACT", "HIGH",
+            f"Audit 1-hop same-module callees & concrete implementations ({len(same_mod_callees) + len(ref_impls)} target(s))",
+            ("Inspect 1-hop dependencies before wiring or plugging them into a new/restricted host — "
+             + "; ".join(parts)
+             + ". Verify flow completion/non-termination, link/network/image restrictions, and saved-state key isolation."),
+            target_paths=list(dict.fromkeys(tpaths))[:5],
+            ref_id="inv-one-hop-callee-and-impl-contracts",
         )
 
     # 2e. Shared-surface multi-caller isolation & conditional UI/gate degradation invariant (capped at 1)

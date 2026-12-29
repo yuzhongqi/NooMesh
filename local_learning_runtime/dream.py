@@ -444,6 +444,33 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
     if apply:
         from .investigation import sync_hook_investigation_time
         sync_hook_investigation_time(store, workspace=workspace)
+
+    # Incrementally refresh materialized 5-layer repo graph, norms, and module priors during dream-pass.
+    repo_graph_refresh: Dict[str, Any] = {"status": "NO_MATERIALIZED_GRAPH"}
+    from .repo_full_graph import has_materialized_graph, sync_repo
+    if has_materialized_graph(store, workspace):
+        priors_cnt = store.db.execute(
+            "SELECT count(*) FROM repo_module_priors WHERE workspace=?", (workspace,),
+        ).fetchone()[0]
+        if not apply:
+            repo_graph_refresh = {"status": "DRY_RUN_READY", "total_priors": priors_cnt}
+        elif not root.is_dir():
+            repo_graph_refresh = {"status": "SKIPPED_MISSING_WORKSPACE_ROOT", "total_priors": priors_cnt}
+        else:
+            try:
+                sync_res = sync_repo(store, workspace, max_seconds=30)
+                repo_graph_refresh = {
+                    "status": "SYNCED",
+                    "parsed_new": sync_res.get("parsed_new", 0),
+                    "reused": sync_res.get("reused", 0),
+                    "removed": sync_res.get("removed", 0),
+                    "norms": sync_res.get("norms", 0),
+                    "priors_synthesized": sync_res.get("priors_synthesized", 0),
+                    "total_priors": sync_res.get("total_priors", priors_cnt),
+                }
+            except (RuntimeErrorBase, OSError, ValueError) as exc:
+                repo_graph_refresh = {"status": "SYNC_ERROR", "reason": str(exc)[:160]}
+
     from .episodes import patterns
     groups = patterns(store, workspace)
     result: Dict[str, Any] = {
@@ -465,6 +492,7 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
         "recovery_candidates": signals,
         "compare_lessons": comparisons,
         "collector_runs": collector_runs,
+        "repo_graph_refresh": repo_graph_refresh,
         "model_calls": 0,
         "notice": "Deterministic offline consolidation only; runtime claims without symbol anchors "
                   "still require approved App revalidation.",
