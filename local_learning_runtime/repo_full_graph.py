@@ -6,6 +6,7 @@ Repository code is never imported or executed.
 
 import json
 import os
+import re
 import time
 from collections import Counter, defaultdict, deque
 from pathlib import Path
@@ -1231,6 +1232,302 @@ def find_cross_module_callees(store: Store, workspace: str, changed_files: Seque
             if len(results) >= limit:
                 return results
     return results
+
+
+def find_shared_surface_callers(store: Store, workspace: str, changed_files: Sequence[str], *,
+                                min_caller_files: int = 2, limit: int = 4) -> List[Dict[str, Any]]:
+    """Find symbols in changed files that act as shared surfaces invoked by multiple external source files."""
+    clean = [p.strip().strip("/").replace("\\", "/") for p in changed_files if isinstance(p, str) and p.strip()]
+    if not clean:
+        return []
+    mod_rows = store.db.execute(
+        "SELECT name, path FROM repo_modules WHERE workspace=?", (workspace,),
+    ).fetchall()
+    owner_of = _module_owner_fn([dict(r) for r in mod_rows]) if mod_rows else (lambda _p: None)
+    generic_names = frozenset((
+        "get", "set", "run", "call", "apply", "build", "create", "copy", "close", "dispose",
+        "start", "stop", "reset", "clear", "init", "equals", "hashcode", "tostring", "invoke",
+    ))
+
+    candidates: List[Tuple[int, int, Dict[str, Any]]] = []
+    seen_sym: Set[str] = set()
+    for start in range(0, len(clean), 200):
+        chunk = clean[start:start + 200]
+        ph = ",".join("?" for _ in chunk)
+        rows = store.db.execute(
+            f"""SELECT t.id, t.name, t.short_name, t.path, t.line,
+                       count(DISTINCT s.path) AS caller_files
+                FROM repo_graph_nodes t
+                JOIN repo_graph_edges e ON e.workspace=t.workspace AND e.target=t.id
+                JOIN repo_graph_nodes s ON s.workspace=e.workspace AND s.id=e.source
+                WHERE t.workspace=? AND t.kind='symbol' AND t.role='source'
+                  AND t.path IN ({ph})
+                  AND e.kind IN ('calls', 'implements')
+                  AND s.role='source' AND s.path != t.path
+                GROUP BY t.id
+                HAVING caller_files >= ?
+                ORDER BY caller_files DESC, t.path ASC, t.line ASC
+                LIMIT 32""",
+            (workspace, *chunk, max(1, min_caller_files)),
+        ).fetchall()
+        for r in rows:
+            if r["short_name"].lower() in generic_names or r["id"] in seen_sym:
+                continue
+            seen_sym.add(r["id"])
+            caller_rows = store.db.execute(
+                """SELECT DISTINCT s.path, e.lines
+                   FROM repo_graph_edges e
+                   JOIN repo_graph_nodes s ON s.workspace=e.workspace AND s.id=e.source
+                   WHERE e.workspace=? AND e.target=? AND e.kind IN ('calls', 'implements')
+                     AND s.role='source' AND s.path != ?
+                   ORDER BY s.path ASC LIMIT 12""",
+                (workspace, r["id"], r["path"]),
+            ).fetchall()
+            caller_mods = sorted({m for cr in caller_rows for m in (owner_of(cr["path"]),) if m})
+            sample_callers = [
+                f"{cr['path']}:{json.loads(cr['lines'])[0]}"
+                for cr in caller_rows[:4]
+            ]
+            entry = {
+                "symbol": r["name"],
+                "short_name": r["short_name"],
+                "path": r["path"],
+                "line": r["line"],
+                "caller_files_count": r["caller_files"],
+                "caller_modules": caller_mods[:6],
+                "sample_callers": sample_callers,
+            }
+            candidates.append((len(caller_mods), r["caller_files"], entry))
+    candidates.sort(key=lambda item: (-item[0], -item[1], item[2]["path"], item[2]["line"]))
+    return [entry for _, _, entry in candidates[:limit]]
+
+
+_SEMANTIC_PASCAL_RE = re.compile(r"\b([A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+)\b")
+_SEMANTIC_SNAKE_RE = re.compile(r"\b([A-Z][A-Z0-9]{2,}(?:_[A-Z0-9]+)+)\b")
+_SEMANTIC_QUOTED_RE = re.compile(r"""["']([A-Z][A-Za-z0-9_.-]{7,96})["']""")
+_SEMANTIC_GENERIC_TOKENS = frozenset((
+    "IllegalArgumentException", "IllegalStateException", "NullPointerException",
+    "UnsupportedOperationException", "IndexOutOfBoundsException", "RuntimeException",
+    "CancellationException", "CoroutineDispatcher", "CoroutineScope", "SupervisorJob",
+    "MutableStateFlow", "StateFlow", "MutableSharedFlow", "SharedFlow",
+    "ConcurrentHashMap", "LinkedHashMap", "LinkedHashSet", "ArrayDeque", "CopyOnWriteArrayList",
+    "ExperimentalCoroutinesApi", "UnconfinedTestDispatcher", "StandardTestDispatcher",
+    "SavedStateHandle", "ViewModelProvider", "ComponentActivity", "ApplicationContext",
+    "LaunchedEffect", "DisposableEffect", "SideEffect", "RememberSaveable", "LiveRegionMode",
+    "SemanticsProperties", "ContentDescription", "AnimatedVisibility", "LazyColumn",
+    "SharedPreferences", "DataStore", "OkHttpClient", "JsonObject", "JsonElement", "JsonPrimitive",
+    "NonCancellable", "CompletableDeferred", "DeprecationLevel", "SerializedName",
+    "StringBuilder", "AtomicBoolean", "AtomicInteger", "AtomicReference", "AtomicLong",
+))
+_GATE_SIGNAL_RE = re.compile(r"(?i)(?:FeatureGate|ChangeGate|KillSwitch|FeatureFlag|PlatFG|ExperimentFlag|\b[A-Z][A-Za-z0-9]+CG\b)")
+_TELEMETRY_SIGNAL_RE = re.compile(r"(?i)(?:Telemetry|Metrics|Analytics|AppBoot|Performance|Checkpoint|LandingView|DataBag|LogEvent)")
+_COMPANION_DOC_EXTS = frozenset((".md", ".kql", ".sql"))
+_COMPANION_MAX_FILES = 300
+_COMPANION_MAX_DIRS = 128
+_COMPANION_MAX_EXAMINED = 2000
+_COMPANION_MAX_BYTES = 1_048_576
+_COMPANION_MAX_DIFF_SCAN = 262_144
+_COMPANION_MAX_DIFF_CHARS = 32_000
+
+
+def find_semantic_doc_and_query_companions(
+    store: Store,
+    workspace: str,
+    changed_files: Sequence[str],
+    diff_text: str = "",
+    *,
+    limit: int = 4,
+) -> List[Dict[str, Any]]:
+    """Find docs (*.md) and analytics queries (*.kql/*.sql) referencing symbols/gates/telemetry touched in a diff."""
+    clean = [p.strip().strip("/").replace("\\", "/") for p in changed_files if isinstance(p, str) and p.strip()]
+    if not clean:
+        return []
+    ws_root = Path(store.workspace(workspace)["root"]).resolve()
+    if not ws_root.is_dir():
+        return []
+    git_root = _git_toplevel(ws_root)
+    boundary = git_root.resolve() if git_root and git_root.is_dir() else ws_root
+
+    def _is_test_path(p: str) -> bool:
+        low = p.lower()
+        return "/test/" in low or "/androidtest/" in low or low.endswith(("test.kt", "tests.kt", "test.java", "test.py"))
+
+    prod_files = [p for p in clean if not _is_test_path(p)] or clean
+    changed_norm = set(clean)
+
+    # 1. Extract high-salience identifiers from changed production stems and diff +/- lines
+    stems: Set[str] = set()
+    tokens: Set[str] = set()
+    for p in prod_files:
+        stem = Path(p).stem
+        if len(stem) >= 6 and stem not in _SEMANTIC_GENERIC_TOKENS and _SEMANTIC_PASCAL_RE.fullmatch(stem):
+            stems.add(stem)
+            tokens.add(stem)
+    diff_lines = []
+    collected_chars = 0
+    for raw in (diff_text or "")[:_COMPANION_MAX_DIFF_SCAN].splitlines():
+        if raw.startswith(("+++", "---", "@@", "diff --git")):
+            continue
+        if raw.startswith(("+", "-")):
+            line_body = raw[1:]
+            diff_lines.append(line_body)
+            collected_chars += len(line_body) + 1
+            if collected_chars >= _COMPANION_MAX_DIFF_CHARS:
+                break
+    diff_body = "\n".join(diff_lines)[:_COMPANION_MAX_DIFF_CHARS]
+    for rx in (_SEMANTIC_PASCAL_RE, _SEMANTIC_SNAKE_RE, _SEMANTIC_QUOTED_RE):
+        for m in rx.finditer(diff_body):
+            tok = m.group(1)
+            if len(tok) >= 8 and tok not in _SEMANTIC_GENERIC_TOKENS:
+                tokens.add(tok)
+                if "." in tok:
+                    tail = tok.rsplit(".", 1)[-1]
+                    if len(tail) >= 8 and tail not in _SEMANTIC_GENERIC_TOKENS:
+                        tokens.add(tail)
+
+    signal_corpus = " ".join(prod_files) + "\n" + diff_body
+    is_gate_change = bool(_GATE_SIGNAL_RE.search(signal_corpus))
+    is_telemetry_change = bool(_TELEMETRY_SIGNAL_RE.search(signal_corpus))
+    if not tokens and not is_gate_change:
+        return []
+
+    # 2. Gather bounded candidate doc/query paths (indexed norms + docs/ under ws_root, parent, & touched modules)
+    cand_paths: List[Path] = []
+    seen_real: Set[Path] = set()
+
+    def _add_candidate(path_obj: Path) -> None:
+        if len(cand_paths) >= _COMPANION_MAX_FILES:
+            return
+        try:
+            if path_obj.is_symlink():
+                return
+            resolved = path_obj.resolve()
+            resolved.relative_to(boundary)
+            if resolved in seen_real or not resolved.is_file():
+                return
+            if resolved.suffix.lower() not in _COMPANION_DOC_EXTS:
+                return
+            if resolved.stat().st_size > _COMPANION_MAX_BYTES:
+                return
+        except (OSError, ValueError):
+            return
+        seen_real.add(resolved)
+        cand_paths.append(resolved)
+
+    # Source A: already-indexed workspace norm docs (excluding generic instruction/copilot guides)
+    for row in store.db.execute("SELECT path FROM repo_norms WHERE workspace=? LIMIT 200", (workspace,)):
+        rel = row["path"]
+        low = rel.lower()
+        if ".github/" in low or low.endswith(("agents.md", "claude.md")):
+            continue
+        p = (ws_root / rel) if not rel.startswith("../") else (ws_root / rel)
+        _add_candidate(p)
+
+    # Source B: bounded walk of docs/ directories near workspace & touched modules (strictly symlink-safe)
+    doc_dirs: List[Path] = []
+    seen_doc_dirs: Set[Path] = set()
+
+    def _add_doc_dir(dir_obj: Path) -> None:
+        try:
+            if dir_obj.is_symlink() or not dir_obj.is_dir():
+                return
+            resolved = dir_obj.resolve()
+            resolved.relative_to(boundary)
+            if resolved not in seen_doc_dirs:
+                seen_doc_dirs.add(resolved)
+                doc_dirs.append(resolved)
+        except (OSError, ValueError):
+            return
+
+    for base in (ws_root, ws_root.parent):
+        _add_doc_dir(base / "docs")
+    for pf in prod_files[:10]:
+        parts = Path(pf).parts
+        if len(parts) >= 2:
+            for depth in (1, 2):
+                _add_doc_dir(ws_root / Path(*parts[:depth]) / "docs")
+
+    skip_dirs = {".git", "node_modules", "build", "target", ".gradle", "__pycache__"}
+    visited_dirs = 0
+    examined_entries = 0
+    for droot in doc_dirs:
+        if len(cand_paths) >= _COMPANION_MAX_FILES or visited_dirs >= _COMPANION_MAX_DIRS or examined_entries >= _COMPANION_MAX_EXAMINED:
+            break
+        for r, dirs, files in os.walk(droot, followlinks=False):
+            visited_dirs += 1
+            if visited_dirs > _COMPANION_MAX_DIRS or len(cand_paths) >= _COMPANION_MAX_FILES or examined_entries >= _COMPANION_MAX_EXAMINED:
+                dirs[:] = []
+                break
+            r_path = Path(r)
+            dirs[:] = sorted(
+                d for d in dirs
+                if d not in skip_dirs and not d.startswith(".") and not (r_path / d).is_symlink()
+            )
+            for fn in sorted(files[:_COMPANION_MAX_EXAMINED]):
+                examined_entries += 1
+                if len(cand_paths) >= _COMPANION_MAX_FILES or examined_entries >= _COMPANION_MAX_EXAMINED:
+                    break
+                if Path(fn).suffix.lower() in _COMPANION_DOC_EXTS:
+                    _add_candidate(r_path / fn)
+
+    # 3. Match candidate docs/queries against extracted tokens & gate/telemetry semantics
+    def _display_rel(resolved: Path) -> str:
+        try:
+            return resolved.relative_to(ws_root).as_posix()
+        except ValueError:
+            try:
+                return resolved.relative_to(boundary).as_posix()
+            except ValueError:
+                return resolved.name
+
+    def _already_changed(rel_path: str) -> bool:
+        if rel_path in changed_norm:
+            return True
+        return any(cf.endswith("/" + rel_path) or rel_path.endswith("/" + cf) for cf in changed_norm)
+
+    ranked: List[Tuple[int, Dict[str, Any]]] = []
+    top_tokens = sorted(tokens, key=lambda t: (-len(t), t))[:60]
+    for cand in cand_paths:
+        rel = _display_rel(cand)
+        if _already_changed(rel):
+            continue
+        name_low = cand.name.lower()
+        ext = cand.suffix.lower()
+        is_query = ext in (".kql", ".sql")
+        try:
+            content = cand.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        matched = [
+            t for t in top_tokens
+            if t in content and re.search(rf"(?<![A-Za-z0-9]){re.escape(t)}(?![A-Za-z0-9])", content)
+        ]
+        stem_hits = [t for t in matched if t in stems]
+        gate_doc_hit = is_gate_change and not is_query and ("gate" in name_low or "flag" in name_low)
+        if name_low in ("readme.md", "changelog.md", "license.md") and len(matched) < 2:
+            continue
+        if is_query:
+            if not matched or (not is_telemetry_change and len(matched) < 2):
+                continue
+        elif not matched and not gate_doc_hit:
+            continue
+        score = len(matched) * 3 + len(stem_hits) * 4 + (3 if is_query else 0) + (5 if gate_doc_hit else 0)
+        reason = (
+            f"references {', '.join(matched[:4])}"
+            if matched
+            else "workspace gate/flag documentation while diff modifies feature/change gates"
+        )
+        ranked.append((
+            score,
+            {
+                "path": rel,
+                "kind": "query" if is_query else "doc",
+                "matched_tokens": matched[:6],
+                "reason": reason,
+            },
+        ))
+    ranked.sort(key=lambda pair: (-pair[0], pair[1]["path"]))
+    return [item for _, item in ranked[:limit]]
 
 
 def query_symbol_sql(store: Store, workspace: str, subject: str) -> Optional[Dict[str, Any]]:

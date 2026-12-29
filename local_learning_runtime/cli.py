@@ -400,6 +400,7 @@ def parser() -> argparse.ArgumentParser:
     rev_ver = commands.add_parser("review-verify", help="Verify evidence-backed verdicts against a review checklist")
     rev_ver.add_argument("--checklist", required=True, type=Path)
     rev_ver.add_argument("--attestation", required=True, type=Path)
+    rev_ver.add_argument("--diff-file", type=Path, help="Optional current diff file to reject stale post-edit attestations")
     review = commands.add_parser("repo-feedback")
     review.add_argument("finding")
     review.add_argument("--workspace", required=True)
@@ -875,7 +876,11 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
         )
     if args.command == "review-verify":
         from .review_distill import verify_checklist_attestation
-        return verify_checklist_attestation(read_json(args.checklist), read_json(args.attestation))
+        current_diff = args.diff_file.read_text(encoding="utf-8", errors="replace") if args.diff_file else None
+        return verify_checklist_attestation(
+            read_json(args.checklist), read_json(args.attestation),
+            current_diff_text=current_diff,
+        )
     if args.command in ("repo-learn", "repo-graph", "repo-sync", "repo-norms", "repo-feedback"):
         provider = learning_capabilities.require_capability(store, args.workspace, "repository")
         if args.command == "repo-norms":

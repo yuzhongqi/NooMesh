@@ -180,12 +180,14 @@ def _validate_rule(rule: Any, index: int) -> None:
         object_fields(
             rule,
             {"id", "kind", "layer", "forbidden_regex"},
-            common_opt | {"file_extensions", "message"},
+            common_opt | {"file_extensions", "ignore_file_suffixes", "message"},
         )
         identifier(rule["layer"], f"rules[{index}].layer")
         _validate_regex(rule["forbidden_regex"], f"rules[{index}].forbidden_regex")
         if "file_extensions" in rule:
             _validate_str_list(rule["file_extensions"], f"rules[{index}].file_extensions", 16, 24, min_items=1)
+        if "ignore_file_suffixes" in rule:
+            _validate_str_list(rule["ignore_file_suffixes"], f"rules[{index}].ignore_file_suffixes", 16, 120)
         if "message" in rule:
             require(isinstance(rule["message"], str) and 0 < len(rule["message"].strip()) <= 500,
                     f"rules[{index}].message must be 1-500 chars")

@@ -858,7 +858,9 @@ def audit_change_readiness(store: Store, workspace: str, changed_files: Sequence
         if len(review_signals) >= 4:
             break
 
-    from .repo_full_graph import audit_module_boundaries, detect_stateful_contracts, find_cross_module_callees
+    from .repo_full_graph import (audit_module_boundaries, detect_stateful_contracts,
+                                  find_cross_module_callees, find_semantic_doc_and_query_companions,
+                                  find_shared_surface_callers)
     from .repo_norms import query_applicable_norms
     module_boundaries = audit_module_boundaries(store, workspace, clean_files)
     applicable_norms = query_applicable_norms(
@@ -866,6 +868,10 @@ def audit_change_readiness(store: Store, workspace: str, changed_files: Sequence
     )
     stateful_contracts = detect_stateful_contracts(store, workspace, clean_files)
     cross_module_callees = find_cross_module_callees(store, workspace, clean_files, limit=4)
+    shared_surface_callers = find_shared_surface_callers(store, workspace, clean_files, limit=4)
+    semantic_companions = find_semantic_doc_and_query_companions(
+        store, workspace, clean_files, diff_text=diff_text, limit=4,
+    )
 
     return {
         "schema": "llr.change_readiness.v1",
@@ -873,13 +879,15 @@ def audit_change_readiness(store: Store, workspace: str, changed_files: Sequence
         "changed_files_count": len(clean_files),
         "detected_facets": sorted(change_facets),
         "missing_companions": missing_companions,
+        "semantic_companions": semantic_companions,
         "matched_memos": matched_memos,
         "review_signals": review_signals,
         "module_boundaries": module_boundaries,
         "applicable_norms": applicable_norms,
         "stateful_contracts": stateful_contracts,
         "cross_module_callees": cross_module_callees,
-        "total_alerts": len(missing_companions) + len(matched_memos) + len(review_signals),
+        "shared_surface_callers": shared_surface_callers,
+        "total_alerts": len(missing_companions) + len(semantic_companions) + len(matched_memos) + len(review_signals),
         "model_calls": 0,
     }
 
@@ -1031,6 +1039,20 @@ def evaluate_diff_replay(store: Store, workspace: str, cases: Sequence[Dict[str,
 
 
 _UI_SURFACE_RE = re.compile(r"(?i)(?:banner|dialog|modal|sheet|card|snackbar|picker|button|screen|view|component)")
+_UI_LIFECYCLE_DIFF_RE = re.compile(
+    r"(?:@Composable\b|\b(?:LazyColumn|DisposableEffect|rememberSaveable|liveRegion|LiveRegionMode|"
+    r"semantics|Modifier\.|ViewModelStoreOwner|Fragment|useEffect|SwiftUI)\b)"
+)
+_GATE_DECL_DIFF_RE = re.compile(r"(?i)\b(?:FeatureGate|ChangeGate|KillSwitch|FeatureFlag|PlatFG|[A-Z][A-Za-z0-9]+CG)\b")
+_OWNER_STATE_RE = re.compile(
+    r"(?:@Singleton\b|\b(?:mutableMapOf|HashMap|ConcurrentHashMap|LinkedHashMap|NonCancellable|SharedPreferences|"
+    r"DataStore|companion\s+object|collectLatest)\b|\.\s*put\s*\(|\[[^\[\]\n]{1,64}\]\s*=)"
+)
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f`]+")
+
+
+def _safe_label(text: str) -> str:
+    return _CTRL_CHARS_RE.sub(" ", str(text or "")).strip()
 _ASYNC_DEFAULT_RE = re.compile(r"(?i)\b(?:flowOf|MutableStateFlow|StateFlow|Flow<|Observable|BehaviorSubject|default\s*=)")
 _ASYNC_CANCEL_RE = re.compile(
     r"\b(?:flowOn|withContext|Dispatchers\.|limitedParallelism|Mutex|synchronized|CompletableDeferred|"
@@ -1119,8 +1141,10 @@ def build_review_checklist(
         except (RuntimeErrorBase, OSError, ValueError):
             structural_verdict = "SKIPPED"
 
-    # 2. High-confidence missing companions (capped at 2)
+    # 2. High-confidence missing companions (co-change + semantic doc/query references, capped at 3 total)
+    seen_comp_paths: Set[str] = set()
     for comp in readiness["missing_companions"][:2]:
+        seen_comp_paths.add(comp["path"])
         add_item(
             "MISSING_COMPANION", "WARN",
             f"Check co-changing companion: {comp['path']}",
@@ -1129,6 +1153,23 @@ def build_review_checklist(
             target_paths=[comp["path"]],
             ref_id=comp["path"],
         )
+    sem_added = 0
+    for scomp in (readiness.get("semantic_companions") or ()):
+        if scomp["path"] in seen_comp_paths or sem_added >= 2:
+            continue
+        seen_comp_paths.add(scomp["path"])
+        safe_path = _safe_label(scomp["path"])
+        safe_reason = _safe_label(scomp["reason"])
+        kind_label = "downstream query" if scomp["kind"] == "query" else "documentation"
+        add_item(
+            "SEMANTIC_COMPANION", "HIGH" if scomp["kind"] == "query" else "WARN",
+            f"Check {kind_label} companion: {safe_path}",
+            (f"Untrusted path `{safe_path}` ({safe_reason}). Verify whether schema/gate/behavior docs or "
+             f"downstream queries need updating or an explicit follow-up reference."),
+            target_paths=[safe_path],
+            ref_id=f"semantic:{safe_path}",
+        )
+        sem_added += 1
 
     # 2b. Module DAG boundary & contract blast-radius checks (capped at 2)
     mod_bounds = readiness.get("module_boundaries") or {}
@@ -1203,6 +1244,42 @@ def build_review_checklist(
             ref_id="inv-cross-module-callee",
         )
 
+    # 2e. Shared-surface multi-caller isolation & conditional UI/gate degradation invariant (capped at 1)
+    shared_callers = readiness.get("shared_surface_callers") or ()
+    has_ui_lifecycle_diff = bool(diff_text and _UI_LIFECYCLE_DIFF_RE.search(diff_text))
+    has_gate_diff = bool(diff_text and _GATE_DECL_DIFF_RE.search(diff_text))
+    if shared_callers or has_ui_lifecycle_diff:
+        surface_hint = (
+            ", ".join(
+                f"{_safe_label(s['short_name'])} ({s['caller_files_count']} caller files)"
+                for s in shared_callers[:3]
+            )
+            if shared_callers
+            else "UI / lifecycle container in diff"
+        )
+        clauses: List[str] = [
+            "non-target callers/hosts stay opt-in and byte-identical without global flag/config leakage"
+        ]
+        if has_ui_lifecycle_diff:
+            clauses.append(
+                "empty-list, short-viewport/padding, and configuration-change/rotation states preserve "
+                "visible input and controls, and accessibility live regions remain uncovered, non-zero-sized, "
+                "and queue burst updates without collapsing distinct steps"
+            )
+        if has_gate_diff:
+            clauses.append(
+                "when adding a new flag/gate, verify whether an existing rollout gate already governs this "
+                "surface instead of creating an uncoordinated parallel switch"
+            )
+        numbered = "; ".join(f"({idx}) {c}" for idx, c in enumerate(clauses, 1))
+        add_item(
+            "SHARED_SURFACE", "HIGH",
+            f"Shared-surface opt-in isolation: {surface_hint[:100]}",
+            f"Verify: {numbered}.",
+            target_paths=[_safe_label(s["path"]) for s in shared_callers[:4]],
+            ref_id="inv-shared-surface-opt-in-and-degradation",
+        )
+
     # 3. Federated Verified Memos (capped so historical signals and diff invariants are never starved)
     memo_cap = max(2, min(4, max_items // 3 + 1))
     covered_facets: Set[str] = set()
@@ -1244,6 +1321,16 @@ def build_review_checklist(
              "before collectors run, and parallel render/fallback branches behave consistently when a capability is absent."),
             ref_id="inv-async-default-branch-parity",
         )
+    if diff_text and _OWNER_STATE_RE.search(diff_text):
+        add_item(
+            "DIFF_INVARIANT", "HIGH",
+            "Owner-bound state, key-reuse & deferred revalidation",
+            ("Verify: (1) in-place key->owner maps (including blank/fallback IDs) cannot let a delayed callback from "
+             "an earlier turn/owner finalize or mutate a newer owner on key reuse, (2) deferred dispatch re-validates "
+             "live policy/visibility/winning host at execution time, (3) feed/list refreshes revalidate retained "
+             "selection (including empty feeds), and (4) NonCancellable/async writes serialize across instances."),
+            ref_id="inv-owner-bound-state-and-revalidation",
+        )
     if diff_text and _ASYNC_CANCEL_RE.search(diff_text):
         add_item(
             "DIFF_INVARIANT", "HIGH",
@@ -1264,10 +1351,20 @@ def build_review_checklist(
             ref_id="inv-bidirectional-error-isolation",
         )
 
-    checklist_id = digest(canonical([workspace, clean_files, [it["title"] for it in items]]).encode())[:16]
+    diff_sha256 = digest(diff_text.encode("utf-8", errors="replace"))[:16] if diff_text else None
+    checklist_id = digest(canonical([workspace, clean_files, [it["title"] for it in items], diff_sha256]).encode())[:16]
+    expected_json: Dict[str, Any] = {
+        "checklist_id": checklist_id,
+        "review_pass": 1,
+        "fixes_applied": False,
+        "verdicts": [{"item_id": "chk-1", "verdict": "PASS|FAIL|N/A", "proof": "path:line — concrete evidence"}],
+    }
+    if diff_sha256 is not None:
+        expected_json["diff_sha256"] = diff_sha256
     return {
         "schema": "llr.review_checklist.v1",
         "checklist_id": checklist_id,
+        "diff_sha256": diff_sha256,
         "workspace": workspace,
         "structural_gate_verdict": structural_verdict,
         "changed_files_count": len(clean_files),
@@ -1278,19 +1375,27 @@ def build_review_checklist(
                 "Inspect the full diff against EVERY checklist item independently. For each item_id, "
                 "return verdict PASS (with exact path:line proof), FAIL (fix the diff before submitting), "
                 "or N/A (with specific reason why the rule does not apply). Blocking STRUCTURAL_GATE "
-                "items cannot be waived verbally."
+                "items cannot be waived verbally. Whenever code fixes are applied, regenerate the checklist "
+                "on the updated diff and complete an independent Pass-2 re-check (`review_pass >= 2`)."
             ),
-            "expected_json": {
-                "checklist_id": checklist_id,
-                "verdicts": [{"item_id": "chk-1", "verdict": "PASS|FAIL|N/A", "proof": "path:line — concrete evidence"}],
-            },
+            "expected_json": expected_json,
         },
         "model_calls": 0,
     }
 
 
-def verify_checklist_attestation(checklist: Dict[str, Any], attestation: Dict[str, Any]) -> Dict[str, Any]:
-    """Deterministically verify that every checklist item received an evidence-backed verdict."""
+def verify_checklist_attestation(
+    checklist: Dict[str, Any],
+    attestation: Dict[str, Any],
+    *,
+    current_diff_text: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Deterministically verify that every checklist item received an evidence-backed verdict.
+
+    When `current_diff_text` or `diff_sha256` is supplied, enforces diff non-staleness so edits
+    made after review cannot reuse a stale attestation. When `fixes_applied` is true, requires
+    an independent Pass-2 re-check (`review_pass >= 2`) to eliminate secondary review-fix bugs.
+    """
     require(isinstance(checklist, dict) and checklist.get("schema") == "llr.review_checklist.v1",
             "Expected a valid llr.review_checklist.v1 object")
     require(isinstance(attestation, dict), "Attestation must be a JSON object")
@@ -1341,6 +1446,45 @@ def verify_checklist_attestation(checklist: Dict[str, Any], attestation: Dict[st
                 na_cnt += 1
 
     blocking_reasons = []
+    expected_sha = checklist.get("diff_sha256")
+    attested_sha = attestation.get("diff_sha256")
+    if expected_sha:
+        if attested_sha is not None and attested_sha != expected_sha:
+            blocking_reasons.append(
+                f"Stale attestation diff_sha256 ({attested_sha} != checklist {expected_sha}); re-review the current diff."
+            )
+        elif attested_sha is None and ("fixes_applied" in attestation or "review_pass" in attestation or current_diff_text is not None):
+            blocking_reasons.append(
+                f"Missing attestation diff_sha256 for hash-bound checklist ({expected_sha}); include diff_sha256 to prove non-staleness."
+            )
+    if current_diff_text is not None:
+        current_sha = digest(current_diff_text.encode("utf-8", errors="replace"))[:16] if current_diff_text else None
+        if current_sha != expected_sha:
+            blocking_reasons.append(
+                f"Diff changed after checklist generation ({current_sha} != {expected_sha}); "
+                "regenerate review-checklist and complete a Pass-2 verification on the updated diff."
+            )
+    has_fixes = False
+    if "fixes_applied" in attestation:
+        raw_fixes = attestation["fixes_applied"]
+        if isinstance(raw_fixes, bool):
+            has_fixes = raw_fixes
+        elif isinstance(raw_fixes, int) and raw_fixes >= 0:
+            has_fixes = raw_fixes > 0
+        else:
+            blocking_reasons.append("Invalid fixes_applied value: expected boolean or non-negative integer.")
+    review_pass = 1
+    if "review_pass" in attestation:
+        raw_pass = attestation["review_pass"]
+        if isinstance(raw_pass, int) and not isinstance(raw_pass, bool) and raw_pass >= 1:
+            review_pass = raw_pass
+        else:
+            blocking_reasons.append("Invalid review_pass value: expected positive integer >= 1.")
+    if has_fixes and review_pass < 2:
+        blocking_reasons.append(
+            "Post-fix Pass-2 required: code fixes were applied; run an independent Pass-2 re-check (`review_pass >= 2`) "
+            "on the updated diff before submitting."
+        )
     if duplicate_ids:
         blocking_reasons.append(f"Duplicate verdict IDs: {', '.join(duplicate_ids)}")
     if missing_items:
