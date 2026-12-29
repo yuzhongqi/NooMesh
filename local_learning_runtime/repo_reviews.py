@@ -163,7 +163,14 @@ def normalize_ado_pr(
                     caused_edit = True
 
         cleaned_text = _clean_review_content(content) or content
-        comments_out.append({
+        reply_texts = [
+            _clean_review_content(str(c.get("content") or "").strip())
+            for c in t_comments[1:]
+            if isinstance(c, dict) and c.get("commentType", 1) not in (2, "system", "System")
+            and str(c.get("content") or "").strip()
+        ]
+        author_reply = " ".join(r for r in reply_texts if r)[:400]
+        entry = {
             "id": str(thread.get("id") or len(comments_out)),
             "author_kind": author_kind,
             "status": status,
@@ -172,7 +179,10 @@ def normalize_ado_pr(
             "text": cleaned_text,
             "caused_edit": caused_edit,
             "replies_count": max(0, len(t_comments) - 1),
-        })
+        }
+        if author_reply:
+            entry["author_reply"] = author_reply
+        comments_out.append(entry)
 
     return {
         "review_id": f"ado-pr-{pr_id}",

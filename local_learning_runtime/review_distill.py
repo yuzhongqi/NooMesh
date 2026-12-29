@@ -247,6 +247,10 @@ def ingest_review_batch(store: Store, workspace: str, batch: Dict[str, Any]) -> 
                 "facets": verdict["facets"],
                 "symbols": symbols,
             }
+            for opt_key, max_len in (("author_reply", 400), ("rejected_snippet", 900), ("chosen_snippet", 900)):
+                opt_val = comment.get(opt_key)
+                if isinstance(opt_val, str) and opt_val.strip():
+                    body[opt_key] = sanitize(opt_val.strip()[:max_len], key)[0]
             rows_to_store.append((
                 workspace, review_id, cid, completed_at, rel_path,
                 verdict["category"], verdict["evidence_strength"], canonical(body), stamp,
@@ -1292,7 +1296,7 @@ def build_review_checklist(
             ref_id=memo["id"],
         )
 
-    # 4. Path-anchored historical review signals (capped at 2)
+    # 4. Path-anchored historical review signals (capped at 2) & module In-Context DPO pairs (capped at 2)
     for sig in readiness["review_signals"][:2]:
         add_item(
             "HISTORICAL_REVIEW_SIGNAL", "MEDIUM",
@@ -1300,6 +1304,37 @@ def build_review_checklist(
             f"Prior confirmed fix ({sig['review_id']}): {sig['summary'][:240]} — confirm this change does not reintroduce it.",
             target_paths=[sig["path"]],
             ref_id=f"{sig['review_id']}:{sig['path']}",
+        )
+    from .repo_post_training import query_preference_pairs
+    dpo_pairs = query_preference_pairs(
+        store, workspace,
+        goal=" ".join(Path(p).stem for p in clean_files),
+        target_files=clean_files,
+        limit=2,
+    )
+    for pair in dpo_pairs:
+        if pair["score"] < 10.0 and not (pair.get("rejected_snippet") and pair.get("chosen_snippet")):
+            continue
+        safe_p = _safe_label(pair["path"])
+        safe_mod = _safe_label(pair["module_key"])[:64]
+        safe_pid = _safe_label(pair["pair_id"])[:64]
+        safe_rev = _safe_label(pair["source_review_id"])[:64]
+        safe_princ = _safe_label(pair["principle"])[:95]
+        safe_crit = _safe_label(pair["critique"])[:180]
+        trust_tag = _safe_label(pair.get("trust_status") or "observed_review")[:32]
+        contrast_hint = (
+            f" Historical rejected example: `{_safe_label(pair['rejected_snippet'])[:80]}`; "
+            f"chosen example: `{_safe_label(pair['chosen_snippet'])[:80]}`."
+            if pair.get("rejected_snippet") and pair.get("chosen_snippet")
+            else ""
+        )
+        add_item(
+            "DPO_PREFERENCE_PAIR", "HIGH" if pair.get("rejected_snippet") and pair.get("chosen_snippet") else "MEDIUM",
+            f"Repo style contrast ({safe_mod} | {trust_tag}): {safe_princ}",
+            f"Historical review data ({safe_pid}, {safe_rev}): {safe_crit}{contrast_hint} "
+            f"Verify against current local source.",
+            target_paths=[safe_p] if safe_p else (),
+            ref_id=safe_pid,
         )
 
     # 5. Conditional universal diff-invariant checks (strictly triggered by objective signals)

@@ -383,6 +383,27 @@ def parser() -> argparse.ArgumentParser:
     rnorms.add_argument("--path", nargs="*", default=[], help="Workspace-relative file or directory paths")
     rnorms.add_argument("--goal", default="")
     rnorms.add_argument("--limit", type=int, default=8)
+    rprior = commands.add_parser("repo-prior", help="Non-parametric repo post-training: Module Priors & DPO Preference Pairs")
+    rprior_sub = rprior.add_subparsers(dest="prior_action", required=True)
+    rp_sync = rprior_sub.add_parser("sync", help="Incrementally synthesize module architectural priors")
+    rp_sync.add_argument("--workspace", required=True)
+    rp_sync.add_argument("--module")
+    rp_sync.add_argument("--backfill-reviews", action="store_true")
+    rp_sync.add_argument("--force", action="store_true")
+    rp_show = rprior_sub.add_parser("show", help="Inspect one module's synthesized architectural prior card")
+    rp_show.add_argument("--workspace", required=True)
+    rp_show.add_argument("--module", required=True)
+    rp_ing = rprior_sub.add_parser("ingest-pairs", help="Ingest llr.preference_pair_batch.v1 DPO contrast pairs")
+    rp_ing.add_argument("--workspace", required=True)
+    rp_ing.add_argument("--file", required=True, type=Path)
+    rp_ing.add_argument("--approve", action="store_true", help="Mark explicitly human-approved preference pairs")
+    rp_brief = rprior_sub.add_parser("brief", help="Build pre-coding Module Prior + In-Context DPO design brief")
+    rp_brief.add_argument("--workspace", required=True)
+    rp_brief.add_argument("--goal", default="")
+    rp_brief.add_argument("--module")
+    rp_brief.add_argument("--files", nargs="*", default=[])
+    rp_brief.add_argument("--max-pairs", type=int, default=4)
+    rp_brief.add_argument("--max-modules", type=int, default=2)
     rev_in = commands.add_parser("review-ingest", help="Ingest local completed review batch into companions & actionable feedback")
     rev_in.add_argument("--workspace", required=True)
     rev_in.add_argument("--file", required=True, type=Path)
@@ -918,6 +939,22 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
             read_json(args.checklist), read_json(args.attestation),
             current_diff_text=current_diff,
         )
+    if args.command == "repo-prior":
+        from .repo_post_training import (build_pre_coding_brief, ingest_preference_pairs,
+                                         show_module_prior, synthesize_module_priors)
+        if args.prior_action == "sync":
+            return synthesize_module_priors(
+                store, args.workspace, module=args.module,
+                backfill_reviews=args.backfill_reviews, force=args.force,
+            )
+        if args.prior_action == "show":
+            return show_module_prior(store, args.workspace, args.module)
+        if args.prior_action == "ingest-pairs":
+            return ingest_preference_pairs(store, args.workspace, read_json(args.file), approve=args.approve)
+        return build_pre_coding_brief(
+            store, args.workspace, goal=args.goal, module=args.module,
+            target_files=args.files, max_pairs=args.max_pairs, max_modules=args.max_modules,
+        )
     if args.command in ("repo-learn", "repo-graph", "repo-sync", "repo-norms", "repo-feedback"):
         provider = learning_capabilities.require_capability(store, args.workspace, "repository")
         if args.command == "repo-norms":
@@ -1329,7 +1366,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif args.command in growth.COMMANDS or args.command in ("workspace-candidates", "teams-network",
                               "menubar-snapshot", "menubar-hits", "menubar-list", "menubar-item", "menubar-status",
                               "learning-digest", "memo-feedback", "lesson-draft", "learning-home",
-                              "repo-graph", "repo-sync", "repo-norms", "repo-feedback",
+                              "repo-graph", "repo-sync", "repo-norms", "repo-prior", "repo-feedback",
                               "review-ingest", "review-distill", "review-eval", "review-audit", "review-promote",
                               "review-checklist", "review-verify",
                               "learning-open", "learning-explore", "learning-generate", "learning-model", "learning-save",
