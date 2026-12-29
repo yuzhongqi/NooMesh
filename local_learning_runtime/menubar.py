@@ -499,6 +499,16 @@ def _recalled_session_knowledge(store: Store, session: str, workspace: str,
     return list(items.values())
 
 
+def _feishu_snapshot(store: Store) -> Dict[str, Any]:
+    from .feishu import feishu_status
+
+    # The dashboard refreshes even when hidden. Keep credentials and one-time codes out of its payload.
+    status = feishu_status(store)
+    fields = ("configured", "enabled", "paired", "sdk_available", "status", "app_id",
+              "paired_user", "session_id", "last_error")
+    return {key: status[key] for key in fields if key in status}
+
+
 def menubar_snapshot(store: Store) -> Dict[str, Any]:
     clock = datetime.now(timezone.utc)
     day_ago = (clock - timedelta(hours=24)).isoformat()
@@ -941,6 +951,7 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
             "last_dream_at": last_dream_at,
             "last_dream_ago": relative_time_zh(last_dream_at, clock) if last_dream_at else "尚无记录",
             "authorized_workspaces": authorized_list,
+            "feishu": _feishu_snapshot(store),
             "teams_away_only": bool(relay_configured and relay_cfg.get("away_only")),
             "teams_inbox": inbox_enabled,
             "teams_relay": relay_enabled,

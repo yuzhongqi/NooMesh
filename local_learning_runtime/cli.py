@@ -192,6 +192,20 @@ def parser() -> argparse.ArgumentParser:
     inbox_cfg.add_argument("--approve", action="store_true")
     commands.add_parser("inbox-status")
     commands.add_parser("inbox-poll")
+    feishu_cfg = commands.add_parser("feishu-config")
+    feishu_cfg.add_argument("--app-id")
+    feishu_cfg.add_argument("--secret-stdin", action="store_true")
+    enabled = feishu_cfg.add_mutually_exclusive_group()
+    enabled.add_argument("--enable", dest="enabled", action="store_true", default=None)
+    enabled.add_argument("--disable", dest="enabled", action="store_false")
+    feishu_cfg.add_argument("--approve", action="store_true")
+    for action in ("feishu-pair", "feishu-unpair"):
+        commands.add_parser(action).add_argument("--approve", action="store_true")
+    commands.add_parser("feishu-status")
+    commands.add_parser("feishu-start-if-enabled")
+    feishu_reply = commands.add_parser("feishu-reply")
+    feishu_reply.add_argument("--session", required=True)
+    feishu_reply.add_argument("--message-id", required=True)
     teams_net = commands.add_parser("teams-network")
     teams_net.add_argument("--allow-private-ip", dest="allow_private_network",
                            action="store_true", default=None)
@@ -207,6 +221,7 @@ def parser() -> argparse.ArgumentParser:
     inbox_hb.add_argument("--title", default="")
     inbox_hb.add_argument("--state", default="idle")
     inbox_hb.add_argument("--heartbeat-only", action="store_true")
+    inbox_hb.add_argument("--feishu-capable", action="store_true")
     inbox_hb.add_argument("--unregister", action="store_true")
     preference = commands.add_parser("preference")
     preference.add_argument("id")
@@ -765,6 +780,23 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
         return inbox_status(store)
     if args.command == "inbox-poll":
         return poll_proactive_inbox(store)
+    if args.command == "feishu-config":
+        from .feishu import configure_feishu
+        return configure_feishu(store, args.approve, args.app_id, getattr(args, "secret", None), args.enabled)
+    if args.command == "feishu-pair":
+        from .feishu import pair_feishu
+        return pair_feishu(store, args.approve)
+    if args.command == "feishu-unpair":
+        from .feishu import unpair_feishu
+        return unpair_feishu(store, args.approve)
+    if args.command == "feishu-status":
+        from .feishu import feishu_status
+        return feishu_status(store)
+    if args.command == "feishu-reply":
+        from .feishu_sessions import reply
+        body = getattr(args, "reply_payload", None)
+        require(isinstance(body, dict) and isinstance(body.get("text"), str), "Expected Feishu reply text")
+        return reply(store, args.session, args.message_id, body["text"])
     if args.command == "teams-network":
         return configure_teams_network(store, args.allow_private_network, args.approve)
     if args.command == "inbox-claim":
@@ -775,6 +807,11 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
                 store.db.execute("DELETE FROM live_sessions WHERE session=?", (args.session,))
             return {"session": args.session, "unregistered": True}
         register_live_session(store, args.session, args.client, args.cwd, args.title, args.state)
+        if args.feishu_capable:
+            from .feishu_sessions import heartbeat
+            claimed = heartbeat(store, args.session, args.state == "idle" and not args.heartbeat_only)
+            if claimed:
+                return claimed
         if args.heartbeat_only:
             return {"status": "HEARTBEAT_OK"}
         return claim_proactive_message(store, args.session)
@@ -1196,6 +1233,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             output = ensure_host(args.home)
         elif args.command == "host-stop":
             output = stop_host(args.home)
+        elif args.command == "feishu-start-if-enabled":
+            from .feishu import read_config
+            output = (ensure_host(args.home) if read_config(args.home.expanduser()).get("enabled")
+                      else {"status": "disabled"})
         elif args.command == "mcp":
             from .mcp import serve_bridge
             serve_bridge(args.home)
@@ -1323,6 +1364,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 raw_url = sys.stdin.buffer.read(8001)
                 require(len(raw_url) <= 8000, "Reader URL input too large")
                 payload["reader_stdin"] = raw_url.decode("utf-8").strip()
+            elif args.command == "feishu-config" and args.secret_stdin:
+                raw_secret = sys.stdin.buffer.read(515)
+                require(len(raw_secret) <= 514 and raw_secret.isascii(), "Invalid Feishu App Secret")
+                payload["feishu_secret"] = raw_secret.decode("ascii").strip()
+            elif args.command == "feishu-reply":
+                raw_body = sys.stdin.buffer.read(64_001)
+                require(len(raw_body) <= 64_000, "Feishu reply too large")
+                payload["feishu_reply"] = json.loads(raw_body)
             elif args.command == "relay-send":
                 raw_body = sys.stdin.buffer.read(64_001)
                 require(len(raw_body) <= 64_000, "Relay input too large")

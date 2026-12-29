@@ -7,6 +7,31 @@ import UniformTypeIdentifiers
 
 // MARK: - Snapshot Models
 
+struct FeishuStatus: Decodable, Equatable {
+    let configured, enabled, paired, sdk_available: Bool
+    let status: String
+    let app_id, paired_user, session_id, last_error: String?
+
+    var connected: Bool { enabled && status == "connected" }
+    var label: String {
+        if status == "error" { return configured ? "连接异常" : "配置异常" }
+        if !configured { return "未配置" }
+        if !enabled { return "已暂停" }
+        if !connected { return "连接中" }
+        return paired ? "已连接" : "待配对"
+    }
+    var dotColor: Color {
+        if status == "error" { return .orange }
+        if !enabled { return GlassPalette.standbyDot }
+        return connected && paired ? GlassPalette.onlineDot : .orange
+    }
+}
+
+private struct FeishuPairing: Decodable {
+    let code: String
+    let expires_at: TimeInterval
+}
+
 struct HostStatusSnapshot: Decodable, Equatable {
     let online: Bool
     let pid: Int?
@@ -15,6 +40,7 @@ struct HostStatusSnapshot: Decodable, Equatable {
     let last_dream_at: String?
     let last_dream_ago: String?
     let authorized_workspaces: [String]?
+    let feishu: FeishuStatus?
     let teams_away_only: Bool
     let teams_inbox: Bool
     let teams_relay: Bool?
@@ -442,7 +468,7 @@ struct KnowledgeCatalog: Decodable {
 }
 
 enum DashboardList: Equatable {
-    case overview, hits, time, teams, dream, workspaces, learning, catalog(KnowledgeCategory)
+    case overview, hits, time, teams, feishu, dream, workspaces, learning, catalog(KnowledgeCategory)
 
     var backTitle: String {
         switch self {
@@ -451,6 +477,7 @@ enum DashboardList: Equatable {
         case .hits: return "返回 24h 明细"
         case .time: return "返回时间明细"
         case .teams: return "返回 Teams 接力"
+        case .feishu: return "返回飞书接力"
         case .dream: return "返回空闲自动整理"
         case .workspaces: return "返回工作区列表"
         case .catalog(let kind): return "返回\(kind.title)"
@@ -796,6 +823,8 @@ final class DashboardViewModel: ObservableObject {
     @Published var isLoadingHits: Bool = false
     @Published var hitsError: String? = nil
     @Published var panelHeight: CGFloat = DashboardPanelMetrics.preferredHeight
+    // Retain the public ID across panel dismissals while fetching the secret in the browser.
+    var feishuAppIDDraft: String?
 
     let cli: RuntimeCLI
     var onStatusBarChange: ((MenuBarSnapshot?) -> Void)?
@@ -817,6 +846,11 @@ final class DashboardViewModel: ObservableObject {
     }
 
     func startPolling() {
+        // A login launch may precede the first IDE request. Keep periodic HUD reads passive.
+        let localCLI = cli
+        DispatchQueue.global(qos: .utility).async {
+            _ = localCLI.executeJSON(["feishu-start-if-enabled"])
+        }
         refreshNow(allowReorder: true)
         scheduleTimer(interval: 8.0)
     }
@@ -4285,6 +4319,263 @@ struct KnowledgeCatalogView: View {
     }
 }
 
+private struct FeishuRelayView: View {
+    @ObservedObject var vm: DashboardViewModel
+    let status: FeishuStatus
+    @State private var appID = ""
+    @State private var secret = ""
+    @State private var editing = false
+    @State private var pairing: FeishuPairing?
+    @State private var confirmUnpair = false
+    @State private var failure: String?
+
+    private var trimmedID: String { appID.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var validID: Bool { trimmedID.range(of: "^cli_[A-Za-z0-9_-]{1,120}$", options: .regularExpression) != nil }
+    private var appIDInput: Binding<String> {
+        Binding(get: { appID }, set: { value in
+            appID = value
+            vm.feishuAppIDDraft = validID && trimmedID != status.app_id ? trimmedID : nil
+        })
+    }
+    private var canReuseSecret: Bool { status.configured && trimmedID == status.app_id }
+    private var cleanSecret: String { secret.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var validSecret: Bool {
+        cleanSecret.isEmpty ? canReuseSecret : cleanSecret.utf8.count <= 512 && cleanSecret.utf8.allSatisfy { (33...126).contains($0) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                LiquidCapsuleButton(title: "返回概览", systemImage: "chevron.left", disabled: false) {
+                    vm.showList(.overview)
+                }
+                Spacer()
+                Text("飞书远程接力").font(.headline)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    connection
+                    if !status.sdk_available { installSDK }
+                    if status.configured && !editing {
+                        account
+                        usage
+                    } else {
+                        credentials.disabled(vm.isBusyAction)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+        .onAppear {
+            appID = vm.feishuAppIDDraft ?? status.app_id ?? ""
+            editing = vm.feishuAppIDDraft != nil
+        }
+        .onDisappear { secret = ""; pairing = nil }
+        .onChange(of: status.paired) { _ in pairing = nil; confirmUnpair = false }
+        .onChange(of: status.app_id) { _ in pairing = nil; confirmUnpair = false }
+    }
+
+    private var connection: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Circle().fill(status.dotColor).frame(width: 7, height: 7)
+                Text(status.label).font(.system(size: 13, weight: .semibold))
+                if let id = status.app_id, !id.isEmpty {
+                    Text(id).font(.system(size: 10, design: .monospaced)).lineLimit(1).truncationMode(.middle)
+                }
+                Spacer()
+                if vm.isBusyAction { ProgressView().controlSize(.small) }
+                if status.configured && !editing {
+                    Button("修改凭据") {
+                        appID = status.app_id ?? ""
+                        editing = true
+                        confirmUnpair = false
+                        failure = nil
+                    }.disabled(vm.isBusyAction)
+                    Button(status.enabled ? "暂停" : "恢复连接") {
+                        run(["feishu-config", status.enabled ? "--disable" : "--enable"])
+                    }.disabled(vm.isBusyAction || (!status.enabled && !status.sdk_available))
+                }
+            }
+            Text("配对后，直接私聊飞书机器人即可使用这台 Mac 上的专属 Codex 会话。后续消息会沿用对话上下文。请保持 Mac 唤醒并联网。")
+            if let error = failure ?? status.last_error, !error.isEmpty {
+                Text(error).foregroundColor(.red)
+            }
+        }
+        .controlSize(.small)
+        .font(.system(size: 11))
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(12)
+        .liquidDroplet(cornerRadius: 16, emphasized: status.connected, interactiveHover: false)
+    }
+
+    private func section(_ title: String, @ViewBuilder content: () -> some View) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.system(size: 12, weight: .semibold)).foregroundColor(GlassPalette.primaryLabel)
+            content()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .font(.system(size: 11))
+        .foregroundColor(GlassPalette.secondaryLabel)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(12)
+        .liquidDroplet(cornerRadius: 16, interactiveHover: false)
+    }
+
+    private var installSDK: some View {
+        section("先安装飞书 SDK") {
+            Text("在终端运行安装命令，完成后回到这里连接机器人。")
+            LiquidCapsuleButton(title: "复制安装命令", systemImage: "terminal", disabled: false) {
+                let python = vm.cli.pythonBin.replacingOccurrences(of: "'", with: "'\\''")
+                vm.copyText("'\(python)' -m pip install 'lark-oapi>=1.10,<2'", toast: "已复制飞书 SDK 安装命令")
+            }
+        }
+    }
+
+    private var feishuConsole: some View {
+        Link("打开飞书开放平台 ↗", destination: URL(string: "https://open.feishu.cn/app")!)
+            .foregroundColor(.accentColor)
+    }
+
+    private var credentials: some View {
+        section("1   连接飞书机器人") {
+            feishuConsole
+            Text("创建企业自建应用并添加机器人。为应用申请以下两项权限，在「凭证与基础信息」中复制应用凭据。")
+            Text("im:message.p2p_msg:readonly\nim:message:send_as_bot")
+                .font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+            HStack {
+                TextField("App ID · cli_…", text: appIDInput)
+                pasteButton(appIDInput, label: "粘贴 App ID")
+            }
+            HStack {
+                SecureField(canReuseSecret ? "App Secret · 留空保留原密钥" : "App Secret", text: $secret)
+                pasteButton($secret, label: "粘贴 App Secret")
+            }
+            if !trimmedID.isEmpty && !validID {
+                Text("App ID 应以 cli_ 开头，请检查是否复制了正确的字段。")
+                    .foregroundColor(.red)
+            } else if !cleanSecret.isEmpty && !validSecret {
+                Text("App Secret 格式有误，请重新复制应用密钥。")
+                    .foregroundColor(.red)
+            } else if status.paired && (!canReuseSecret || !cleanSecret.isEmpty) {
+                Text("更换应用或密钥后，需要重新配对飞书账号。")
+            } else {
+                Text("请先粘贴 App ID，再复制密钥。关闭面板会清空密钥输入框。")
+            }
+            HStack {
+                LiquidCapsuleButton(title: "保存并连接", systemImage: "link",
+                    disabled: !status.sdk_available || !validID || !validSecret) {
+                    let input = cleanSecret.isEmpty ? nil : cleanSecret
+                    secret = ""
+                    run(["feishu-config", "--app-id", trimmedID, "--enable"], secret: input)
+                }
+                if status.configured {
+                    Button("取消") {
+                        secret = ""
+                        vm.feishuAppIDDraft = nil
+                        editing = false
+                        failure = nil
+                    }
+                }
+            }
+        }
+    }
+
+    private func pasteButton(_ field: Binding<String>, label: String) -> some View {
+        Button {
+            if let text = NSPasteboard.general.string(forType: .string) { field.wrappedValue = text }
+        } label: {
+            Image(systemName: "doc.on.clipboard")
+        }
+        .accessibilityLabel(label).help(label)
+    }
+
+    private var account: some View {
+        section(status.paired ? "已配对的飞书账号" : "2   发布应用并配对手机") {
+            if status.paired {
+                if let user = status.paired_user, !user.isEmpty { Text(user).monospaced() }
+                if confirmUnpair {
+                    Text("解除后，该账号将无法继续控制这台 Mac。")
+                    HStack {
+                        Button("确认解除配对", role: .destructive) { run(["feishu-unpair"]) }
+                        Button("取消") { confirmUnpair = false }
+                    }.disabled(vm.isBusyAction)
+                } else {
+                    LiquidCapsuleButton(title: "解除配对", systemImage: "minus.circle", disabled: vm.isBusyAction) {
+                        confirmUnpair = true
+                    }
+                }
+            } else {
+                feishuConsole
+                Text("连接成功后，在飞书「事件与回调」中选择使用长连接接收事件，添加 im.message.receive_v1，再发布应用。")
+                    .textSelection(.enabled)
+                Text("生成配对码后，用自己的飞书账号私聊机器人，直接发送这 8 位数字即可。配对后该账号可操作本机会话，请勿转发配对码。")
+                if let ticket = pairing {
+                    TimelineView(.periodic(from: Date(), by: 1)) { context in
+                        let left = Int(ticket.expires_at - context.date.timeIntervalSince1970)
+                        if left > 0 {
+                            HStack {
+                                Text(ticket.code).font(.system(size: 17, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(GlassPalette.primaryLabel).privacySensitive()
+                                Spacer()
+                                Text(String(format: "%02d:%02d 后过期", left / 60, left % 60)).monospacedDigit()
+                            }
+                        } else {
+                            Text("配对码已过期，请重新生成。")
+                        }
+                    }
+                }
+                LiquidCapsuleButton(title: pairing == nil ? "生成配对码" : "重新生成配对码", systemImage: "key",
+                                    disabled: vm.isBusyAction || !status.connected) {
+                    run(["feishu-pair"])
+                }
+            }
+        }
+    }
+
+    private var usage: some View {
+        section(status.paired ? "在飞书中聊天" : "3   在飞书中聊天") {
+            if status.paired, let sid = status.session_id, !sid.isEmpty {
+                let live = vm.snapshot?.live_sessions.first { $0.session == sid }
+                Text("当前会话 · #\(sid.prefix(13)) \(live?.title ?? "")")
+                    .foregroundColor(GlassPalette.primaryLabel).lineLimit(2)
+            } else if status.paired {
+                Text("当前会话 · 本机专属 Codex").foregroundColor(GlassPalette.primaryLabel)
+            }
+            Text("直接发文字即可继续聊天。想接着处理已有项目时，发送 /sessions 查看 Codex 和 VS Code Copilot 会话，再用 /use 加空格和会话编号切换。")
+            Text("例如   /use #45e0c88c-837a").font(.system(size: 11, design: .monospaced))
+            Text("发送 /codex 回到专属 Codex 会话，发送 /status 查看当前会话。只发一条给其他会话时，在消息前加 #会话编号 和空格。")
+            Text("如需使用 VS Code，首次更新后请完全退出并重新打开 VS Code，保持 Copilot 会话开启。")
+        }
+    }
+
+    private func run(_ command: [String], secret: String? = nil) {
+        guard !vm.isBusyAction else { return }
+        vm.isBusyAction = true
+        pairing = nil
+        failure = nil
+        let cli = vm.cli
+        let args = command + (secret == nil ? [] : ["--secret-stdin"]) + ["--approve"]
+        Task {
+            let data = await Task.detached(priority: .userInitiated) {
+                cli.executeJSON(args, input: secret)
+            }.value ?? Data()
+            vm.isBusyAction = false
+            if command.first == "feishu-pair" {
+                pairing = try? JSONDecoder().decode(FeishuPairing.self, from: data)
+                if pairing == nil { failure = "未能生成配对码，请确认机器人已连接且尚未配对。" }
+            } else if (try? JSONDecoder().decode(FeishuStatus.self, from: data)) != nil {
+                vm.feishuAppIDDraft = nil
+                editing = false
+                confirmUnpair = false
+            } else {
+                failure = "操作失败，请检查飞书应用凭据与本机服务状态后重试。"
+            }
+            vm.refreshNow(allowReorder: false)
+        }
+    }
+}
+
 struct TeamsRelayGuideView: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var vm: DashboardViewModel
@@ -5135,6 +5426,11 @@ struct DashboardPopoverView: View {
         case .teams:
             TeamsRelayGuideView(vm: vm)
                 .transition(.move(edge: .trailing).combined(with: .opacity))
+        case .feishu:
+            if let status = vm.snapshot?.host.feishu {
+                FeishuRelayView(vm: vm, status: status)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
         case .dream:
             AutoDreamGuideView(vm: vm)
                 .transition(.move(edge: .trailing).combined(with: .opacity))
@@ -5259,6 +5555,8 @@ struct DashboardPopoverView: View {
                         if let ws = vm.snapshot?.primary_workspace {
                             Text(ws)
                                 .font(.system(size: 10, weight: .medium))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                                 .foregroundColor(GlassPalette.secondaryLabel)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2)
@@ -5279,6 +5577,13 @@ struct DashboardPopoverView: View {
                 }
 
                 Spacer()
+                if let feishu = vm.snapshot?.host.feishu {
+                    ServiceStatusItem(
+                        symbol: "paperplane.fill", dotColor: feishu.dotColor,
+                        label: "飞书 · \(feishu.label)", action: { vm.showList(.feishu) }
+                    )
+                    .help("配对飞书机器人，直接与本机 Codex 聊天或切换到已有项目会话")
+                }
             }
 
             if let host = vm.snapshot?.host {

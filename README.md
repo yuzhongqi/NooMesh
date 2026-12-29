@@ -107,6 +107,8 @@ Local teaching prompts work immediately. Ask your [current agent](docs/what-we-l
     each doctrine item also has a four-cell Token Ledger.
 - **Investigation Time Gas Gauge (Hook-Automatic + Manual Precision)**: Renders a twin 240° radial **Time Gas Gauge** side-by-side with the Token Gas Gauge (cumulative net saved time, 24-hour delta, baseline duration without doctrine, speedup multiple, and next time milestone target); click it to inspect per-session comparisons.
   Lifecycle hooks (`userPromptSubmitted` -> `postToolUse` -> `agentStop` / `localSolved`) automatically settle completed turns that genuinely apply recalled knowledge, stripping idle gaps and stopping the diagnosis clock at the first execution/edit step (`hook:` proof), paired against either the original interactive discovery session's measured active span (`auto:session`, `timed`) or a conservative source-anchor baseline (`auto:anchors`, `estimated`). Manual `llr time-start` / `time-record` stopwatches remain available for explicit overrides; slower outcomes remain negative and uncompleted/incidental lookups are never fabricated.
+- **[Feishu mobile chat on macOS · 飞书远程接力](docs/feishu.md)**
+  - Pair the bot and send a message to chat directly with Codex on your Mac. Use `/sessions` and `/use <id>` to switch to an existing Codex or VS Code Copilot session. Send `/codex` to return to the dedicated chat. The optional Feishu SDK opens an outbound WebSocket connection.
 - **Single-Session Command & Mobile Relay (`Teams Workflows` + Multi-Machine)**
   - **Presence-Aware Continuation (`--away-only`)**: Queries macOS `IOConsoleUsers` / `HIDIdleTime` or Windows Win32 `GetLastInputInfo` / `OpenInputDesktop` so local turns stay silent while you are actively typing at your computer, and seamlessly switch to Microsoft Teams Adaptive Cards (`PostCardAndWaitForResponse` with Entra ID `az` Bearer auth) when your screen locks or goes idle.
   - **Mid-Turn Mobile Decisions**: Send radio-button + free-text Adaptive Cards mid-turn from VS Code (`ask_teams_choice`) or any MCP client (`local_learning_ask_choice`) and resume execution immediately upon mobile reply.
@@ -527,6 +529,12 @@ llr menubar-item --kind memo --workspace <workspace> --subject <id>
 llr menubar-open-portal --workspace <workspace>
 llr menubar-stop
 llr session-title --session <session_id> --title "<Phenomenon>: <Root cause / task summary>"
+
+# Optional Feishu private chat. See docs/feishu.md for setup and pairing.
+llr feishu-status
+llr feishu-pair --approve
+llr feishu-unpair --approve
+llr feishu-config --disable --approve
 
 # Optional Microsoft Teams mobile relay & proactive router
 pbpaste | llr relay-config --webhook-stdin --env-id "<ENV_ID>" --flow-id "<FLOW_ID>" \
