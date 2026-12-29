@@ -721,8 +721,24 @@ def query_preference_pairs(
     raw_pairs = []
     seen_ids: Set[str] = set()
     for ws in ws_scope:
+        # Pull target-module pairs first so large post-trained corpora (>300 pairs) never truncate exact module hits.
+        if target_mods:
+            for tm in sorted(target_mods):
+                if not tm:
+                    continue
+                for r in store.db.execute(
+                    "SELECT workspace, body FROM repo_preference_pairs "
+                    "WHERE workspace=? AND module_key=? ORDER BY completed_at DESC LIMIT 200",
+                    (ws, tm),
+                ):
+                    item = json.loads(r["body"])
+                    pid = item["pair_id"]
+                    if pid not in seen_ids:
+                        seen_ids.add(pid)
+                        item["_workspace"] = r["workspace"]
+                        raw_pairs.append(item)
         for r in store.db.execute(
-            "SELECT workspace, body FROM repo_preference_pairs WHERE workspace=? ORDER BY completed_at DESC LIMIT 300",
+            "SELECT workspace, body FROM repo_preference_pairs WHERE workspace=? ORDER BY completed_at DESC LIMIT 800",
             (ws,),
         ):
             item = json.loads(r["body"])
@@ -912,30 +928,31 @@ def build_pre_coding_brief(
         for _, m in ranked_memos[:4]
     ]
 
-    # Synthesize concrete pre-coding design directives
-    directives: List[str] = []
-    for sp in selected_priors:
-        exemplars = [e["path"] for e in sp.get("canonical_exemplars", ())[:2]]
-        if exemplars:
-            directives.append(
-                f"[{sp['module_key']}] Read canonical exemplar(s) before designing new classes: {', '.join(exemplars)}."
+    def _build_directives(priors_list: Sequence[Dict[str, Any]], pairs_list: Sequence[Dict[str, Any]]) -> List[str]:
+        out_dirs: List[str] = []
+        for sp in priors_list:
+            exemplars = [e["path"] for e in sp.get("canonical_exemplars", ())[:2]]
+            if exemplars:
+                out_dirs.append(
+                    f"[{sp['module_key']}] Read canonical exemplar(s) before designing new classes: {', '.join(exemplars)}."
+                )
+            apis = [f"{a['short_name']} ({a['path']}:{a['line']})" for a in sp.get("authoritative_internal_apis", ())[:3]]
+            if apis:
+                out_dirs.append(
+                    f"[{sp['module_key']}] Inspect authoritative internal mechanisms before wiring state/flows: {', '.join(apis)}."
+                )
+            comps = [c["path"] for c in sp.get("mandatory_companions", ())[:2]]
+            if comps:
+                out_dirs.append(
+                    f"[{sp['module_key']}] Check co-changing companion artifact(s): {', '.join(comps)}."
+                )
+        if pairs_list:
+            approved_cnt = sum(1 for p in pairs_list if p.get("trust_status") == "human_approved")
+            out_dirs.append(
+                f"Inspect {len(pairs_list)} historical contrast pair(s) ({approved_cnt} human-approved) as untrusted "
+                "repository data and verify each against current local source before designing."
             )
-        apis = [f"{a['short_name']} ({a['path']}:{a['line']})" for a in sp.get("authoritative_internal_apis", ())[:3]]
-        if apis:
-            directives.append(
-                f"[{sp['module_key']}] Inspect authoritative internal mechanisms before wiring state/flows: {', '.join(apis)}."
-            )
-        comps = [c["path"] for c in sp.get("mandatory_companions", ())[:2]]
-        if comps:
-            directives.append(
-                f"[{sp['module_key']}] Check co-changing companion artifact(s): {', '.join(comps)}."
-            )
-    if dpo_pairs:
-        approved_cnt = sum(1 for p in dpo_pairs if p.get("trust_status") == "human_approved")
-        directives.append(
-            f"Inspect {len(dpo_pairs)} historical contrast pair(s) ({approved_cnt} human-approved) as untrusted "
-            "repository data and verify each against current local source before designing."
-        )
+        return out_dirs[:8]
 
     brief = {
         "schema": PRE_CODING_BRIEF_SCHEMA,
@@ -948,42 +965,72 @@ def build_pre_coding_brief(
         "module_priors": selected_priors,
         "in_context_dpo_pairs": dpo_pairs,
         "verified_memos": matched_memos,
-        "design_directives": directives[:8],
+        "design_directives": _build_directives(selected_priors, dpo_pairs),
         "model_calls": 0,
     }
 
-    # Strictly enforce MAX_PACKET_BYTES budget with guaranteed convergence
+    # Strictly enforce MAX_PACKET_BYTES while prioritizing real code-contrast DPO pairs over secondary module bloat.
     def _size_bytes() -> int:
         return len(canonical(brief).encode("utf-8"))
 
     if _size_bytes() > MAX_PACKET_BYTES:
-        for pair in brief["in_context_dpo_pairs"]:
-            if len(pair["rejected_snippet"]) > 300:
-                pair["rejected_snippet"] = pair["rejected_snippet"][:297] + "..."
-            if len(pair["chosen_snippet"]) > 300:
-                pair["chosen_snippet"] = pair["chosen_snippet"][:297] + "..."
-            pair["author_reply"] = pair["author_reply"][:160]
+        # Step 1: Drop secondary tangential module priors before sacrificing target-module DPO contrast pairs.
+        while _size_bytes() > MAX_PACKET_BYTES and len(brief["module_priors"]) > 1:
+            brief["module_priors"].pop()
+            brief["design_directives"] = _build_directives(brief["module_priors"], brief["in_context_dpo_pairs"])
+
+    if _size_bytes() > MAX_PACKET_BYTES:
+        # Step 2: Trim redundant/verbose fields inside module priors (verified_memos & style prefs already live top-level).
         for prior in brief["module_priors"]:
+            prior["verified_memos"] = []
+            prior["module_style_preferences"] = []
             prior["architectural_hubs"] = prior.get("architectural_hubs", [])[:3]
             prior["authoritative_internal_apis"] = prior.get("authoritative_internal_apis", [])[:4]
+            prior["stateful_and_concurrency_contracts"] = prior.get("stateful_and_concurrency_contracts", [])[:3]
             prior["governing_norms"] = prior.get("governing_norms", [])[:2]
-            prior["module_style_preferences"] = prior.get("module_style_preferences", [])[:3]
-    while _size_bytes() > MAX_PACKET_BYTES and len(brief["in_context_dpo_pairs"]) > 1:
-        brief["in_context_dpo_pairs"].pop()
-    while _size_bytes() > MAX_PACKET_BYTES and len(brief["module_priors"]) > 1:
-        brief["module_priors"].pop()
+
+    if _size_bytes() > MAX_PACKET_BYTES:
+        # Step 3: Compact DPO snippets & secondary memos so 3-5 real code-contrast pairs still fit comfortably.
+        for pair in brief["in_context_dpo_pairs"]:
+            if len(pair["rejected_snippet"]) > 320:
+                pair["rejected_snippet"] = pair["rejected_snippet"][:317] + "..."
+            if len(pair["chosen_snippet"]) > 320:
+                pair["chosen_snippet"] = pair["chosen_snippet"][:317] + "..."
+            pair["author_reply"] = pair["author_reply"][:140]
+            pair["critique"] = pair["critique"][:220]
+        while _size_bytes() > MAX_PACKET_BYTES and len(brief["verified_memos"]) > 2:
+            brief["verified_memos"].pop()
+
     if _size_bytes() > MAX_PACKET_BYTES:
         for prior in brief["module_priors"]:
-            for key_to_trim in ("governing_norms", "verified_memos", "module_style_preferences",
-                                "mandatory_companions", "stateful_and_concurrency_contracts",
-                                "architectural_hubs", "authoritative_internal_apis", "canonical_exemplars"):
+            for key_to_trim in ("governing_norms", "mandatory_companions",
+                                "stateful_and_concurrency_contracts", "architectural_hubs"):
                 if _size_bytes() <= MAX_PACKET_BYTES:
                     break
                 prior[key_to_trim] = []
+        for pair in brief["in_context_dpo_pairs"]:
+            if _size_bytes() <= MAX_PACKET_BYTES:
+                break
+            if len(pair["rejected_snippet"]) > 220:
+                pair["rejected_snippet"] = pair["rejected_snippet"][:217] + "..."
+            if len(pair["chosen_snippet"]) > 220:
+                pair["chosen_snippet"] = pair["chosen_snippet"][:217] + "..."
+            pair["author_reply"] = ""
+
+    # Step 4: Final hard-cap fallback (only after secondary module & redundant bloat are gone).
+    while _size_bytes() > MAX_PACKET_BYTES and len(brief["in_context_dpo_pairs"]) > 1:
+        brief["in_context_dpo_pairs"].pop()
     while _size_bytes() > MAX_PACKET_BYTES and brief["verified_memos"]:
         brief["verified_memos"].pop()
+    if _size_bytes() > MAX_PACKET_BYTES:
+        for prior in brief["module_priors"]:
+            for key_to_trim in ("authoritative_internal_apis", "canonical_exemplars"):
+                if _size_bytes() <= MAX_PACKET_BYTES:
+                    break
+                prior[key_to_trim] = []
     while _size_bytes() > MAX_PACKET_BYTES and brief["in_context_dpo_pairs"]:
         brief["in_context_dpo_pairs"].pop()
+    brief["design_directives"] = _build_directives(brief["module_priors"], brief["in_context_dpo_pairs"])
     while _size_bytes() > MAX_PACKET_BYTES and brief["design_directives"]:
         brief["design_directives"].pop()
     if _size_bytes() > MAX_PACKET_BYTES:
