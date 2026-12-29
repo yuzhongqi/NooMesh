@@ -1248,6 +1248,141 @@ def find_cross_module_callees(store: Store, workspace: str, changed_files: Seque
     return results
 
 
+_CONTRACT_CALLEE_RE = re.compile(
+    r"(?i)(?:UseCase|Repository|Store|Manager|Provider|Controller|Client|Handler|Coordinator|"
+    r"Registry|Module|Service|Adapter|Dispatcher|StateFlow|Cache|Policy|Validator|Renderer)"
+)
+
+
+def find_one_hop_callee_and_impl_contracts(
+    store: Store,
+    workspace: str,
+    changed_files: Sequence[str],
+    *,
+    limit: int = 4,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Find 1-hop same-module stateful/coordinator callees and multi-implementation interfaces touched by changed files."""
+    clean = [p.strip().strip("/").replace("\\", "/") for p in changed_files if isinstance(p, str) and p.strip()]
+    if not clean:
+        return {"same_module_callees": [], "referenced_interface_impls": []}
+    changed_set = set(clean)
+    mod_rows = store.db.execute(
+        "SELECT name, path FROM repo_modules WHERE workspace=?", (workspace,),
+    ).fetchall()
+    owner_of = _module_owner_fn([dict(r) for r in mod_rows]) if mod_rows else (lambda _p: None)
+
+    same_mod_callees: List[Dict[str, Any]] = []
+    seen_callee: Set[str] = set()
+    iface_targets: Dict[str, Dict[str, Any]] = {}
+    parent_type_lookups: Set[Tuple[str, str]] = set()
+
+    for p in clean[:20]:
+        src_mod = owner_of(p)
+        rows = store.db.execute(
+            """SELECT e.kind, t.id AS target_id, t.name AS target_symbol, t.short_name,
+                      t.path AS target_path, t.line AS target_line, t.flags
+               FROM repo_graph_edges e
+               JOIN repo_graph_nodes s ON s.workspace=e.workspace AND s.id=e.source
+               JOIN repo_graph_nodes t ON t.workspace=e.workspace AND t.id=e.target
+               WHERE e.workspace=? AND s.path=? AND s.role='source' AND t.role='source'
+                 AND e.kind IN ('calls', 'implements') AND t.path != s.path
+               LIMIT 60""",
+            (workspace, p),
+        ).fetchall()
+        for r in rows:
+            tpath = r["target_path"]
+            tid = r["target_id"]
+            if tpath not in changed_set and len(same_mod_callees) < limit and tpath not in seen_callee:
+                dst_mod = owner_of(tpath)
+                if src_mod and dst_mod == src_mod:
+                    flags = json.loads(r["flags"]) if r["flags"] else {}
+                    anns = set(flags.get("annotations") or ())
+                    struct = flags.get("structure") or {}
+                    is_contract = bool(
+                        _CONTRACT_CALLEE_RE.search(r["short_name"])
+                        or _CONTRACT_CALLEE_RE.search(Path(tpath).stem)
+                        or ("lock" in struct)
+                        or (anns & {"Singleton", "MainThread", "UiThread", "GuardedBy"})
+                    )
+                    if is_contract:
+                        seen_callee.add(tpath)
+                        same_mod_callees.append({
+                            "source_path": p,
+                            "module": src_mod,
+                            "target_symbol": r["target_symbol"],
+                            "target_path": tpath,
+                            "target_line": r["target_line"],
+                        })
+            if tid not in iface_targets:
+                iface_targets[tid] = {
+                    "interface": r["target_symbol"],
+                    "short_name": r["short_name"],
+                    "path": tpath,
+                    "line": r["target_line"],
+                }
+            if "." in r["target_symbol"]:
+                parent_type_lookups.add((tpath, r["target_symbol"].rsplit(".", 1)[0]))
+
+    # Resolve enclosing interface/type nodes when changed files call a method on an interface (e.g. Foo.bar -> Foo).
+    for tpath, parent_qname in list(parent_type_lookups)[:60]:
+        prow = store.db.execute(
+            "SELECT id, name, short_name, path, line FROM repo_graph_nodes "
+            "WHERE workspace=? AND path=? AND name=? AND kind='symbol' AND role='source' LIMIT 1",
+            (workspace, tpath, parent_qname),
+        ).fetchone()
+        if prow is not None and prow["id"] not in iface_targets:
+            iface_targets[prow["id"]] = {
+                "interface": prow["name"],
+                "short_name": prow["short_name"],
+                "path": prow["path"],
+                "line": prow["line"],
+            }
+
+    # Check which referenced target types have 2..40 concrete implementations (skips ultra-generic framework base classes)
+    referenced_impls: List[Dict[str, Any]] = []
+    target_ids = list(iface_targets.keys())[:80]
+    for start in range(0, len(target_ids), 200):
+        chunk = target_ids[start:start + 200]
+        ph = ",".join("?" for _ in chunk)
+        for er in store.db.execute(
+            f"""SELECT e.target, count(DISTINCT s.path) AS impl_cnt
+                FROM repo_graph_edges e
+                JOIN repo_graph_nodes s ON s.workspace=e.workspace AND s.id=e.source
+                WHERE e.workspace=? AND e.target IN ({ph}) AND e.kind='implements' AND s.role='source'
+                GROUP BY e.target
+                HAVING impl_cnt BETWEEN 2 AND 40
+                ORDER BY impl_cnt DESC
+                LIMIT ?""",
+            (workspace, *chunk, limit),
+        ):
+            meta = iface_targets[er["target"]]
+            sample_rows = store.db.execute(
+                """SELECT DISTINCT s.name, s.path, s.line
+                   FROM repo_graph_edges e
+                   JOIN repo_graph_nodes s ON s.workspace=e.workspace AND s.id=e.source
+                   WHERE e.workspace=? AND e.target=? AND e.kind='implements' AND s.role='source'
+                   ORDER BY s.path ASC LIMIT 4""",
+                (workspace, er["target"]),
+            ).fetchall()
+            referenced_impls.append({
+                "interface": meta["interface"],
+                "short_name": meta["short_name"],
+                "path": meta["path"],
+                "line": meta["line"],
+                "impl_count": er["impl_cnt"],
+                "sample_impls": [f"{sr['path']}:{sr['line']}" for sr in sample_rows],
+            })
+            if len(referenced_impls) >= limit:
+                break
+        if len(referenced_impls) >= limit:
+            break
+
+    return {
+        "same_module_callees": same_mod_callees[:limit],
+        "referenced_interface_impls": referenced_impls[:limit],
+    }
+
+
 def find_shared_surface_callers(store: Store, workspace: str, changed_files: Sequence[str], *,
                                 min_caller_files: int = 2, limit: int = 4) -> List[Dict[str, Any]]:
     """Find symbols in changed files that act as shared surfaces invoked by multiple external source files."""

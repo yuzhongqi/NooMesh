@@ -360,6 +360,161 @@ class RepoPostTrainingTests(unittest.TestCase):
         self.assertTrue(any(f"Inspect {len(brief['in_context_dpo_pairs'])} historical contrast" in d
                             for d in brief["design_directives"]))
 
+    def test_pr50_subdomain_ranking_one_hop_contracts_auto_hooks_and_dream_sync(self):
+        import subprocess
+        from local_learning_runtime.clients import hook
+        from local_learning_runtime.dream import dream_pass
+        from local_learning_runtime.repo_full_graph import find_one_hop_callee_and_impl_contracts
+
+        # Add 2 distinct sub-domains inside :core + a same-module UseCase callee + an interface with 2 concrete impls
+        _write(
+            self.repo / "core/src/main/java/demo/core/features/menu/MenuUseCase.kt",
+            "package demo.core.features.menu\n"
+            "class MenuUseCase { fun loadHistory(): Any = Unit }\n",
+        )
+        _write(
+            self.repo / "core/src/main/java/demo/core/features/menu/MenuViewModel.kt",
+            "package demo.core.features.menu\n"
+            "import demo.core.SessionContract\n"
+            "class MenuViewModel(private val uc: MenuUseCase, private val s: SessionContract) {\n"
+            "    fun refresh() { uc.loadHistory(); s.messagesSnapshotFlow() }\n"
+            "}\n",
+        )
+        _write(
+            self.repo / "core/src/main/java/demo/core/features/handoff/HandoffCoordinator.kt",
+            "package demo.core.features.handoff\n"
+            "class HandoffCoordinator { fun handoff() = Unit }\n",
+        )
+        _write(
+            self.repo / "core/src/main/java/demo/core/ImplA.kt",
+            "package demo.core\nclass ImplA : SessionContract { override fun messagesSnapshotFlow() = Unit; override fun commitLock() = Unit }\n",
+        )
+        _write(
+            self.repo / "core/src/main/java/demo/core/ImplB.kt",
+            "package demo.core\nclass ImplB : SessionContract { override fun messagesSnapshotFlow() = Unit; override fun commitLock() = Unit }\n",
+        )
+        # Initialize git repo so subagentStart / git commit hooks detect dirty worktree
+        subprocess.run(["git", "init", "-q"], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "add", "-A"], cwd=str(self.repo), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(self.repo), check=True)
+
+        sync_repo(self.store, self.ws)
+
+        # 1. Sub-domain precision inside megamodule :core (menu pair MUST beat handoff pair!)
+        menu_pair = extract_dpo_pair_from_hunks(
+            "ado-pr-9201",
+            "core/src/main/java/demo/core/features/menu/MenuViewModel.kt",
+            "Clear refreshNotice when account switches in menu.",
+            rejected_snippet="fun reset() { paginationState = Loaded }",
+            chosen_snippet="fun reset() { refreshNotice = null; paginationState = Loaded }",
+            completed_at="2026-12-20T00:00:00Z",
+        )
+        handoff_pair = extract_dpo_pair_from_hunks(
+            "ado-pr-9202",
+            "core/src/main/java/demo/core/features/handoff/HandoffCoordinator.kt",
+            "Preserve handoff token on handoff retry.",
+            rejected_snippet="fun handoff() { token = null }",
+            chosen_snippet="fun handoff() { keepToken() }",
+            completed_at="2026-12-28T00:00:00Z",
+        )
+        ingest_preference_pairs(
+            self.store, self.ws,
+            {"schema": PREFERENCE_PAIR_BATCH_SCHEMA, "pairs": [menu_pair, handoff_pair]},
+        )
+        ranked = query_preference_pairs(
+            self.store, self.ws,
+            goal="Update menu history refresh handling",
+            module=":core",
+            target_files=["core/src/main/java/demo/core/features/menu/MenuViewModel.kt"],
+            limit=4,
+        )
+        self.assertEqual(ranked[0]["pair_id"], menu_pair["pair_id"])
+        self.assertTrue(
+            "exact_subdomain" in ranked[0]["match_reasons"] or "subdomain" in ranked[0]["match_reasons"],
+            f"Expected subdomain match reason, got: {ranked[0]['match_reasons']}",
+        )
+
+        # 2. 1-hop same-module callees (MenuUseCase) & multi-impl referenced interface (SessionContract -> ImplA, ImplB)
+        one_hop = find_one_hop_callee_and_impl_contracts(
+            self.store, self.ws,
+            ["core/src/main/java/demo/core/features/menu/MenuViewModel.kt"],
+        )
+        self.assertTrue(
+            any("MenuUseCase" in c["target_symbol"] for c in one_hop["same_module_callees"]),
+            f"Expected MenuUseCase same-module callee, got: {one_hop}",
+        )
+        self.assertTrue(
+            any(i["short_name"] == "SessionContract" and i["impl_count"] >= 2
+                for i in one_hop["referenced_interface_impls"]),
+            f"Expected SessionContract with >=2 impls, got: {one_hop}",
+        )
+        chk = build_review_checklist(
+            self.store, self.ws,
+            ["core/src/main/java/demo/core/features/menu/MenuViewModel.kt"],
+            diff_text="+fun refresh() { uc.loadHistory() }\n",
+            cwd=self.repo,
+            max_items=16,
+        )
+        self.assertTrue(any(it["source"] == "ONE_HOP_CONTRACT" for it in chk["items"]))
+
+        # 3. L4 Automatic Hook Injection: first view on :core injects pre_coding_brief; second view does NOT re-spam!
+        sid = "pr50-hook-session"
+        menu_file = str(self.repo / "core/src/main/java/demo/core/features/menu/MenuViewModel.kt")
+        hook(self.store, "copilot", "userPromptSubmitted", {
+            "sessionId": sid, "cwd": str(self.repo), "prompt": "Fix menu history refresh notice", "timestamp": 1,
+        })
+        first_view = hook(self.store, "copilot", "postToolUse", {
+            "sessionId": sid, "cwd": str(self.repo), "timestamp": 2,
+            "toolName": "view", "toolArgs": {"path": menu_file},
+            "toolResult": {"resultType": "success", "textResultForLlm": "class MenuViewModel"},
+        })
+        first_ctx = json.loads(first_view["additionalContext"])
+        self.assertIn("pre_coding_brief", first_ctx)
+        self.assertEqual(first_ctx["pre_coding_brief"]["module"], ":core")
+        self.assertTrue(first_ctx["pre_coding_brief"]["in_context_dpo_pairs"])
+
+        second_view = hook(self.store, "copilot", "postToolUse", {
+            "sessionId": sid, "cwd": str(self.repo), "timestamp": 3,
+            "toolName": "view", "toolArgs": {"path": menu_file},
+            "toolResult": {"resultType": "success", "textResultForLlm": "class MenuViewModel"},
+        })
+        self.assertNotIn("pre_coding_brief", json.dumps(second_view))
+
+        # Dirty the file -> subagentStart (rubber-duck) and git commit postToolUse auto-inject review_checklist!
+        _write(
+            self.repo / "core/src/main/java/demo/core/features/menu/MenuViewModel.kt",
+            "package demo.core.features.menu\n"
+            "import demo.core.SessionContract\n"
+            "class MenuViewModel(private val uc: MenuUseCase, private val s: SessionContract) {\n"
+            "    fun refresh() { uc.loadHistory(); s.messagesSnapshotFlow(); s.commitLock() }\n"
+            "}\n",
+        )
+        sub_out = hook(self.store, "copilot", "subagentStart", {
+            "sessionId": sid, "cwd": str(self.repo), "timestamp": 4,
+            "agentName": "rubber-duck", "agentDescription": "Review menu diff",
+        })
+        sub_ctx = json.loads(sub_out["additionalContext"])
+        self.assertIn("review_checklist", sub_ctx)
+        self.assertTrue(sub_ctx["review_checklist"]["items"])
+
+        git_out = hook(self.store, "copilot", "postToolUse", {
+            "sessionId": sid, "cwd": str(self.repo), "timestamp": 5,
+            "toolName": "bash", "toolArgs": {"command": "git commit -m 'test'"},
+            "toolResult": {"resultType": "success", "textResultForLlm": "ok"},
+        })
+        git_ctx = json.loads(git_out["additionalContext"])
+        self.assertIn("review_checklist", git_ctx)
+
+        # 4. L5 dream_pass dry-run vs apply incremental repo graph + prior sync
+        dry = dream_pass(self.store, self.ws, apply=False)
+        self.assertEqual(dry["repo_graph_refresh"]["status"], "DRY_RUN_READY")
+        applied = dream_pass(self.store, self.ws, apply=True, approve=True)
+        self.assertEqual(applied["repo_graph_refresh"]["status"], "SYNCED")
+        self.assertGreaterEqual(applied["repo_graph_refresh"]["parsed_new"], 1)
+        self.assertGreaterEqual(applied["repo_graph_refresh"]["priors_synthesized"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

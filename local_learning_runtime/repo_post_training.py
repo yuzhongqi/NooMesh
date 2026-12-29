@@ -688,6 +688,37 @@ def show_module_prior(store: Store, workspace: str, module: str) -> Dict[str, An
     return json.loads(body)
 
 
+_PATH_BOILERPLATE_SEGS = frozenset((
+    "src", "main", "test", "androidtest", "tests", "java", "kotlin", "kt", "swift",
+    "com", "org", "net", "io", "android", "ios", "lib", "pkg", "internal", "app",
+    "core", "features", "feature", "presentation", "domain", "data", "ui", "view",
+    "views", "viewmodel", "state", "model", "models", "entities", "impl", "common",
+    "shared", "utils", "util", "components", "di", "module", "modules", "service",
+    "services", "repository", "repositories", "usecase", "usecases", "screens",
+))
+
+
+def _path_subdomains(rel_path: str) -> Tuple[Set[str], Set[str]]:
+    """Extract (deep_2seg_subdomains, single_seg_subdomains) from a path, keeping only domain-specific folder names."""
+    if not rel_path:
+        return set(), set()
+    parts = [seg.lower() for seg in Path(rel_path).parent.parts if seg and seg not in (".", "..")]
+    # Drop reverse-DNS organization prefix (e.g. com/<org>/<product>/...) cleanly without hardcoding vendor names.
+    for marker in ("java", "kotlin"):
+        if marker in parts:
+            idx = parts.index(marker)
+            after = parts[idx + 1:]
+            if len(after) >= 3 and after[0] in ("com", "org", "net", "io", "dev"):
+                parts = parts[:idx] + after[3:]
+            break
+    clean = [seg for seg in parts if seg not in _PATH_BOILERPLATE_SEGS and len(seg) >= 3]
+    if not clean:
+        return set(), set()
+    singles = set(clean[-3:])
+    deep = {f"{clean[i]}/{clean[i + 1]}" for i in range(max(0, len(clean) - 3), len(clean) - 1)}
+    return deep, singles
+
+
 def query_preference_pairs(
     store: Store,
     workspace: str,
@@ -705,6 +736,12 @@ def query_preference_pairs(
     clean_files = sorted({cp for p in target_files for cp in (_clean_rel_path(p),) if cp})
     file_set = set(clean_files)
     file_dirs = {_dir_prefix(p) for p in clean_files if _dir_prefix(p) != "."}
+    target_deep_sub: Set[str] = set()
+    target_single_sub: Set[str] = set()
+    for p in clean_files:
+        d_sub, s_sub = _path_subdomains(p)
+        target_deep_sub.update(d_sub)
+        target_single_sub.update(s_sub)
 
     resolve_mod = _workspace_module_resolver(store, workspace)
     target_mods: Set[str] = set()
@@ -767,12 +804,23 @@ def query_preference_pairs(
         if p_path and p_path in file_set:
             score += 16.0
             reasons.append("exact_file")
-        if p_mod and (p_mod in target_mods or any(p_mod.endswith(":" + tm.lstrip(":")) for tm in target_mods if tm)):
-            score += 12.0
-            reasons.append("exact_module")
+        p_deep_sub, p_single_sub = _path_subdomains(p_path) if p_path else (set(), set())
+        deep_hits = target_deep_sub & p_deep_sub
+        single_hits = target_single_sub & p_single_sub
+        if deep_hits:
+            score += 14.0
+            reasons.append("exact_subdomain")
+        elif single_hits:
+            score += 8.0
+            reasons.append("subdomain")
         elif p_path and _dir_prefix(p_path) in file_dirs:
-            score += 6.0
+            score += 5.0
             reasons.append("same_dir")
+
+        if p_mod and (p_mod in target_mods or any(p_mod.endswith(":" + tm.lstrip(":")) for tm in target_mods if tm)):
+            # When target_files specify a sub-domain inside a large module, prioritize matching sub-domains over coarse module noise.
+            score += 5.0 if target_deep_sub and not (deep_hits or single_hits) else 10.0
+            reasons.append("exact_module" if (not target_deep_sub or deep_hits or single_hits) else "coarse_module")
 
         if q_terms and p_terms:
             lex = cooccurrence_score(q_terms, p_terms, idf, df_ratios=ratios)
