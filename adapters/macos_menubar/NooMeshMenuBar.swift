@@ -6278,7 +6278,14 @@ struct DashboardPopoverView: View {
                 headerSection
                 if let snap = vm.snapshot {
                     projectExperienceHubCard(snap)
-                    compactSavingsStrip(snap)
+                    if let tg = snap.time_gauge {
+                        HStack(spacing: 8) {
+                            TokenGasGaugeCard(gauge: snap.gas_gauge, compact: true, action: { vm.openHitsBreakdown() })
+                            TimeGasGaugeCard(gauge: tg, compact: true, action: { vm.showList(.time) })
+                        }
+                    } else {
+                        TokenGasGaugeCard(gauge: snap.gas_gauge, action: { vm.openHitsBreakdown() })
+                    }
                     quickKnowledgeBar(snap)
                     LiquidSegmentedBar(
                         selection: $vm.selectedTab,
@@ -6600,62 +6607,6 @@ struct DashboardPopoverView: View {
         .padding(.horizontal, 11)
         .padding(.vertical, 8.5)
         .liquidDroplet(cornerRadius: 14, emphasized: hasAttention)
-    }
-
-    private func compactSavingsStrip(_ snap: MenuBarSnapshot) -> some View {
-        HStack(spacing: 7) {
-            Button(action: { vm.openHitsBreakdown() }) {
-                HStack(spacing: 6) {
-                    Image(systemName: "bolt.fill")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(.accentColor)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("省 \(snap.gas_gauge.total_saved_formatted) tok")
-                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                            .foregroundColor(GlassPalette.primaryLabel)
-                        Text("回报 \(String(format: "%.1f", snap.gas_gauge.roi_multiple))× · 24h +\(snap.gas_gauge.today_saved_formatted)")
-                            .font(.system(size: 9.5))
-                            .foregroundColor(GlassPalette.secondaryLabel)
-                    }
-                    Spacer(minLength: 0)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(GlassPalette.tertiaryLabel)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .liquidDroplet(cornerRadius: 12)
-            }
-            .buttonStyle(.plain)
-            .help("点击查看 24 小时 Token 节省与知识命中明细")
-
-            if let tg = snap.time_gauge {
-                Button(action: { vm.showList(.time) }) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "clock.arrow.circlepath")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundColor(GlassPalette.onlineDot)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("省 \(tg.total_net_formatted)")
-                                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                                .foregroundColor(GlassPalette.primaryLabel)
-                            Text("提速 \(String(format: "%.1f", tg.speedup_multiple))× · \(tg.compared) 次对比")
-                                .font(.system(size: 9.5))
-                                .foregroundColor(GlassPalette.secondaryLabel)
-                        }
-                        Spacer(minLength: 0)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundColor(GlassPalette.tertiaryLabel)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .liquidDroplet(cornerRadius: 12)
-                }
-                .buttonStyle(.plain)
-                .help("点击查看排查耗时节省明细")
-            }
-        }
     }
 
     private func quickKnowledgeBar(_ snap: MenuBarSnapshot) -> some View {
