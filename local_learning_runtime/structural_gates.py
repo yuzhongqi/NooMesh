@@ -10,6 +10,8 @@ from .discovery import _git_toplevel, discover, federated_workspaces
 from .rulepacks import (
     DEFAULT_PRIVATE_VAR_REGEX,
     DEFAULT_STATE_COLLECTION_REGEX,
+    DEFAULT_SWIFT_PRIVATE_VAR_REGEX,
+    DEFAULT_SWIFT_STATE_COLLECTION_REGEX,
     DEFAULT_SURVIVOR_ANNOTATION,
     load_effective_rulepack,
     merge_rulepack_specs,
@@ -29,14 +31,40 @@ def _render_template(template: str, values: Dict[str, Any]) -> str:
     )
 
 
+_NON_PROD_FILENAMES = frozenset((
+    "package.swift", "project.swift", "workspace.swift", "podfile", "podfile.lock",
+    "cmakelists.txt", "makefile", "dockerfile", "build.gradle", "build.gradle.kts",
+    "settings.gradle", "settings.gradle.kts",
+))
+_NON_PROD_SUFFIXES = (
+    ".md", ".rst", ".txt", ".json", ".yaml", ".yml", ".toml", ".xml", ".pro", ".api",
+    ".gradle", ".gradle.kts", ".podspec", ".pbxproj", ".xcworkspacedata", ".plist",
+    ".strings", ".xcstrings", ".storyboard", ".xib", ".png", ".jpg", ".svg", ".pdf",
+    ".lock", ".kql", ".sql",
+)
+_PROD_CODE_SUFFIXES = (
+    ".kt", ".java", ".swift", ".m", ".mm", ".h", ".hpp", ".c", ".cpp", ".cc",
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".rs", ".cs", ".rb", ".scala",
+)
+
+
+_TEST_STEM_RE = re.compile(r"(?:^test_|_tests?$|\.test$|\.spec$|(?<=[a-z0-9])Tests?$|(?<=[a-z0-9])Spec$|^Tests?$)")
+
+
 def _is_test_or_snapshot(rel_path: str) -> bool:
-    norm = rel_path.replace("\\", "/").lower()
-    return (
-        "/src/test/" in norm
-        or "/src/androidtest/" in norm
-        or norm.startswith(("src/test/", "src/androidtest/", "tests/"))
-        or norm.endswith(("test.kt", "tests.kt", ".png"))
-    )
+    norm = rel_path.replace("\\", "/")
+    low = norm.lower()
+    if low.endswith(".png"):
+        return True
+    parts = [seg for seg in norm.split("/") if seg]
+    if any(
+        seg.lower() in ("test", "tests", "androidtest", "uitests", "unittests", "__tests__", "snapshots", "__snapshots__")
+        or seg.lower().endswith(("tests", "uitests", "unittests"))
+        for seg in parts[:-1]
+    ):
+        return True
+    stem = Path(norm).stem
+    return bool(_TEST_STEM_RE.search(stem))
 
 
 def _parse_unified_diff(diff_text: str) -> Dict[str, List[Tuple[int, str]]]:
@@ -75,14 +103,32 @@ def _parse_unified_diff(diff_text: str) -> Dict[str, List[Tuple[int, str]]]:
 
 
 def _is_main_source(rel_path: str) -> bool:
+    """Return True for production source files across JVM, Swift/ObjC, and multi-language layouts."""
+    if _is_test_or_snapshot(rel_path):
+        return False
     norm = rel_path.replace("\\", "/")
-    return "/src/main/" in norm or norm.startswith("src/main/")
+    low = norm.lower()
+    base = low.rsplit("/", 1)[-1]
+    if base in _NON_PROD_FILENAMES or low.endswith(_NON_PROD_SUFFIXES):
+        return False
+    if low.endswith((".kt", ".java")):
+        if "/src/" in low or low.startswith("src/"):
+            return "/src/main/" in low or low.startswith("src/main/")
+        return True
+    return low.endswith(_PROD_CODE_SUFFIXES)
 
 
 def _gradle_module_key(rel_path: str) -> str:
-    norm = rel_path.replace("\\", "/")
-    idx = norm.find("/src/")
-    return norm[:idx] if idx > 0 else norm.rsplit("/", 1)[0]
+    """Derive a stable module/target key across Gradle, SwiftPM/Tuist/CocoaPods, and generic layouts."""
+    norm = rel_path.replace("\\", "/").strip("/")
+    for marker in ("/src/", "/Sources/", "/Source/", "/sources/"):
+        idx = norm.find(marker)
+        if idx > 0:
+            return norm[:idx]
+    parts = norm.split("/")
+    if len(parts) >= 3:
+        return "/".join(parts[:2])
+    return parts[0] if len(parts) == 2 else norm
 
 
 def _extract_brace_block(text: str, open_brace_idx: int) -> str:
@@ -132,14 +178,23 @@ def _matches_extensions(rel_file: str, extensions: Optional[Sequence[str]]) -> b
 
 def _resolve_diff_file(rel_path: str, git_root: Optional[Path], ws_roots: Sequence[Path]) -> Optional[Path]:
     norm = rel_path.replace("\\", "/").lstrip("/")
+    if not norm or ".." in Path(norm).parts:
+        return None
+    roots: List[Path] = []
     if git_root is not None:
-        cand = (git_root / norm).resolve()
-        if cand.is_file():
-            return cand
-    for root in ws_roots:
-        cand = (root / norm).resolve()
-        if cand.is_file():
-            return cand
+        roots.append(git_root)
+    roots.extend(ws_roots)
+    for root in roots:
+        try:
+            resolved_root = root.resolve()
+            raw = resolved_root / norm
+            if raw.is_symlink():
+                continue
+            cand = raw.resolve()
+            if cand.is_relative_to(resolved_root) and cand.is_file():
+                return cand
+        except OSError:
+            continue
     return None
 
 
@@ -248,34 +303,59 @@ def _discover_wrapper_stems(
     git_root: Optional[Path] = None,
 ) -> Dict[str, str]:
     stems: Dict[str, str] = {}
-    candidates: List[Path] = list(extra_files)
-    sub_candidates = list(search_roots) if search_roots else ["src/main", "."]
+    candidates: List[Tuple[Path, Path]] = [(p, p.parent) for p in extra_files]
+    explicit_roots = list(search_roots) if search_roots else []
     for root in roots:
         if not root.is_dir():
             continue
-        for rel_sub in sub_candidates:
-            sub = root if rel_sub in ("", ".") else (root / rel_sub)
-            if sub.is_dir():
-                for pat in file_globs:
-                    candidates.extend(sub.rglob(pat))
-                break
+        resolved_root = root.resolve()
+        sub_list = explicit_roots if explicit_roots else ["Sources", "src/main"]
+        matched_any = False
+        for rel_sub in sub_list:
+            sub = resolved_root if rel_sub in ("", ".") else (resolved_root / rel_sub)
+            if sub.is_symlink() or not sub.is_dir():
+                continue
+            try:
+                if not sub.resolve().is_relative_to(resolved_root):
+                    continue
+            except OSError:
+                continue
+            matched_any = True
+            for pat in file_globs:
+                for hit in sub.rglob(pat):
+                    candidates.append((hit, resolved_root))
+        if not explicit_roots and not matched_any:
+            for pat in file_globs:
+                for hit in resolved_root.rglob(pat):
+                    candidates.append((hit, resolved_root))
     # For monorepo alias checkouts where a federated subproject sits under git_root,
     # only inspect explicit relative search_roots (never rglob a bare monorepo root).
-    if git_root is not None and git_root.is_dir() and search_roots:
+    if git_root is not None and git_root.is_dir() and explicit_roots:
+        resolved_git = git_root.resolve()
         resolved_ws = {r.resolve() for r in roots if r.is_dir()}
-        if git_root.resolve() not in resolved_ws:
-            for rel_sub in search_roots:
+        if resolved_git not in resolved_ws:
+            for rel_sub in explicit_roots:
                 if rel_sub in ("", "."):
                     continue
-                sub = git_root / rel_sub
-                if sub.is_dir():
-                    for pat in file_globs:
-                        candidates.extend(sub.rglob(pat))
-                    break
+                sub = resolved_git / rel_sub
+                if sub.is_symlink() or not sub.is_dir():
+                    continue
+                try:
+                    if not sub.resolve().is_relative_to(resolved_git):
+                        continue
+                except OSError:
+                    continue
+                for pat in file_globs:
+                    for hit in sub.rglob(pat):
+                        candidates.append((hit, resolved_git))
     seen: Set[Path] = set()
-    for path in candidates:
+    for path, boundary in candidates:
+        if path.is_symlink():
+            continue
         try:
             resolved = path.resolve()
+            if not resolved.is_relative_to(boundary.resolve()):
+                continue
         except OSError:
             continue
         if resolved in seen or not resolved.is_file():
@@ -354,12 +434,17 @@ def _eval_reset_method_completeness(
     added_by_file: Dict[str, List[Tuple[int, str]]],
     git_root: Optional[Path],
     ws_roots: Sequence[Path],
+    default_exts: Sequence[str] = (".kt",),
 ) -> List[Dict[str, Any]]:
     violations: List[Dict[str, Any]] = []
-    exts = rule.get("file_extensions", [".kt"])
+    exts = rule.get("file_extensions", default_exts)
     reset_rx = re.compile(rule["reset_method_regex"])
-    coll_rx = re.compile(rule.get("state_collection_regex", DEFAULT_STATE_COLLECTION_REGEX))
-    var_rx = re.compile(rule.get("private_var_regex", DEFAULT_PRIVATE_VAR_REGEX))
+    explicit_coll = "state_collection_regex" in rule
+    explicit_var = "private_var_regex" in rule
+    coll_rx_default = re.compile(rule.get("state_collection_regex", DEFAULT_STATE_COLLECTION_REGEX))
+    var_rx_default = re.compile(rule.get("private_var_regex", DEFAULT_PRIVATE_VAR_REGEX))
+    swift_coll_rx = re.compile(DEFAULT_SWIFT_STATE_COLLECTION_REGEX)
+    swift_var_rx = re.compile(DEFAULT_SWIFT_PRIVATE_VAR_REGEX)
     survivor_tag = rule.get("survivor_annotation", DEFAULT_SURVIVOR_ANNOTATION)
     default_survivors = frozenset(rule.get("default_survivors", ()))
     msg_tmpl = rule.get(
@@ -371,6 +456,9 @@ def _eval_reset_method_completeness(
     for rel_file, added_lines in added_by_file.items():
         if not _is_main_source(rel_file) or not _matches_extensions(rel_file, exts):
             continue
+        is_swift = rel_file.lower().endswith(".swift")
+        coll_rx = coll_rx_default if (explicit_coll or not is_swift) else swift_coll_rx
+        var_rx = var_rx_default if (explicit_var or not is_swift) else swift_var_rx
         disk_file = _resolve_diff_file(rel_file, git_root, ws_roots)
         if disk_file is None:
             continue
@@ -423,9 +511,10 @@ def _eval_reset_method_completeness(
 def _eval_stateless_path_rule(
     rule: Dict[str, Any],
     added_by_file: Dict[str, List[Tuple[int, str]]],
+    default_exts: Sequence[str] = (".kt",),
 ) -> List[Dict[str, Any]]:
     violations: List[Dict[str, Any]] = []
-    exts = rule.get("file_extensions", [".kt"])
+    exts = rule.get("file_extensions", default_exts)
     path_frags = rule["path_all_contains"]
     forbidden_rx = re.compile(rule["forbidden_regex"])
     msg_tmpl = rule.get("message", "Stateful field added to stateless path `{file}`.")
@@ -455,9 +544,10 @@ def _eval_forbidden_pattern_in_layer(
     rule: Dict[str, Any],
     added_by_file: Dict[str, List[Tuple[int, str]]],
     layers: Sequence[Dict[str, Any]],
+    default_exts: Sequence[str] = (".kt",),
 ) -> List[Dict[str, Any]]:
     violations: List[Dict[str, Any]] = []
-    exts = rule.get("file_extensions", [".kt"])
+    exts = rule.get("file_extensions", default_exts)
     ignore_suffixes = tuple(rule.get("ignore_file_suffixes", ()))
     target_layer = rule["layer"]
     forbidden_rx = re.compile(rule["forbidden_regex"])
@@ -492,12 +582,14 @@ def _eval_forbidden_pattern_in_layer(
 def _eval_max_call_spread(
     rule: Dict[str, Any],
     added_by_file: Dict[str, List[Tuple[int, str]]],
+    default_exts: Sequence[str] = (".kt",),
 ) -> List[Dict[str, Any]]:
     violations: List[Dict[str, Any]] = []
-    exts = rule.get("file_extensions", [".kt"])
+    exts = rule.get("file_extensions", default_exts)
     target_suffixes = tuple(rule.get("target_file_suffixes", ()))
     call_rx = re.compile(rule["call_regex"])
-    def_prefix = rule.get("def_prefix", "fun ")
+    explicit_def_prefix = "def_prefix" in rule
+    def_prefixes = (rule["def_prefix"],) if explicit_def_prefix else ("fun ", "func ", "def ")
     max_files = int(rule["max_files"])
     msg_tmpl = rule.get(
         "message_template",
@@ -518,7 +610,7 @@ def _eval_max_call_spread(
                 continue
             for gm in call_rx.finditer(text):
                 fn_name = _first_group(gm)
-                if def_prefix and (def_prefix + fn_name) in text:
+                if any(pref and (pref + fn_name) in text for pref in def_prefixes):
                     continue
                 guard_call_files.setdefault(fn_name, set()).add(rel_file)
 
@@ -620,6 +712,11 @@ def audit_diff(
     stacked_prefix = str(diff_limits.get("stacked_base_prefix", "user/"))
     is_stacked_base = bool(used_ref and stacked_prefix in used_ref)
     layers = effective["layers"]
+    raw_target_exts = effective.get("porting", {}).get("target_source_extensions") or [".kt"]
+    default_code_exts = tuple(
+        ext for ext in raw_target_exts
+        if ext.lower() not in (".xml", ".gradle", ".gradle.kts")
+    ) or (".kt",)
 
     violations: List[Dict[str, Any]] = []
     for rule in effective["rules"]:
@@ -630,13 +727,13 @@ def audit_diff(
         elif kind == "wrapper_bypass":
             violations.extend(_eval_wrapper_bypass(rule, added_by_file, ws_roots, resolved_changed_files, git_root=git_root))
         elif kind == "reset_method_completeness":
-            violations.extend(_eval_reset_method_completeness(rule, added_by_file, git_root, ws_roots))
+            violations.extend(_eval_reset_method_completeness(rule, added_by_file, git_root, ws_roots, default_exts=default_code_exts))
         elif kind == "stateless_path_rule":
-            violations.extend(_eval_stateless_path_rule(rule, added_by_file))
+            violations.extend(_eval_stateless_path_rule(rule, added_by_file, default_exts=default_code_exts))
         elif kind == "forbidden_pattern_in_layer":
-            violations.extend(_eval_forbidden_pattern_in_layer(rule, added_by_file, layers))
+            violations.extend(_eval_forbidden_pattern_in_layer(rule, added_by_file, layers, default_exts=default_code_exts))
         elif kind == "max_call_spread":
-            violations.extend(_eval_max_call_spread(rule, added_by_file))
+            violations.extend(_eval_max_call_spread(rule, added_by_file, default_exts=default_code_exts))
         elif kind == "max_layers_touched":
             violations.extend(_eval_max_layers_touched(rule, changed_files, layers, is_stacked_base))
         if "memo_id" in rule and len(violations) > before:

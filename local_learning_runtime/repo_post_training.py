@@ -689,12 +689,13 @@ def show_module_prior(store: Store, workspace: str, module: str) -> Dict[str, An
 
 
 _PATH_BOILERPLATE_SEGS = frozenset((
-    "src", "main", "test", "androidtest", "tests", "java", "kotlin", "kt", "swift",
-    "com", "org", "net", "io", "android", "ios", "lib", "pkg", "internal", "app",
-    "core", "features", "feature", "presentation", "domain", "data", "ui", "view",
-    "views", "viewmodel", "state", "model", "models", "entities", "impl", "common",
-    "shared", "utils", "util", "components", "di", "module", "modules", "service",
-    "services", "repository", "repositories", "usecase", "usecases", "screens",
+    "src", "main", "test", "androidtest", "tests", "uitests", "unittests", "java", "kotlin",
+    "kt", "swift", "objc", "sources", "source", "classes", "com", "org", "net", "io",
+    "android", "ios", "lib", "pkg", "internal", "app", "core", "features", "feature",
+    "presentation", "domain", "data", "ui", "view", "views", "viewmodel", "state",
+    "model", "models", "entities", "impl", "common", "shared", "utils", "util",
+    "components", "di", "module", "modules", "service", "services", "repository",
+    "repositories", "usecase", "usecases", "screens",
 ))
 
 
