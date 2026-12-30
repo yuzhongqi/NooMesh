@@ -38,6 +38,12 @@ def link_pull_request(store, session, url, path=None):
                              (digest(canonical([key, now()]).encode()), key))
         added = store.db.execute("INSERT OR IGNORE INTO client_receipts VALUES (?,?,?,?,?,?,?)",
                                  (key, "chat", session, "chatPullRequest", workspace, body, now())).rowcount
+    # Idempotently enroll (or reactivate) in self_pr_watchlist even if receipt already existed.
+    from .self_pr_retrospect import watch_self_pull_request
+    try:
+        watch_self_pull_request(store, workspace, match["repository"], int(match["number"]), session=session)
+    except Exception:
+        pass
     return dict(match, added=added, model_calls=0)
 
 

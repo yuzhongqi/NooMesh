@@ -754,6 +754,24 @@ def parser() -> argparse.ArgumentParser:
     prc_run.add_argument("--path-prefix")
     prc_run.add_argument("--max-prs", type=int, default=15)
     prc_run.add_argument("--dry-run", action="store_true")
+    prr = commands.add_parser("pr-retrospect", help="Self-PR rework watchlist & automatic retrospective loop")
+    prr_sub = prr.add_subparsers(dest="prr_action", required=True)
+    prr_w = prr_sub.add_parser("watch")
+    prr_w.add_argument("--workspace", required=True)
+    prr_w.add_argument("--pr", required=True, type=int)
+    prr_w.add_argument("--repository", default="")
+    prr_w.add_argument("--initial-sha", default="")
+    prr_l = prr_sub.add_parser("list")
+    prr_l.add_argument("--workspace", required=True)
+    prr_l.add_argument("--status", choices=["OPEN_WATCHING", "MERGED_DISTILLED", "ABANDONED_CLOSED", "EXPIRED"])
+    prr_r = prr_sub.add_parser("run")
+    prr_r.add_argument("--workspace", required=True)
+    prr_r.add_argument("--pr", type=int)
+    prr_r.add_argument("--repository")
+    prr_r.add_argument("--provider", choices=["github", "ado"])
+    prr_r.add_argument("--path-prefix")
+    prr_r.add_argument("--after-sha")
+    prr_r.add_argument("--dry-run", action="store_true")
     return result
 
 
@@ -1190,6 +1208,26 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
             store, args.workspace, provider=args.provider, path_prefix=args.path_prefix,
             max_prs=args.max_prs, dry_run=args.dry_run,
         )
+    if args.command == "pr-retrospect":
+        from .pr_distill_collector import detect_pr_provider
+        from .self_pr_retrospect import (list_self_pr_watchlist, retrospect_self_pr,
+                                         sweep_self_pr_watchlist, watch_self_pull_request)
+        if args.prr_action == "watch":
+            ws_root = Path(store.workspace(args.workspace)["root"]).expanduser().resolve()
+            meta = detect_pr_provider(ws_root)
+            repo_key = args.repository or meta.get("repository_key") or meta.get("repo_slug") or args.workspace
+            return watch_self_pull_request(
+                store, args.workspace, repo_key, args.pr, initial_head_sha=args.initial_sha,
+            )
+        if args.prr_action == "list":
+            return list_self_pr_watchlist(store, args.workspace, status=args.status)
+        if args.pr is not None:
+            return retrospect_self_pr(
+                store, args.workspace, args.pr, repository=args.repository,
+                provider=args.provider, path_prefix=args.path_prefix,
+                after_sha=args.after_sha, dry_run=args.dry_run,
+            )
+        return sweep_self_pr_watchlist(store, args.workspace, dry_run=args.dry_run)
     if args.command == "accept":
         revision = None if args.expected_revision == "none" else args.expected_revision
         return store.accept(args.candidate, args.expected_version, revision, args.approve)
@@ -1472,7 +1510,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                               "session-title",
                               "bundle-export", "bundle-import", "bundle-conflicts", "bundle-resolve",
                               "rulepack-set", "rulepack-show", "rulepack-disable", "rulepack-candidates",
-                              "pr-collector"):
+                              "pr-collector", "pr-retrospect"):
             store = Store(args.home)
             need_wake_host = False
             try:
