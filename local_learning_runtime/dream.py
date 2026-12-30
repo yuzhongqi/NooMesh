@@ -168,10 +168,14 @@ def _run_dream_collectors(store: Store, workspace: str, root: Path,
                 parsed_json = json.loads(raw_out)
                 if isinstance(parsed_json, dict):
                     for k in ("scanned_prs", "scanned_items", "new_findings_count",
-                              "anchor_backed_drafts_count", "hotspots_count"):
+                              "anchor_backed_drafts_count", "hotspots_count",
+                              "distilled_pairs", "with_code_contrast"):
                         val = parsed_json.get(k)
                         if type(val) is int:
                             summary[k] = val
+                    sub_status = parsed_json.get("status")
+                    if isinstance(sub_status, str) and sub_status.startswith("SKIPPED_"):
+                        summary["status"] = sub_status
             except ValueError:
                 pass
         outcomes.append(summary)

@@ -734,6 +734,26 @@ def parser() -> argparse.ArgumentParser:
     rpc_dis.add_argument("candidate_id")
     rpc_dis.add_argument("--workspace", required=True)
     rpc_dis.add_argument("--approve", action="store_true")
+    prc = commands.add_parser("pr-collector", help="Unattended incremental GitHub/ADO PR review -> DPO collector")
+    prc_sub = prc.add_subparsers(dest="prc_action", required=True)
+    prc_en = prc_sub.add_parser("enable")
+    prc_en.add_argument("--workspace", required=True)
+    prc_en.add_argument("--provider", choices=["github", "ado"])
+    prc_en.add_argument("--path-prefix")
+    prc_en.add_argument("--max-prs", type=int, default=15)
+    prc_en.add_argument("--approve", action="store_true")
+    prc_dis = prc_sub.add_parser("disable")
+    prc_dis.add_argument("--workspace", required=True)
+    prc_dis.add_argument("--provider", choices=["github", "ado"])
+    prc_dis.add_argument("--approve", action="store_true")
+    prc_st = prc_sub.add_parser("status")
+    prc_st.add_argument("--workspace", required=True)
+    prc_run = prc_sub.add_parser("run")
+    prc_run.add_argument("--workspace", required=True)
+    prc_run.add_argument("--provider", choices=["github", "ado"])
+    prc_run.add_argument("--path-prefix")
+    prc_run.add_argument("--max-prs", type=int, default=15)
+    prc_run.add_argument("--dry-run", action="store_true")
     return result
 
 
@@ -1154,6 +1174,22 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
                 severity=args.severity, expected_spec_sha256=args.expected_spec_sha256,
             )
         return dismiss_rulepack_candidate(store, args.workspace, args.candidate_id, approve=args.approve)
+    if args.command == "pr-collector":
+        from .pr_distill_collector import (disable_pr_collector, enable_pr_collector,
+                                           pr_collector_status, run_pr_collector)
+        if args.prc_action == "enable":
+            return enable_pr_collector(
+                store, args.workspace, provider=args.provider, path_prefix=args.path_prefix,
+                max_prs=args.max_prs, approve=args.approve,
+            )
+        if args.prc_action == "disable":
+            return disable_pr_collector(store, args.workspace, provider=args.provider, approve=args.approve)
+        if args.prc_action == "status":
+            return pr_collector_status(store, args.workspace)
+        return run_pr_collector(
+            store, args.workspace, provider=args.provider, path_prefix=args.path_prefix,
+            max_prs=args.max_prs, dry_run=args.dry_run,
+        )
     if args.command == "accept":
         revision = None if args.expected_revision == "none" else args.expected_revision
         return store.accept(args.candidate, args.expected_version, revision, args.approve)
@@ -1435,7 +1471,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                               "menubar-start", "menubar-stop", "menubar-update", "menubar-open-portal",
                               "session-title",
                               "bundle-export", "bundle-import", "bundle-conflicts", "bundle-resolve",
-                              "rulepack-set", "rulepack-show", "rulepack-disable", "rulepack-candidates"):
+                              "rulepack-set", "rulepack-show", "rulepack-disable", "rulepack-candidates",
+                              "pr-collector"):
             store = Store(args.home)
             need_wake_host = False
             try:
