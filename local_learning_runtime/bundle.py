@@ -42,11 +42,64 @@ def _rewrite_workspace_spec(kind: str, spec: Dict[str, Any], target_workspace: s
     return rewritten
 
 
+_LOCAL_ABS_PATH_RE = re.compile(
+    r"(?:(?:/Users/|/home/|/Volumes/|/private/var/)[A-Za-z0-9_./-]+|[A-Za-z]:\\(?:Users|home)\\[A-Za-z0-9_.\\-]+)"
+)
+_INLINE_CREDENTIAL_RE = re.compile(
+    r"""(?i)\b([A-Za-z0-9_]*(?:api[_-]?key|secret|password|passwd|private[_-]?key|access[_-]?token|client[_-]?secret)[A-Za-z0-9_]*)\s*[:=]\s*(["'])(?:\\.|[^"'\\\n]){4,}\2"""
+)
+
+
+def _scrub_portable_text(text: str) -> str:
+    cleaned = _LOCAL_ABS_PATH_RE.sub("[local-path]", text or "")
+    cleaned = _INLINE_CREDENTIAL_RE.sub(r"\1 = \"[redacted-secret]\"", cleaned)
+    return cleaned
+
+
+def _portable_rel_path(raw_path: Any) -> str:
+    raw = str(raw_path or "").strip().replace("\\", "/")
+    if not raw or raw.startswith("/") or re.match(r"^[A-Za-z]:/", raw):
+        return ""
+    norm = raw.lstrip("./")
+    parts = Path(norm).parts
+    if not parts or ".." in parts or parts[0].lower() in ("users", "home", "volumes", "private"):
+        return ""
+    return norm[:400]
+
+
+def _portable_dpo_spec(raw_body: Dict[str, Any], *, origin: str, symbol_anchor: str, key: bytes) -> Dict[str, Any]:
+    rel_path = _portable_rel_path(raw_body.get("path"))
+    raw_spec = {
+        "schema": str(raw_body.get("schema") or "llr.preference_pair.v1"),
+        "pair_id": str(raw_body.get("pair_id") or "")[:80],
+        "source_review_id": str(raw_body.get("source_review_id") or "")[:80],
+        "module_key": str(raw_body.get("module_key") or ".")[:160],
+        "path": rel_path,
+        "line": raw_body.get("line") if isinstance(raw_body.get("line"), int) and raw_body["line"] >= 1 else None,
+        "symbol": _scrub_portable_text(str(raw_body.get("symbol") or symbol_anchor or ""))[:120],
+        "symbol_anchor": _scrub_portable_text(str(symbol_anchor or raw_body.get("symbol") or ""))[:120],
+        "category": str(raw_body.get("category") or "general")[:64],
+        "evidence_strength": str(raw_body.get("evidence_strength") or "confirmed_edit"),
+        "origin": origin if origin in ("team_pr", "self_pr_rework", "manual") else "team_pr",
+        "completed_at": str(raw_body.get("completed_at") or "")[:64],
+        "critique": _scrub_portable_text(str(raw_body.get("critique") or "")),
+        "rejected_snippet": _scrub_portable_text(str(raw_body.get("rejected_snippet") or "")),
+        "chosen_snippet": _scrub_portable_text(str(raw_body.get("chosen_snippet") or "")),
+        "author_reply": _scrub_portable_text(str(raw_body.get("author_reply") or "")),
+        "principle": _scrub_portable_text(str(raw_body.get("principle") or "")),
+        "facets": list(raw_body.get("facets") or ())[:8],
+    }
+    safe_spec, _ = sanitize(raw_spec, key)
+    return safe_spec
+
+
 def _portable_fingerprint(kind: str, spec: Dict[str, Any]) -> str:
-    # Normalize workspace to a neutral placeholder when computing cross-workspace lineage hashes
-    # so mapping 'app/android' -> 'app/android' or remapping to another workspace ID preserves lineage.
+    # Normalize workspace (and machine-local DPO origin) to a neutral placeholder when computing cross-workspace
+    # lineage hashes so remapping workspaces or downgrading cross-machine self_pr_rework preserves idempotency.
     normalized = json.loads(canonical(spec))
     normalized["workspace"] = "__portable__"
+    if kind == "preference_pair" and "origin" in normalized:
+        normalized["origin"] = "__portable__"
     return digest(canonical(normalized).encode())
 
 
@@ -385,6 +438,48 @@ def export_bundle(store: Store, workspace: Optional[str] = None,
             "spec": safe_spec,
         })
 
+    dpo_pairs_out: List[Dict[str, Any]] = []
+    for row in store.db.execute(
+        "SELECT pair_id, origin, symbol_anchor, completed_at, body "
+        "FROM repo_preference_pairs WHERE workspace=? AND lifecycle='active' "
+        "ORDER BY completed_at DESC, pair_id ASC",
+        (ws,),
+    ):
+        try:
+            raw_body = json.loads(row["body"])
+        except ValueError:
+            continue
+        safe_dpo = _portable_dpo_spec(
+            raw_body,
+            origin=row["origin"] or "team_pr",
+            symbol_anchor=row["symbol_anchor"] or "",
+            key=key,
+        )
+        if not safe_dpo.get("pair_id") or len(str(safe_dpo.get("critique") or "").strip()) < 12:
+            continue
+        _assert_no_local_paths(safe_dpo, f"Preference pair {row['pair_id']}")
+        dpo_sha = _portable_fingerprint("preference_pair", safe_dpo)
+        dpo_pairs_out.append({
+            "schema": ITEM_SCHEMA,
+            "kind": "preference_pair",
+            "id": row["pair_id"],
+            "workspace": ws,
+            "platform": platform,
+            "lineage": {
+                "content_sha256": dpo_sha,
+                "parent_sha256": None,
+                "ancestors": [],
+                "origin_machine": origin,
+                "updated_at": row["completed_at"] or exported_at,
+            },
+            "human_layer": {
+                "title": str(safe_dpo.get("principle") or safe_dpo.get("critique") or row["pair_id"])[:120],
+                "module_key": safe_dpo["module_key"],
+                "category": safe_dpo["category"],
+            },
+            "spec": safe_dpo,
+        })
+
     total_acq_tokens = (
         sum(m["economics"]["acquisition_tokens"] for m in memos_out)
         + sum(c["economics"]["acquisition_tokens"] for c in claims_out)
@@ -397,6 +492,7 @@ def export_bundle(store: Store, workspace: Optional[str] = None,
         "doctrine/solutions.json": canonical(solutions_out).encode("utf-8"),
         "doctrine/themes.json": canonical(themes_out).encode("utf-8"),
         "doctrine/rulepacks.json": canonical(rulepacks_out).encode("utf-8"),
+        "doctrine/preference_pairs.json": canonical(dpo_pairs_out).encode("utf-8"),
     }
     for sha, blob_bytes in sorted(evidence_blobs.items()):
         files_payload[f"evidence/{sha}.blob"] = blob_bytes
@@ -415,6 +511,7 @@ def export_bundle(store: Store, workspace: Optional[str] = None,
             "solutions": len(solutions_out),
             "themes": len(themes_out),
             "rulepacks": len(rulepacks_out),
+            "preference_pairs": len(dpo_pairs_out),
             "evidence_blobs": len(evidence_blobs),
             "acquisition_tokens": total_acq_tokens,
         },
@@ -474,6 +571,10 @@ def inspect_bundle(bundle_path: Path) -> Dict[str, Any]:
         json.loads(members["doctrine/rulepacks.json"].decode("utf-8"))
         if "doctrine/rulepacks.json" in members else []
     )
+    dpo_pairs = (
+        json.loads(members["doctrine/preference_pairs.json"].decode("utf-8"))
+        if "doctrine/preference_pairs.json" in members else []
+    )
     return {
         "status": "BUNDLE_VALID",
         "bundle_path": str(bundle_path.expanduser().resolve()),
@@ -484,6 +585,7 @@ def inspect_bundle(bundle_path: Path) -> Dict[str, Any]:
             "claims": [{"id": c["id"], "title": c["human_layer"]["title"]} for c in claims],
             "solutions": [{"id": s["id"], "title": s["human_layer"]["title"]} for s in solutions],
             "rulepacks": [{"id": r["id"], "title": r["human_layer"]["title"]} for r in rulepacks],
+            "preference_pairs": [{"id": d["id"], "title": d["human_layer"]["title"]} for d in dpo_pairs[:50]],
         },
     }
 
@@ -795,6 +897,10 @@ def import_bundle(store: Store, bundle_path: Path,
     rulepacks_in = (
         json.loads(members["doctrine/rulepacks.json"].decode("utf-8"))
         if "doctrine/rulepacks.json" in members else []
+    )
+    dpo_pairs_in = (
+        json.loads(members["doctrine/preference_pairs.json"].decode("utf-8"))
+        if "doctrine/preference_pairs.json" in members else []
     )
     for item in (*memos_in, *claims_in, *solutions_in):
         validate_portable_baselines(item.get("economics", {}).get("investigation_baselines", []))
@@ -1354,11 +1460,117 @@ def import_bundle(store: Store, bundle_path: Path,
             "local_status": "APPLICABLE" if action != "CONFLICT_PENDING" else "CONFLICT_PENDING",
         })
 
+    # 6) Import In-Context DPO Preference Pairs with lineage check, privacy gate, conflict preservation & local reconciliation
+    dpo_counts = {"imported": 0, "noop": 0, "conflicts": 0, "stale_after_reconcile": 0}
+    if dpo_pairs_in:
+        from .dpo_metabolism import reconcile_dpo_lifecycle
+        from .repo_post_training import (
+            PREFERENCE_PAIR_BATCH_SCHEMA,
+            ingest_preference_pairs,
+            synthesize_module_priors,
+        )
+
+        local_machine = default_machine_name()
+        same_machine = origin_machine == local_machine
+        existing_dpo: Dict[str, Tuple[str, str, bool, str, str]] = {}
+        for er in store.db.execute(
+            "SELECT pair_id, lifecycle, origin, symbol_anchor, completed_at, body "
+            "FROM repo_preference_pairs WHERE workspace=?",
+            (ws,),
+        ):
+            try:
+                ebody = json.loads(er["body"])
+            except ValueError:
+                continue
+            ep_spec = _portable_dpo_spec(
+                ebody,
+                origin=er["origin"] or "team_pr",
+                symbol_anchor=er["symbol_anchor"] or "",
+                key=key,
+            )
+            existing_dpo[er["pair_id"]] = (
+                er["lifecycle"] or "active",
+                _portable_fingerprint("preference_pair", ep_spec),
+                bool(ebody.get("has_code_contrast")),
+                str(er["completed_at"] or ""),
+                str(ebody.get("trust_status") or ""),
+            )
+
+        to_ingest: List[Dict[str, Any]] = []
+        for item in dpo_pairs_in:
+            pid = str(item.get("id") or "")
+            identifier(pid, "Preference pair ID")
+            raw_spec = item.get("spec")
+            require(isinstance(raw_spec, dict), f"Bundle preference pair {pid} missing spec")
+            require(str(raw_spec.get("pair_id") or "") == pid,
+                    f"Bundle preference pair ID mismatch: outer '{pid}' != spec.pair_id")
+            # Verify immutable bundle lineage BEFORE applying receiver-local sanitization so cross-machine HMAC keys match!
+            remote_sha = _portable_fingerprint("preference_pair", raw_spec)
+            lineage = item.get("lineage", {})
+            require(lineage.get("content_sha256") == remote_sha,
+                    f"Lineage SHA mismatch on preference pair {pid}")
+
+            safe_dpo = _portable_dpo_spec(
+                raw_spec,
+                origin=str(raw_spec.get("origin") or "team_pr"),
+                symbol_anchor=str(raw_spec.get("symbol_anchor") or raw_spec.get("symbol") or ""),
+                key=key,
+            )
+            _assert_no_local_paths(safe_dpo, f"Bundle preference pair {pid}")
+
+            prev = existing_dpo.get(pid)
+            if prev is not None:
+                prev_life, prev_sha, prev_has_code, prev_completed_at, prev_trust = prev
+                if prev_life in ("superseded", "evicted"):
+                    counts["noop"] += 1
+                    dpo_counts["noop"] += 1
+                    continue
+                remote_has_code = bool(safe_dpo.get("rejected_snippet") and safe_dpo.get("chosen_snippet"))
+                remote_completed_at = str(safe_dpo.get("completed_at") or "")
+                if prev_sha == remote_sha or (prev_has_code and not remote_has_code):
+                    counts["noop"] += 1
+                    dpo_counts["noop"] += 1
+                    continue
+                # Preserve newer or human-approved local records rather than letting older remote pairs overwrite them.
+                can_fast_forward = (
+                    (remote_has_code and not prev_has_code)
+                    or (prev_trust != "human_approved" and remote_completed_at > prev_completed_at)
+                )
+                if not can_fast_forward:
+                    counts["conflicts"] += 1
+                    dpo_counts["conflicts"] += 1
+                    continue
+
+            # Downgrade cross-machine `self_pr_rework` to `team_pr` so each developer's own rework signal stays pure.
+            if not same_machine and safe_dpo.get("origin") == "self_pr_rework":
+                safe_dpo["origin"] = "team_pr"
+            to_ingest.append(safe_dpo)
+
+        if to_ingest:
+            touched_mods: Set[str] = set()
+            for start in range(0, len(to_ingest), 200):
+                chunk = to_ingest[start:start + 200]
+                res = ingest_preference_pairs(
+                    store, ws, {"schema": PREFERENCE_PAIR_BATCH_SCHEMA, "pairs": chunk}, approve=False,
+                )
+                ing_n = int(res.get("ingested", 0))
+                counts["imported"] += ing_n
+                dpo_counts["imported"] += ing_n
+                touched_mods.update(res.get("modules_touched") or ())
+            rec_res = reconcile_dpo_lifecycle(store, ws, apply=True)
+            dpo_counts["stale_after_reconcile"] = int(rec_res.get("stale", 0))
+            for mkey in sorted(touched_mods):
+                try:
+                    synthesize_module_priors(store, ws, module=mkey)
+                except (RuntimeErrorBase, OSError, ValueError):
+                    pass
+
     return {
         "status": "BUNDLE_IMPORTED",
         "workspace": ws,
         "origin_machine": origin_machine,
         "counts": counts,
+        "preference_pairs": dpo_counts,
         "themes_merged": themes_merged,
         "items": item_reports,
     }

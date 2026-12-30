@@ -587,6 +587,92 @@ class PortableBundleTests(unittest.TestCase):
         legacy_imp = import_bundle(self.store_b, legacy_bundle, approve=True)
         self.assertEqual(legacy_imp["status"], "BUNDLE_IMPORTED")
 
+    def test_dpo_preference_pairs_export_inspect_import_reconcile_and_dedup(self):
+        from local_learning_runtime.repo_post_training import (
+            extract_dpo_pair_from_hunks,
+            ingest_preference_pairs,
+            query_preference_pairs,
+        )
+
+        # Pair 1 references NetworkService.kt (present on Mac B); Pair 2 references OnlyOnMacA.kt (absent on Mac B)
+        # and also embeds a machine-local path in critique that must be scrubbed on export!
+        (self.repo_a / "OnlyOnMacA.kt").write_text("class OnlyOnMacA {}\n", encoding="utf-8")
+        p1 = extract_dpo_pair_from_hunks(
+            "gh-pr-501",
+            "NetworkService.kt",
+            "Avoid blocking DNS lookups in NetworkService.connect; see /Users/alice/private/trace.log.",
+            line=2,
+            rejected_snippet='val apiKey = "super_secret_key_1234"; fun connect() = blockingDns()',
+            chosen_snippet="suspend fun connect() = asyncDns()",
+            origin="self_pr_rework",
+            completed_at="2026-12-20T00:00:00Z",
+        )
+        p2 = extract_dpo_pair_from_hunks(
+            "gh-pr-502",
+            "OnlyOnMacA.kt",
+            "Guard OnlyOnMacA initialization with lazy thread-safe delegate.",
+            line=1,
+            rejected_snippet="val x = OnlyOnMacA()",
+            chosen_snippet="val x by lazy { OnlyOnMacA() }",
+            completed_at="2026-12-21T00:00:00Z",
+        )
+        ingest_preference_pairs(
+            self.store_a, "demo/android",
+            {"schema": "llr.preference_pair_batch.v1", "pairs": [p1, p2]},
+            approve=True,
+        )
+
+        out = self.root / "dpo-share.noomesh"
+        exp = export_bundle(self.store_a, workspace="demo/android", output=out, approve=True)
+        self.assertEqual(exp["manifest"]["counts"]["preference_pairs"], 2)
+
+        insp = inspect_bundle(out)
+        self.assertEqual(len(insp["titles"]["preference_pairs"]), 2)
+
+        # Import onto Mac B (distinct checkout where OnlyOnMacA.kt does not exist)
+        imp1 = import_bundle(self.store_b, out, approve=True)
+        self.assertEqual(imp1["preference_pairs"]["imported"], 2)
+        self.assertEqual(imp1["preference_pairs"]["stale_after_reconcile"], 1)
+
+        # NetworkService.kt pair ranks #1 (active) & scrubbed of `/Users/alice/...`; OnlyOnMacA.kt is decayed to stale!
+        hits_b = query_preference_pairs(
+            self.store_b, "demo/android",
+            goal="NetworkService connect blocking DNS",
+            target_files=["NetworkService.kt"],
+        )
+        self.assertGreaterEqual(len(hits_b), 1)
+        self.assertEqual(hits_b[0]["pair_id"], p1["pair_id"])
+        self.assertNotIn("/Users/alice", hits_b[0]["critique"])
+        self.assertNotIn("super_secret_key_1234", hits_b[0]["rejected_snippet"])
+        self.assertEqual(hits_b[0]["lifecycle"], "active")
+
+        # OnlyOnMacA.kt pair was automatically marked stale against Mac B's local checkout!
+        row_b2 = self.store_b.db.execute(
+            "SELECT lifecycle, stale_reason FROM repo_preference_pairs WHERE workspace='demo/android' AND pair_id=?",
+            (p2["pair_id"],),
+        ).fetchone()
+        self.assertEqual(row_b2["lifecycle"], "stale")
+        self.assertEqual(row_b2["stale_reason"], "path_deleted")
+
+        # Re-importing the exact same bundle is idempotent (NOOP)
+        imp2 = import_bundle(self.store_b, out, approve=True)
+        self.assertEqual(imp2["preference_pairs"]["imported"], 0)
+        self.assertEqual(imp2["preference_pairs"]["noop"], 2)
+
+        # Locally evicted pair on Mac B is NEVER resurrected by re-importing the bundle!
+        with self.store_b.transaction():
+            self.store_b.db.execute(
+                "UPDATE repo_preference_pairs SET lifecycle='evicted' WHERE workspace='demo/android' AND pair_id=?",
+                (p1["pair_id"],),
+            )
+        imp3 = import_bundle(self.store_b, out, approve=True)
+        self.assertEqual(imp3["preference_pairs"]["imported"], 0)
+        life_after = self.store_b.db.execute(
+            "SELECT lifecycle FROM repo_preference_pairs WHERE workspace='demo/android' AND pair_id=?",
+            (p1["pair_id"],),
+        ).fetchone()[0]
+        self.assertEqual(life_after, "evicted")
+
     def test_resolve_conflict_remaps_claim_evidence_and_reattests_solutions(self):
         # Register a remapped workspace ID on Mac B to test cross-workspace evidence_id remapping
         self.store_b.register("remapped/android", self.repo_b, "android")
