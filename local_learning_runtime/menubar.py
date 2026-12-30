@@ -509,6 +509,149 @@ def _feishu_snapshot(store: Store) -> Dict[str, Any]:
     return {key: status[key] for key in fields if key in status}
 
 
+def _autonomous_learning_snapshot(store: Store, clock: datetime) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Any]]:
+    """Pure SQLite + local-JSON autonomous learning snapshot (zero subprocesses, <5ms)."""
+    from .dream import list_dream_collectors
+
+    by_ws: Dict[str, Dict[str, Any]] = {}
+
+    def ws_bucket(ws_id: str) -> Dict[str, Any]:
+        return by_ws.setdefault(ws_id, {
+            "dpo_active": 0,
+            "dpo_stale": 0,
+            "dpo_self_rework": 0,
+            "pending_rulepack_candidates": 0,
+            "pr_collector_enabled": False,
+            "pr_collector_provider": "",
+            "open_watched_prs": 0,
+        })
+
+    dpo_active_total = 0
+    dpo_stale_total = 0
+    dpo_self_rework_total = 0
+    for r in store.db.execute(
+        "SELECT workspace, lifecycle, origin, count(*) AS c "
+        "FROM repo_preference_pairs GROUP BY workspace, lifecycle, origin"
+    ):
+        b = ws_bucket(r["workspace"])
+        cnt = int(r["c"])
+        life = r["lifecycle"] or "active"
+        if life == "active":
+            b["dpo_active"] += cnt
+            dpo_active_total += cnt
+            if r["origin"] == "self_pr_rework":
+                b["dpo_self_rework"] += cnt
+                dpo_self_rework_total += cnt
+        elif life == "stale":
+            b["dpo_stale"] += cnt
+            dpo_stale_total += cnt
+
+    pending_candidates: List[Dict[str, Any]] = []
+    pending_total = 0
+    for r in store.db.execute(
+        "SELECT workspace, candidate_id, category, cluster_key, support_pr_count, precision_score, spec_json "
+        "FROM repo_rulepack_candidates WHERE status='pending' "
+        "ORDER BY support_pr_count DESC, updated_at DESC"
+    ):
+        ws_bucket(r["workspace"])["pending_rulepack_candidates"] += 1
+        pending_total += 1
+        if len(pending_candidates) < 8:
+            try:
+                spec_obj = json.loads(r["spec_json"])
+            except ValueError:
+                spec_obj = {}
+            rules_list = spec_obj.get("rules") or []
+            first_rule = rules_list[0] if rules_list and isinstance(rules_list[0], dict) else {}
+            rule_kind = str(first_rule.get("kind") or "")
+            rule_pattern = str(
+                first_rule.get("forbidden_regex")
+                or first_rule.get("reset_method_regex")
+                or first_rule.get("symbol_regex")
+                or ""
+            )[:140]
+            layers_list = spec_obj.get("layers") or []
+            layer_paths: List[str] = []
+            for lay in layers_list:
+                if isinstance(lay, dict):
+                    layer_paths.extend(str(p) for p in (lay.get("path_any_contains") or ())[:4])
+            pending_candidates.append({
+                "workspace": r["workspace"],
+                "candidate_id": r["candidate_id"],
+                "category": r["category"],
+                "cluster_key": r["cluster_key"],
+                "support_pr_count": int(r["support_pr_count"]),
+                "precision_score": float(r["precision_score"]),
+                "title": str(spec_obj.get("title") or r["cluster_key"])[:120],
+                "rule_kind": rule_kind,
+                "rule_pattern": rule_pattern,
+                "layer_paths": layer_paths[:4],
+                "spec_sha256": digest(canonical(spec_obj).encode()),
+            })
+
+    collectors_map = list_dream_collectors(store).get("collectors_by_workspace") or {}
+    enabled_collectors_count = 0
+    for ws_id, entries in collectors_map.items():
+        for entry in entries or ():
+            cname = str(entry.get("name") or "")
+            if cname.startswith("pr-dpo-"):
+                b = ws_bucket(ws_id)
+                b["pr_collector_enabled"] = True
+                b["pr_collector_provider"] = cname[len("pr-dpo-"):]
+                enabled_collectors_count += 1
+                break
+
+    watched_prs: List[Dict[str, Any]] = []
+    open_watched_total = 0
+    for r in store.db.execute(
+        "SELECT workspace, repository, pr_number, distilled_count, updated_at "
+        "FROM self_pr_watchlist WHERE status='OPEN_WATCHING' ORDER BY updated_at DESC"
+    ):
+        ws_bucket(r["workspace"])["open_watched_prs"] += 1
+        open_watched_total += 1
+        if len(watched_prs) < 8:
+            watched_prs.append({
+                "workspace": r["workspace"],
+                "repository": r["repository"],
+                "pr_number": int(r["pr_number"]),
+                "distilled_count": int(r["distilled_count"] or 0),
+                "updated_ago": relative_time_zh(r["updated_at"], clock),
+            })
+
+    seven_days_ago = (clock - timedelta(days=7)).isoformat()
+    retrospected_7d = 0
+    rework_7d = 0
+    repeat_7d = 0
+    for r in store.db.execute(
+        "SELECT distilled_count, body, updated_at FROM self_pr_watchlist WHERE status='MERGED_DISTILLED'"
+    ):
+        try:
+            body = json.loads(r["body"]) if r["body"] else {}
+        except ValueError:
+            body = {}
+        ts = str(body.get("completed_at") or r["updated_at"] or "")
+        if ts >= seven_days_ago:
+            retrospected_7d += 1
+            rework_7d += int(r["distilled_count"] or 0)
+            repeat_7d += int(body.get("repeat_category_hits") or 0)
+    avg_rework_7d = round(rework_7d / float(retrospected_7d), 2) if retrospected_7d > 0 else 0.0
+
+    summary = {
+        "dpo_active_total": dpo_active_total,
+        "dpo_stale_total": dpo_stale_total,
+        "dpo_self_rework_total": dpo_self_rework_total,
+        "pending_candidates_total": pending_total,
+        "pending_candidates": pending_candidates,
+        "open_watched_prs_total": open_watched_total,
+        "watched_prs": watched_prs,
+        "retrospected_prs_7d": retrospected_7d,
+        "total_rework_7d": rework_7d,
+        "avg_rework_per_pr_7d": avg_rework_7d,
+        "repeat_category_hits_7d": repeat_7d,
+        "enabled_collectors_count": enabled_collectors_count,
+    }
+    return by_ws, summary
+
+
 def menubar_snapshot(store: Store) -> Dict[str, Any]:
     clock = datetime.now(timezone.utc)
     day_ago = (clock - timedelta(hours=24)).isoformat()
@@ -906,6 +1049,7 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
             ws_live_counts[owner] = ws_live_counts.get(owner, 0) + 1
 
     from .discovery import detect_project_stack
+    auto_by_ws, auto_summary = _autonomous_learning_snapshot(store, clock)
     auto_discovered_set = set(policy.get("auto_discovered_workspaces") or [])
     workspaces_out: List[Dict[str, Any]] = []
     for row in store.db.execute("SELECT id, root, platform FROM workspaces ORDER BY id"):
@@ -913,6 +1057,7 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
         root_str = row["root"]
         counts = ws_item_counts.get(ws_id, {"memo": 0, "claim": 0, "solution": 0})
         total_k = counts["memo"] + counts["claim"] + counts["solution"]
+        auto_ws = auto_by_ws.get(ws_id, {})
         workspaces_out.append({
             "id": ws_id,
             "root": root_str,
@@ -927,6 +1072,13 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
             "solutions": counts["solution"],
             "total_knowledge": total_k,
             "open_sessions": ws_live_counts.get(ws_id, 0),
+            "dpo_active": int(auto_ws.get("dpo_active", 0)),
+            "dpo_stale": int(auto_ws.get("dpo_stale", 0)),
+            "dpo_self_rework": int(auto_ws.get("dpo_self_rework", 0)),
+            "pending_rulepack_candidates": int(auto_ws.get("pending_rulepack_candidates", 0)),
+            "pr_collector_enabled": bool(auto_ws.get("pr_collector_enabled", False)),
+            "pr_collector_provider": str(auto_ws.get("pr_collector_provider", "")),
+            "open_watched_prs": int(auto_ws.get("open_watched_prs", 0)),
         })
     workspaces_out.sort(key=lambda w: (
         0 if w["is_primary"] else 1,
@@ -981,6 +1133,7 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
             "active_sessions": active_running_count,
         },
         "workspaces": workspaces_out,
+        "autonomous_learning": auto_summary,
         "gas_gauge": tok_eval["gas_gauge"],
         "time_gauge": time_gauge_summary(store, (clock - timedelta(hours=24)).isoformat()),
         "investigation_time": time_summary(store),
