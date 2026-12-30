@@ -471,6 +471,22 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
             except (RuntimeErrorBase, OSError, ValueError) as exc:
                 repo_graph_refresh = {"status": "SYNC_ERROR", "reason": str(exc)[:160]}
 
+    # Reconcile DPO preference-pair lifecycle (stale/superseded/evicted) and scan for rulepack promotion candidates.
+    from .dpo_metabolism import reconcile_dpo_lifecycle, synthesize_rulepack_candidates
+    dpo_meta = reconcile_dpo_lifecycle(store, workspace, apply=apply)
+    rp_promo = synthesize_rulepack_candidates(store, workspace, apply=apply)
+    dpo_metabolism_summary = {
+        "status": dpo_meta["status"],
+        "checked": dpo_meta["checked"],
+        "active": dpo_meta["active"],
+        "stale": dpo_meta["stale"],
+        "superseded": dpo_meta["superseded"],
+        "evicted": dpo_meta["evicted"],
+        "reactivated": dpo_meta["reactivated"],
+        "pending_rulepack_candidates": rp_promo["pending_total"],
+        "newly_proposed_candidates": rp_promo["proposed_count"],
+    }
+
     from .episodes import patterns
     groups = patterns(store, workspace)
     result: Dict[str, Any] = {
@@ -493,6 +509,7 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
         "compare_lessons": comparisons,
         "collector_runs": collector_runs,
         "repo_graph_refresh": repo_graph_refresh,
+        "dpo_metabolism": dpo_metabolism_summary,
         "model_calls": 0,
         "notice": "Deterministic offline consolidation only; runtime claims without symbol anchors "
                   "still require approved App revalidation.",

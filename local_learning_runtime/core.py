@@ -14,7 +14,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 MAX_EVIDENCE_BYTES = 16 * 1024 * 1024
 MAX_PACKET_BYTES = 12_000
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}\Z")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -561,11 +561,53 @@ class Store:
                 completed_at TEXT NOT NULL,
                 body TEXT NOT NULL,
                 created_at TEXT NOT NULL,
+                lifecycle TEXT NOT NULL DEFAULT 'active',
+                origin TEXT NOT NULL DEFAULT 'team_pr',
+                symbol_anchor TEXT NOT NULL DEFAULT '',
+                stale_reason TEXT NOT NULL DEFAULT '',
+                verified_at TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY(workspace, pair_id));
             CREATE INDEX IF NOT EXISTS repo_preference_pairs_mod
                 ON repo_preference_pairs(workspace, module_key, completed_at);
             CREATE INDEX IF NOT EXISTS repo_preference_pairs_path
                 ON repo_preference_pairs(workspace, path);
+            CREATE TABLE IF NOT EXISTS repo_pr_cursors (
+                workspace TEXT NOT NULL REFERENCES workspaces(id),
+                provider TEXT NOT NULL,
+                cursor_key TEXT NOT NULL,
+                last_pr_id TEXT NOT NULL DEFAULT '',
+                last_completed_at TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(workspace, provider, cursor_key));
+            CREATE TABLE IF NOT EXISTS repo_rulepack_candidates (
+                workspace TEXT NOT NULL REFERENCES workspaces(id),
+                candidate_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                category TEXT NOT NULL,
+                cluster_key TEXT NOT NULL,
+                support_pr_count INTEGER NOT NULL,
+                precision_score REAL NOT NULL,
+                spec_json TEXT NOT NULL,
+                evidence_pair_ids TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(workspace, candidate_id));
+            CREATE INDEX IF NOT EXISTS repo_rulepack_candidates_ws
+                ON repo_rulepack_candidates(workspace, status, cluster_key);
+            CREATE TABLE IF NOT EXISTS self_pr_watchlist (
+                workspace TEXT NOT NULL REFERENCES workspaces(id),
+                repository TEXT NOT NULL,
+                pr_number INTEGER NOT NULL,
+                initial_head_sha TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'OPEN_WATCHING',
+                last_checked_at TEXT NOT NULL DEFAULT '',
+                distilled_count INTEGER NOT NULL DEFAULT 0,
+                body TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(workspace, repository, pr_number));
+            CREATE INDEX IF NOT EXISTS self_pr_watchlist_ws
+                ON self_pr_watchlist(workspace, status);
         """)
         with self.transaction():
             trace_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(tool_traces)")}
@@ -585,6 +627,20 @@ class Store:
             inj_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(session_injected_memos)")}
             if "tool_seq" not in inj_cols:
                 self.db.execute("ALTER TABLE session_injected_memos ADD COLUMN tool_seq INTEGER NOT NULL DEFAULT 0")
+            dpo_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(repo_preference_pairs)")}
+            for col_name, col_ddl in (
+                ("lifecycle", "TEXT NOT NULL DEFAULT 'active'"),
+                ("origin", "TEXT NOT NULL DEFAULT 'team_pr'"),
+                ("symbol_anchor", "TEXT NOT NULL DEFAULT ''"),
+                ("stale_reason", "TEXT NOT NULL DEFAULT ''"),
+                ("verified_at", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in dpo_cols:
+                    self.db.execute(f"ALTER TABLE repo_preference_pairs ADD COLUMN {col_name} {col_ddl}")
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS repo_preference_pairs_life "
+                "ON repo_preference_pairs(workspace, lifecycle, module_key)"
+            )
             self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def close(self) -> None:

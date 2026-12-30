@@ -409,6 +409,12 @@ def parser() -> argparse.ArgumentParser:
     rp_brief.add_argument("--files", nargs="*", default=[])
     rp_brief.add_argument("--max-pairs", type=int, default=4)
     rp_brief.add_argument("--max-modules", type=int, default=2)
+    rp_rec = rprior_sub.add_parser("reconcile", help="Verify DPO liveness, decay stale pairs, and scan rulepack promotion candidates")
+    rp_rec.add_argument("--workspace", required=True)
+    rp_rec.add_argument("--apply", action="store_true")
+    rp_rec.add_argument("--approve", action="store_true")
+    rp_rec.add_argument("--stale-evict-days", type=int, default=90)
+    rp_rec.add_argument("--min-support-prs", type=int, default=3)
     rev_in = commands.add_parser("review-ingest", help="Ingest local completed review batch into companions & actionable feedback")
     rev_in.add_argument("--workspace", required=True)
     rev_in.add_argument("--file", required=True, type=Path)
@@ -713,6 +719,21 @@ def parser() -> argparse.ArgumentParser:
     rp_dis.add_argument("--workspace", required=True)
     rp_dis.add_argument("--expected-version", type=int)
     rp_dis.add_argument("--approve", action="store_true")
+    rp_cand = commands.add_parser("rulepack-candidates", help="Review, approve, or dismiss auto-proposed rulepack gate candidates")
+    rp_cand_sub = rp_cand.add_subparsers(dest="cand_action", required=True)
+    rpc_list = rp_cand_sub.add_parser("list")
+    rpc_list.add_argument("--workspace", required=True)
+    rpc_list.add_argument("--status", choices=["pending", "approved", "dismissed"])
+    rpc_app = rp_cand_sub.add_parser("approve")
+    rpc_app.add_argument("candidate_id")
+    rpc_app.add_argument("--workspace", required=True)
+    rpc_app.add_argument("--severity", choices=["WARN", "ERROR"])
+    rpc_app.add_argument("--expected-spec-sha256")
+    rpc_app.add_argument("--approve", action="store_true")
+    rpc_dis = rp_cand_sub.add_parser("dismiss")
+    rpc_dis.add_argument("candidate_id")
+    rpc_dis.add_argument("--workspace", required=True)
+    rpc_dis.add_argument("--approve", action="store_true")
     return result
 
 
@@ -957,6 +978,23 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
             return show_module_prior(store, args.workspace, args.module)
         if args.prior_action == "ingest-pairs":
             return ingest_preference_pairs(store, args.workspace, read_json(args.file), approve=args.approve)
+        if args.prior_action == "reconcile":
+            from .dpo_metabolism import reconcile_dpo_lifecycle, synthesize_rulepack_candidates
+            if args.apply:
+                require(args.approve, "Applying DPO reconciliation requires explicit --approve")
+            meta = reconcile_dpo_lifecycle(
+                store, args.workspace, apply=args.apply, stale_evict_days=args.stale_evict_days,
+            )
+            promo = synthesize_rulepack_candidates(
+                store, args.workspace, min_support_prs=args.min_support_prs, apply=args.apply,
+            )
+            return {
+                "schema": "llr.dpo_reconcile.v1",
+                "workspace": args.workspace,
+                "metabolism": meta,
+                "rulepack_promotion": promo,
+                "model_calls": 0,
+            }
         return build_pre_coding_brief(
             store, args.workspace, goal=args.goal, module=args.module,
             target_files=args.files, max_pairs=args.max_pairs, max_modules=args.max_modules,
@@ -1105,6 +1143,17 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
     if args.command == "rulepack-disable":
         return disable_rulepack(store, args.workspace, args.id, args.approve,
                                 expected_version=args.expected_version)
+    if args.command == "rulepack-candidates":
+        from .dpo_metabolism import (approve_rulepack_candidate, dismiss_rulepack_candidate,
+                                     list_rulepack_candidates)
+        if args.cand_action == "list":
+            return list_rulepack_candidates(store, args.workspace, status=args.status)
+        if args.cand_action == "approve":
+            return approve_rulepack_candidate(
+                store, args.workspace, args.candidate_id, approve=args.approve,
+                severity=args.severity, expected_spec_sha256=args.expected_spec_sha256,
+            )
+        return dismiss_rulepack_candidate(store, args.workspace, args.candidate_id, approve=args.approve)
     if args.command == "accept":
         revision = None if args.expected_revision == "none" else args.expected_revision
         return store.accept(args.candidate, args.expected_version, revision, args.approve)
@@ -1386,7 +1435,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                               "menubar-start", "menubar-stop", "menubar-update", "menubar-open-portal",
                               "session-title",
                               "bundle-export", "bundle-import", "bundle-conflicts", "bundle-resolve",
-                              "rulepack-set", "rulepack-show", "rulepack-disable"):
+                              "rulepack-set", "rulepack-show", "rulepack-disable", "rulepack-candidates"):
             store = Store(args.home)
             need_wake_host = False
             try:

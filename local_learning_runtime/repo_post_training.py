@@ -112,6 +112,7 @@ def extract_dpo_pair_from_hunks(
     symbol: str = "",
     category: str = "",
     evidence_strength: str = "confirmed_edit",
+    origin: str = "team_pr",
     completed_at: str = "",
     window: int = 5,
 ) -> Dict[str, Any]:
@@ -146,6 +147,7 @@ def extract_dpo_pair_from_hunks(
         "symbol": _clean_text(symbol, 120),
         "category": resolved_cat[:64],
         "evidence_strength": evidence_strength if evidence_strength in ("confirmed_edit", "human_style", "fixed_status") else "confirmed_edit",
+        "origin": origin if origin in ("team_pr", "self_pr_rework", "manual") else "team_pr",
         "completed_at": completed_at.strip() if completed_at and completed_at.strip() else now(),
         "critique": clean_critique,
         "rejected_snippet": rej[:MAX_SNIPPET_CHARS],
@@ -224,6 +226,22 @@ def ingest_preference_pairs(
             with_contrast += 1
 
         symbol = sanitize(_clean_text(raw.get("symbol") or "", 120), key)[0]
+        symbol_anchor = sanitize(_clean_text(raw.get("symbol_anchor") or symbol, 120), key)[0]
+        if not symbol_anchor and rel_path and line is not None:
+            sym_row = store.db.execute(
+                "SELECT short_name FROM repo_graph_nodes "
+                "WHERE workspace=? AND path=? AND kind='symbol' AND line<=? "
+                "AND (end_line IS NULL OR end_line>=?) ORDER BY line DESC LIMIT 1",
+                (workspace, rel_path, line, line),
+            ).fetchone()
+            if sym_row is not None:
+                symbol_anchor = str(sym_row["short_name"])[:120]
+        origin = str(raw.get("origin") or "team_pr")
+        if origin not in ("team_pr", "self_pr_rework", "manual"):
+            origin = "team_pr"
+        lifecycle = str(raw.get("lifecycle") or "active")
+        if lifecycle not in ("active", "stale", "superseded", "evicted"):
+            lifecycle = "active"
         classified = classify_review_comment({
             "text": critique,
             "author_kind": "human",
@@ -250,7 +268,7 @@ def ingest_preference_pairs(
             | extract_intent_facets(" ".join((critique, author_reply, principle, rej, cho)))
         )[:8]
         term_bag = sorted(
-            tokenize(" ".join((rel_path, module_key, symbol, critique, author_reply, principle, rej, cho)))
+            tokenize(" ".join((rel_path, module_key, symbol or symbol_anchor, critique, author_reply, principle, rej, cho)))
             - LOW_SALIENCE_TERMS
             - _REVIEW_WRAPPER_STOPWORDS
         )[:48]
@@ -265,9 +283,12 @@ def ingest_preference_pairs(
             "module_key": module_key,
             "path": rel_path,
             "line": line,
-            "symbol": symbol,
+            "symbol": symbol or symbol_anchor,
+            "symbol_anchor": symbol_anchor,
             "category": category,
             "evidence_strength": strength,
+            "origin": origin,
+            "lifecycle": lifecycle,
             "trust_status": trust_status,
             "completed_at": completed_at,
             "critique": critique,
@@ -282,11 +303,26 @@ def ingest_preference_pairs(
         rows.append((
             workspace, pair_id, review_id, module_key, rel_path,
             category, strength, completed_at, canonical(body), stamp,
+            lifecycle, origin, symbol_anchor, "", stamp if lifecycle == "active" else "",
         ))
 
     with store.transaction():
         store.db.executemany(
-            "INSERT OR REPLACE INTO repo_preference_pairs VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO repo_preference_pairs "
+            "(workspace, pair_id, source_review_id, module_key, path, category, "
+            "evidence_strength, completed_at, body, created_at, lifecycle, origin, "
+            "symbol_anchor, stale_reason, verified_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(workspace, pair_id) DO UPDATE SET "
+            "source_review_id=excluded.source_review_id, module_key=excluded.module_key, "
+            "path=excluded.path, category=excluded.category, evidence_strength=excluded.evidence_strength, "
+            "completed_at=excluded.completed_at, body=excluded.body, "
+            "origin=CASE WHEN repo_preference_pairs.origin='self_pr_rework' THEN 'self_pr_rework' ELSE excluded.origin END, "
+            "symbol_anchor=CASE WHEN excluded.symbol_anchor!='' THEN excluded.symbol_anchor ELSE repo_preference_pairs.symbol_anchor END, "
+            "lifecycle=CASE WHEN repo_preference_pairs.lifecycle IN ('superseded','evicted') "
+            "THEN repo_preference_pairs.lifecycle ELSE excluded.lifecycle END, "
+            "stale_reason=CASE WHEN repo_preference_pairs.lifecycle IN ('superseded','evicted') "
+            "THEN repo_preference_pairs.stale_reason ELSE excluded.stale_reason END",
             rows,
         )
 
@@ -497,7 +533,8 @@ def synthesize_module_priors(
     all_memos = _load_federated_memos(store, workspace)
     pair_rows_by_mod: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for pr in store.db.execute(
-        "SELECT module_key, body FROM repo_preference_pairs WHERE workspace=? ORDER BY completed_at DESC",
+        "SELECT module_key, body FROM repo_preference_pairs "
+        "WHERE workspace=? AND lifecycle NOT IN ('evicted','superseded') ORDER BY completed_at DESC",
         (workspace,),
     ):
         pair_rows_by_mod[pr["module_key"]].append(json.loads(pr["body"]))
@@ -765,8 +802,9 @@ def query_preference_pairs(
                 if not tm:
                     continue
                 for r in store.db.execute(
-                    "SELECT workspace, body FROM repo_preference_pairs "
-                    "WHERE workspace=? AND module_key=? ORDER BY completed_at DESC LIMIT 200",
+                    "SELECT workspace, lifecycle, origin, body FROM repo_preference_pairs "
+                    "WHERE workspace=? AND module_key=? AND lifecycle NOT IN ('evicted','superseded') "
+                    "ORDER BY completed_at DESC LIMIT 200",
                     (ws, tm),
                 ):
                     item = json.loads(r["body"])
@@ -774,9 +812,13 @@ def query_preference_pairs(
                     if pid not in seen_ids:
                         seen_ids.add(pid)
                         item["_workspace"] = r["workspace"]
+                        item["_lifecycle"] = r["lifecycle"] or "active"
+                        item["_origin"] = r["origin"] or item.get("origin") or "team_pr"
                         raw_pairs.append(item)
         for r in store.db.execute(
-            "SELECT workspace, body FROM repo_preference_pairs WHERE workspace=? ORDER BY completed_at DESC LIMIT 800",
+            "SELECT workspace, lifecycle, origin, body FROM repo_preference_pairs "
+            "WHERE workspace=? AND lifecycle NOT IN ('evicted','superseded') "
+            "ORDER BY completed_at DESC LIMIT 800",
             (ws,),
         ):
             item = json.loads(r["body"])
@@ -785,11 +827,15 @@ def query_preference_pairs(
                 continue
             seen_ids.add(pid)
             item["_workspace"] = r["workspace"]
+            item["_lifecycle"] = r["lifecycle"] or "active"
+            item["_origin"] = r["origin"] or item.get("origin") or "team_pr"
             raw_pairs.append(item)
 
     if not raw_pairs:
         return []
 
+    from .lifecycle import parsed as _parse_ts
+    now_dt = _parse_ts(now())
     corpus = [set(p.get("terms") or ()) for p in raw_pairs]
     idf, ratios = term_doc_stats(q_terms, corpus) if q_terms else ({}, {})
 
@@ -843,6 +889,19 @@ def query_preference_pairs(
             score += 2.0
         if p["_workspace"] == workspace:
             score += 1.0
+        if p.get("_origin") == "self_pr_rework":
+            score *= 1.35
+            reasons.append("self_pr_rework")
+        if p.get("_lifecycle") == "stale":
+            score *= 0.40
+            reasons.append("stale_decayed")
+        ts = _parse_ts(p.get("completed_at") or "")
+        if ts is not None and now_dt is not None:
+            age_days = max(0.0, (now_dt - ts).total_seconds() / 86400.0)
+            if age_days > 365.0:
+                score *= 0.70
+            elif age_days > 180.0:
+                score *= 0.85
         scored.append((score, p.get("completed_at", ""), p, reasons))
 
     scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
@@ -858,6 +917,8 @@ def query_preference_pairs(
             "symbol": p.get("symbol") or "",
             "category": p["category"],
             "evidence_strength": p["evidence_strength"],
+            "lifecycle": p.get("_lifecycle", "active"),
+            "origin": p.get("_origin", "team_pr"),
             "trust_status": p.get("trust_status") or "observed_review",
             "principle": p["principle"],
             "critique": p["critique"],
