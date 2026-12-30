@@ -6274,17 +6274,10 @@ struct DashboardPopoverView: View {
                 .id(kind)
                 .transition(.move(edge: .trailing).combined(with: .opacity))
         case .overview:
-            VStack(spacing: 11) {
+            VStack(spacing: 9.5) {
                 headerSection
                 if let snap = vm.snapshot {
-                    learningEntry(snap)
-                    if let auto = snap.autonomous_learning,
-                       (auto.dpo_active_total > 0 || auto.dpo_stale_total > 0
-                        || auto.pending_candidates_total > 0 || auto.open_watched_prs_total > 0
-                        || auto.retrospected_prs_7d > 0 || auto.enabled_collectors_count > 0) {
-                        autonomousLearningEntry(auto)
-                    }
-                    frequentKnowledgeSection(snap)
+                    projectExperienceHubCard(snap)
                     if let tg = snap.time_gauge {
                         HStack(spacing: 8) {
                             TokenGasGaugeCard(gauge: snap.gas_gauge, compact: true, action: { vm.openHitsBreakdown() })
@@ -6293,6 +6286,7 @@ struct DashboardPopoverView: View {
                     } else {
                         TokenGasGaugeCard(gauge: snap.gas_gauge, action: { vm.openHitsBreakdown() })
                     }
+                    quickKnowledgeBar(snap)
                     LiquidSegmentedBar(
                         selection: $vm.selectedTab,
                         leftTitle: "当前会话任务 (\(snap.live_sessions.count))",
@@ -6412,12 +6406,44 @@ struct DashboardPopoverView: View {
                 }
 
                 Spacer()
-                if let feishu = vm.snapshot?.host.feishu {
-                    ServiceStatusItem(
-                        symbol: "paperplane.fill", dotColor: feishu.dotColor,
-                        label: "飞书 · \(feishu.label)", action: { vm.showList(.feishu) }
-                    )
-                    .help("配对飞书机器人，直接与本机 Codex 聊天或切换到已有项目会话")
+                if let host = vm.snapshot?.host {
+                    let feishu = host.feishu
+                    if let fs = feishu, fs.configured {
+                        ServiceStatusItem(
+                            symbol: "paperplane.fill", dotColor: fs.dotColor,
+                            label: "飞书 · \(fs.label)", action: { vm.showList(.feishu) }
+                        )
+                        .help("配对飞书机器人，直接与本机 Codex 聊天或切换到已有项目会话")
+                    } else {
+                        Menu {
+                            if feishu != nil {
+                                Button("飞书机器人连接…") { vm.showList(.feishu) }
+                            }
+                            Button(host.isTeamsPausedPrivateIP ? "Teams 远程接力（内网已暂停）…" : "Teams 远程接力…") {
+                                vm.showList(.teams)
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(host.isTeamsConnected ? GlassPalette.onlineDot : (host.isTeamsPausedPrivateIP ? Color.orange : GlassPalette.standbyDot))
+                                    .frame(width: 5.5, height: 5.5)
+                                Image(systemName: "antenna.radiowaves.left.and.right")
+                                    .font(.system(size: 10, weight: .medium))
+                                Text("远程连接")
+                                    .font(.system(size: 10.5, weight: .medium))
+                            }
+                            .foregroundColor(GlassPalette.secondaryLabel)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(GlassPalette.microCapsuleFill(colorScheme)))
+                            .overlay(
+                                Capsule().strokeBorder(GlassPalette.specularRimGradient(colorScheme), lineWidth: 0.55)
+                            )
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .help("配置或查看飞书 / Teams 远程接力")
+                    }
                 }
             }
 
@@ -6434,7 +6460,7 @@ struct DashboardPopoverView: View {
                     return "工作区 · \(wsCount)"
                 }()
 
-                HStack(spacing: 5.5) {
+                HStack(spacing: 6) {
                     ServiceStatusItem(
                         symbol: nil,
                         dotColor: host.online ? GlassPalette.onlineDot : GlassPalette.standbyDot,
@@ -6442,13 +6468,15 @@ struct DashboardPopoverView: View {
                     )
                     .help(host.online ? "本地共享守护进程在线运行中" : "Host 当前按需休眠，有会话请求时毫秒级自动唤醒")
 
-                    ServiceStatusItem(
-                        symbol: "iphone",
-                        dotColor: host.isTeamsConnected ? GlassPalette.onlineDot : GlassPalette.standbyDot,
-                        label: host.teamsPillLabel,
-                        action: { vm.showList(.teams) }
-                    )
-                    .help(host.teamsPillHelp)
+                    if host.isTeamsConnected {
+                        ServiceStatusItem(
+                            symbol: "iphone",
+                            dotColor: GlassPalette.onlineDot,
+                            label: host.teamsPillLabel,
+                            action: { vm.showList(.teams) }
+                        )
+                        .help(host.teamsPillHelp)
+                    }
 
                     ServiceStatusItem(
                         symbol: host.auto_dream ? "moon.fill" : "moon",
@@ -6499,89 +6527,99 @@ struct DashboardPopoverView: View {
         }
     }
 
-    private func learningEntry(_ snap: MenuBarSnapshot) -> some View {
+    private func projectExperienceHubCard(_ snap: MenuBarSnapshot) -> some View {
+        let auto = snap.autonomous_learning
         let today = snap.learning_today
-        let fallback = snap.resolvedWorkspaces.isEmpty ? "添加工作区，开始学习" : "今天还没有新经验，可查看近 7 天"
-        return Button { vm.showList(.learning) } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "book.closed").foregroundColor(.accentColor)
-                VStack(alignment: .leading, spacing: 3) {
-                    let pending = today?.pending ?? 0
-                    Text("What We Learned · 今天 \(today?.count ?? 0) 条" + (pending > 0 ? " · 待审 \(pending)" : ""))
-                        .font(.caption.weight(.semibold))
-                    Text(today?.headline ?? fallback).font(.subheadline).foregroundColor(.secondary).lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right").font(.caption)
-            }
-            .padding(.horizontal, 11).padding(.vertical, 8)
-            .liquidDroplet(cornerRadius: 14, emphasized: true)
-        }
-        .buttonStyle(.plain)
-        .help(today?.headline ?? fallback)
-    }
+        let pendGates = auto?.pending_candidates_total ?? 0
+        let pendLearning = today?.pending ?? 0
+        let dpoTotal = auto?.dpo_active_total ?? 0
+        let watched = auto?.open_watched_prs_total ?? 0
+        let retro7d = auto?.retrospected_prs_7d ?? 0
+        let avgRework = auto?.avg_rework_per_pr_7d ?? 0.0
+        let hasAttention = pendGates > 0 || pendLearning > 0
 
-    private func autonomousLearningEntry(_ auto: AutonomousLearningSnapshot) -> some View {
-        let pend = auto.pending_candidates_total
-        let watched = auto.open_watched_prs_total
-        let subtitle: String = {
-            if pend > 0 {
-                return "有 \(pend) 条高频反模式已通过零误报回测，点击一键审批升格硬门禁"
+        let headline: String = {
+            if pendGates > 0 {
+                return "自主项目经验 · 待审门禁 \(pendGates) · DPO \(dpoTotal)"
             }
             if watched > 0 {
-                return "正在盯盘 \(watched) 个个人 PR · 近 7 天均返工 \(String(format: "%.1f", auto.avg_rework_per_pr_7d)) 条/PR"
+                return "自主项目经验 · DPO \(dpoTotal) · 盯盘 PR \(watched)"
             }
-            return "已沉淀 \(auto.dpo_active_total) 条代码对比 DPO · 自动采集已启用 \(auto.enabled_collectors_count) 个仓库"
+            return "自主项目经验 · DPO \(dpoTotal)"
         }()
-        return Button { vm.showList(.autonomous) } label: {
-            HStack(spacing: 8) {
-                Image(systemName: pend > 0 ? "shield.lefthalf.filled.badge.checkmark" : "sparkles")
-                    .foregroundColor(pend > 0 ? .orange : .accentColor)
-                VStack(alignment: .leading, spacing: 2.5) {
-                    Text(
-                        "自主项目经验 · DPO \(auto.dpo_active_total)"
-                        + (pend > 0 ? " · 待审门禁 \(pend)" : "")
-                        + (watched > 0 ? " · 盯盘 PR \(watched)" : "")
-                    )
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(pend > 0 ? .orange : GlassPalette.primaryLabel)
-                    Text(subtitle)
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right").font(.caption)
+        let subtitle: String = {
+            if pendGates > 0 {
+                return "发现 \(pendGates) 条零误报高频反模式，点击一键批准升格硬门禁"
             }
-            .padding(.horizontal, 11).padding(.vertical, 7.5)
-            .liquidDroplet(cornerRadius: 14, emphasized: pend > 0)
+            if retro7d > 0 {
+                return "近 7 天复盘 \(retro7d) 个 PR · 均返工 \(String(format: "%.1f", avgRework)) 条/PR"
+            }
+            if watched > 0 {
+                return "自动盯盘 \(watched) 个个人 PR · 点击可立即复盘或体检 DPO"
+            }
+            return "已启用 \(auto?.enabled_collectors_count ?? 0) 仓自动采集 · 点击管理经验与返工收敛"
+        }()
+
+        return HStack(spacing: 8) {
+            Button { vm.showList(.autonomous) } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: pendGates > 0 ? "shield.lefthalf.filled.badge.checkmark" : "sparkles")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(pendGates > 0 ? .orange : .accentColor)
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        Text(headline)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(pendGates > 0 ? .orange : GlassPalette.primaryLabel)
+                            .lineLimit(1)
+                        Text(subtitle)
+                            .font(.system(size: 10.5))
+                            .foregroundColor(GlassPalette.secondaryLabel)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(subtitle)
+
+            Button { vm.showList(.learning) } label: {
+                HStack(spacing: 3.5) {
+                    Image(systemName: "book.closed")
+                        .font(.system(size: 9.5, weight: .medium))
+                    Text(pendLearning > 0 ? "回顾 · 待审 \(pendLearning)" : "学习回顾")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .foregroundColor(pendLearning > 0 ? .orange : GlassPalette.primaryLabel)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule().fill(
+                        pendLearning > 0
+                            ? Color.orange.opacity(colorScheme == .dark ? 0.20 : 0.13)
+                            : GlassPalette.microCapsuleFill(colorScheme)
+                    )
+                )
+            }
+            .buttonStyle(.plain)
+            .help(today?.headline ?? "查看近 7 天学习回顾与待复核候选经验")
         }
-        .buttonStyle(.plain)
-        .help(subtitle)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8.5)
+        .liquidDroplet(cornerRadius: 14, emphasized: hasAttention)
     }
 
-    private func frequentKnowledgeSection(_ snap: MenuBarSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                if !snap.frequent_knowledge.isEmpty {
-                    Text("常用经验").font(.subheadline.weight(.semibold))
-                }
-                Button { vm.showList(.catalog(.memo)) } label: {
-                    Label("全部知识", systemImage: "books.vertical")
-                }
-                .help("浏览全部经验、流程和证据。首页只展示标题清楚、近 30 天至少被 3 个不同会话主动调用的条目。")
-                Spacer()
-                Button("24h 命中 \(snap.totals.today_hits) · 累计 \(snap.totals.total_hits) 次") { vm.openHitsBreakdown() }
+    private func quickKnowledgeBar(_ snap: MenuBarSnapshot) -> some View {
+        HStack {
+            Button { vm.showList(.catalog(.memo)) } label: {
+                Label("全部知识 (\(snap.totals.memos + snap.totals.claims + snap.totals.solutions))", systemImage: "books.vertical")
             }
-            .buttonStyle(.link)
-            .font(.caption)
-            ForEach(snap.frequent_knowledge) { item in
-                FrequentKnowledgeButton(item: item) {
-                    vm.openKnowledgeDetail(kind: item.kind.rawValue, subject: item.subject,
-                                           workspace: item.workspace, fallbackTitle: item.title)
-                }
-            }
+            .help("浏览全部本地经验、实证与自动化契约")
+            Spacer()
+            Button("24h 命中 \(snap.totals.today_hits) · 累计 \(snap.totals.total_hits) 次") { vm.openHitsBreakdown() }
         }
+        .buttonStyle(.link)
+        .font(.caption)
     }
 
     private func emptyState(icon: String, title: String, subtitle: String) -> some View {
@@ -6613,25 +6651,31 @@ struct DashboardPopoverView: View {
             Rectangle()
                 .fill(Color.white.opacity(colorScheme == .dark ? 0.12 : 0.45))
                 .frame(height: 0.6)
-            HStack(spacing: 5.5) {
-                LiquidCapsuleButton(
-                    title: "门户",
-                    systemImage: "safari",
-                    disabled: vm.isBusyAction,
-                    action: { vm.openPortal() }
-                )
-                LiquidCapsuleButton(
-                    title: "隔空投送",
-                    systemImage: "airplayaudio",
-                    disabled: vm.isBusyAction,
-                    action: { vm.shareBundleViaAirDrop() }
-                )
-                LiquidCapsuleButton(
-                    title: "导入包",
-                    systemImage: "square.and.arrow.down",
-                    disabled: vm.isBusyAction,
-                    action: { vm.pickAndImportBundle() }
-                )
+            HStack(spacing: 6) {
+                Menu {
+                    Button("打开本地门户（HTML）") { vm.openPortal() }
+                    Button("隔空投送 .noomesh 经验包") { vm.shareBundleViaAirDrop() }
+                    Button("导入 .noomesh 经验包…") { vm.pickAndImportBundle() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 10.5, weight: .medium))
+                        Text("更多")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundColor(GlassPalette.primaryLabel)
+                    .padding(.horizontal, 9.5)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(GlassPalette.microCapsuleFill(colorScheme)))
+                    .overlay(
+                        Capsule().strokeBorder(GlassPalette.specularRimGradient(colorScheme), lineWidth: 0.55)
+                    )
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .disabled(vm.isBusyAction)
+                .help("导出本地门户、隔空投送或导入 .noomesh 经验包")
+
                 LiquidCapsuleButton(
                     title: "整理",
                     systemImage: "arrow.triangle.2.circlepath",

@@ -130,6 +130,10 @@ def _clean_task_title(raw_title: str) -> str:
         ]
         text = "\n".join(lines_after).strip()
 
+    # Strip local file:// markdown links (e.g. pasted Screenshot attachments) before extracting human request
+    had_file_attachment = bool(re.search(r"file://", text, flags=re.I))
+    text = re.sub(r"\[[^\]]*\]\(file://[^)\s]+\)", " ", text, flags=re.I)
+    text = re.sub(r"file://\S+", " ", text, flags=re.I)
     # Convert markdown links [label](url) -> label
     text = re.sub(r"\[([^\]]+)\]\(https?://[^)\s]+\)", r"\1", text)
     # Compact Azure DevOps / GitHub PR, WorkItem, and Incident URLs into crisp human badges
@@ -150,6 +154,8 @@ def _clean_task_title(raw_title: str) -> str:
         if len(ln) >= 2:
             chosen = ln
             break
+    if not chosen and had_file_attachment:
+        return "附截图对话"
     return chosen[:96]
 
 
@@ -857,6 +863,13 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
         display = title
         if topic and topic != row["workspace"] and not projects and not curated_display:
             display = f"[{topic}] {display}"
+        updated_ts = parsed(row["updated_at"])
+        stale_active = bool(
+            row["state"] == "active"
+            and updated_ts is not None
+            and (clock - updated_ts).total_seconds() > 1800
+        )
+        effective_state = "active" if (row["state"] == "active" and not stale_active) else "idle"
         sessions_out.append({
             "session": sid,
             "session_short": "#" + sid[:8],
@@ -868,7 +881,7 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
             "directory_workspace": row["workspace"],
             "chat_workspace": topic,
             "title": display,
-            "state": "active" if row["state"] == "active" else "idle",
+            "state": effective_state,
             "last_query": session_queries.get(sid, ""),
             "knowledge_used": knowledge_used,
             "saved_tokens": sess_saved,
