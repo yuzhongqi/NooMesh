@@ -1395,6 +1395,57 @@ class MenuBarDashboardTests(unittest.TestCase):
         self.assertEqual(snap["host"]["last_dream_at"], ts)
         self.assertNotEqual(snap["host"]["last_dream_ago"], "尚无记录")
 
+    def test_menubar_snapshot_surfaces_autonomous_learning_dpo_candidates_and_watchlist(self):
+        from local_learning_runtime.dpo_metabolism import synthesize_rulepack_candidates
+        from local_learning_runtime.learning import authorize
+        from local_learning_runtime.repo_post_training import (
+            extract_dpo_pair_from_hunks,
+            ingest_preference_pairs,
+        )
+        from local_learning_runtime.self_pr_retrospect import watch_self_pull_request
+
+        authorize(self.store, ["demo/android"], True)
+        pairs = [
+            extract_dpo_pair_from_hunks(
+                f"gh-pr-{i}",
+                "app/src/main/java/Demo.kt",
+                f"Do not call GlobalScope.launch directly in Demo (PR {i}); use viewModelScope.",
+                line=10,
+                rejected_snippet=f"GlobalScope.launch {{ run{i}() }}",
+                chosen_snippet=f"viewModelScope.launch {{ run{i}() }}",
+                origin="self_pr_rework" if i == 1 else "team_pr",
+                completed_at=f"2026-12-2{i}T00:00:00Z",
+            )
+            for i in range(1, 4)
+        ]
+        ingest_preference_pairs(
+            self.store,
+            "demo/android",
+            {"schema": "llr.preference_pair_batch.v1", "pairs": pairs},
+            approve=True,
+        )
+        synthesize_rulepack_candidates(self.store, "demo/android", min_support_prs=3, apply=True)
+        watch_self_pull_request(self.store, "demo/android", "github.com/acme/demo", 55, initial_head_sha="a" * 40)
+
+        snap = menubar_snapshot(self.store)
+        auto = snap["autonomous_learning"]
+        self.assertEqual(auto["dpo_active_total"], 3)
+        self.assertEqual(auto["dpo_self_rework_total"], 1)
+        self.assertGreaterEqual(auto["pending_candidates_total"], 1)
+        self.assertEqual(auto["open_watched_prs_total"], 1)
+        self.assertEqual(auto["watched_prs"][0]["pr_number"], 55)
+        self.assertTrue(auto["pending_candidates"][0]["spec_sha256"])
+        self.assertEqual(auto["pending_candidates"][0]["rule_kind"], "forbidden_pattern_in_layer")
+        self.assertIn("GlobalScope", auto["pending_candidates"][0]["rule_pattern"])
+        self.assertTrue(auto["pending_candidates"][0]["layer_paths"])
+
+        ws_entry = next(w for w in snap["workspaces"] if w["id"] == "demo/android")
+        self.assertEqual(ws_entry["dpo_active"], 3)
+        self.assertEqual(ws_entry["dpo_self_rework"], 1)
+        self.assertGreaterEqual(ws_entry["pending_rulepack_candidates"], 1)
+        self.assertEqual(ws_entry["open_watched_prs"], 1)
+        self.assertFalse(ws_entry["pr_collector_enabled"])
+
     def test_probe_turn_tokens_reverse_tail_scan_matches_forward_reference_and_utf8_boundaries(self):
         import time as _time
         from local_learning_runtime.tokens import _probe_turn_tokens_from_file

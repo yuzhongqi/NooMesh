@@ -175,6 +175,52 @@ struct WorkspaceSummaryItem: Decodable, Identifiable, Equatable {
     let solutions: Int
     let total_knowledge: Int
     let open_sessions: Int
+    let dpo_active: Int?
+    let dpo_stale: Int?
+    let dpo_self_rework: Int?
+    let pending_rulepack_candidates: Int?
+    let pr_collector_enabled: Bool?
+    let pr_collector_provider: String?
+    let open_watched_prs: Int?
+}
+
+struct PendingRulepackCandidateItem: Decodable, Identifiable, Equatable {
+    var id: String { "\(workspace):\(candidate_id)" }
+    let workspace: String
+    let candidate_id: String
+    let category: String
+    let cluster_key: String
+    let support_pr_count: Int
+    let precision_score: Double
+    let title: String
+    let rule_kind: String?
+    let rule_pattern: String?
+    let layer_paths: [String]?
+    let spec_sha256: String
+}
+
+struct WatchedPrItem: Decodable, Identifiable, Equatable {
+    var id: String { "\(workspace):\(repository):\(pr_number)" }
+    let workspace: String
+    let repository: String
+    let pr_number: Int
+    let distilled_count: Int
+    let updated_ago: String
+}
+
+struct AutonomousLearningSnapshot: Decodable, Equatable {
+    let dpo_active_total: Int
+    let dpo_stale_total: Int
+    let dpo_self_rework_total: Int
+    let pending_candidates_total: Int
+    let pending_candidates: [PendingRulepackCandidateItem]
+    let open_watched_prs_total: Int
+    let watched_prs: [WatchedPrItem]
+    let retrospected_prs_7d: Int
+    let total_rework_7d: Int
+    let avg_rework_per_pr_7d: Double
+    let repeat_category_hits_7d: Int
+    let enabled_collectors_count: Int
 }
 
 struct GasGaugeSnapshot: Decodable, Equatable {
@@ -329,6 +375,7 @@ struct MenuBarSnapshot: Decodable, Equatable {
     let host: HostStatusSnapshot
     let totals: TotalsSnapshot
     let workspaces: [WorkspaceSummaryItem]?
+    let autonomous_learning: AutonomousLearningSnapshot?
     let gas_gauge: GasGaugeSnapshot
     let time_gauge: TimeGaugeSnapshot?
     let investigation_time: InvestigationSummary?
@@ -354,7 +401,14 @@ struct MenuBarSnapshot: Decodable, Equatable {
                 claims: 0,
                 solutions: 0,
                 total_knowledge: 0,
-                open_sessions: 0
+                open_sessions: 0,
+                dpo_active: nil,
+                dpo_stale: nil,
+                dpo_self_rework: nil,
+                pending_rulepack_candidates: nil,
+                pr_collector_enabled: nil,
+                pr_collector_provider: nil,
+                open_watched_prs: nil
             )
         }
     }
@@ -368,6 +422,7 @@ struct MenuBarSnapshot: Decodable, Equatable {
             && host == other.host
             && totals == other.totals
             && workspaces == other.workspaces
+            && autonomous_learning == other.autonomous_learning
             && gas_gauge == other.gas_gauge
             && time_gauge == other.time_gauge
             && investigation_time == other.investigation_time
@@ -498,12 +553,13 @@ struct KnowledgeCatalog: Decodable {
 }
 
 enum DashboardList: Equatable {
-    case overview, hits, time, teams, feishu, dream, workspaces, learning, catalog(KnowledgeCategory)
+    case overview, hits, time, teams, feishu, dream, workspaces, learning, autonomous, catalog(KnowledgeCategory)
 
     var backTitle: String {
         switch self {
         case .overview: return "返回首页"
         case .learning: return "返回学习回顾"
+        case .autonomous: return "返回自主项目经验"
         case .hits: return "返回 24h 明细"
         case .time: return "返回时间明细"
         case .teams: return "返回 Teams 接力"
@@ -1120,6 +1176,166 @@ final class DashboardViewModel: ObservableObject {
                 self?.isBusyAction = false
                 self?.showTemporaryToast("已完成离线锚点巡检与整理")
                 self?.refreshNow()
+            }
+        }
+    }
+
+    func togglePrCollector(workspace: String, enable: Bool) {
+        guard !isBusyAction else { return }
+        isBusyAction = true
+        toastMessage = enable ? "正在开启 \(workspace) 自动 PR 采集…" : "正在关闭 \(workspace) 自动 PR 采集…"
+        let localCLI = cli
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let args = ["pr-collector", enable ? "enable" : "disable", "--workspace", workspace, "--approve"]
+            let data = localCLI.executeJSON(args)
+            let ok: Bool = {
+                guard let data = data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let st = obj["status"] as? String else { return false }
+                return st == "ENABLED" || st == "DISABLED" || st == "NOT_FOUND"
+            }()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isBusyAction = false
+                self.showTemporaryToast(
+                    ok ? (enable ? "已开启 \(workspace) 自动采集 PR 经验" : "已关闭 \(workspace) 自动采集")
+                       : "操作失败：请确认该目录为 GitHub/ADO 仓库"
+                )
+                self.refreshDashboardAndList()
+            }
+        }
+    }
+
+    func runPrCollectorNow(workspace: String) {
+        guard !isBusyAction else { return }
+        isBusyAction = true
+        toastMessage = "正在增量拉取 \(workspace) 近期合入 PR…"
+        let localCLI = cli
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let data = localCLI.executeJSON(["pr-collector", "run", "--workspace", workspace, "--max-prs", "10"])
+            let msg: String = {
+                guard let data = data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let st = obj["status"] as? String else { return "增量拉取失败，请检查网络或 CLI 登录状态" }
+                if st.hasPrefix("SKIPPED_") {
+                    return "已跳过：\(obj["reason"] as? String ?? st)"
+                }
+                let prs = obj["scanned_prs"] as? Int ?? 0
+                let pairs = obj["distilled_pairs"] as? Int ?? 0
+                return "完成：扫过 \(prs) 个新 PR，沉淀 \(pairs) 条 DPO 经验"
+            }()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isBusyAction = false
+                self.showTemporaryToast(msg)
+                self.refreshDashboardAndList()
+            }
+        }
+    }
+
+    func reconcileDpoNow(workspace: String) {
+        guard !isBusyAction else { return }
+        isBusyAction = true
+        toastMessage = "正在体检 \(workspace) DPO 活性与硬门禁草稿…"
+        let localCLI = cli
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let data = localCLI.executeJSON(["repo-prior", "reconcile", "--workspace", workspace, "--apply", "--approve"])
+            let msg: String = {
+                guard let data = data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let meta = obj["metabolism"] as? [String: Any],
+                      let promo = obj["rulepack_promotion"] as? [String: Any] else { return "DPO 体检失败" }
+                let act = meta["active"] as? Int ?? 0
+                let st = meta["stale"] as? Int ?? 0
+                let pend = promo["pending_total"] as? Int ?? 0
+                return "体检完成：活跃 \(act) · 过时 \(st) · 待审门禁 \(pend)"
+            }()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isBusyAction = false
+                self.showTemporaryToast(msg)
+                self.refreshDashboardAndList()
+            }
+        }
+    }
+
+    func approveRulepackCandidate(workspace: String, candidateId: String, specSha256: String, severity: String) {
+        guard !isBusyAction else { return }
+        isBusyAction = true
+        toastMessage = "正在升格为 \(severity) 硬门禁…"
+        let localCLI = cli
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let data = localCLI.executeJSON([
+                "rulepack-candidates", "approve", candidateId,
+                "--workspace", workspace,
+                "--severity", severity,
+                "--expected-spec-sha256", specSha256,
+                "--approve"
+            ])
+            let ok: Bool = {
+                guard let data = data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+                return (obj["status"] as? String) == "APPROVED"
+            }()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isBusyAction = false
+                self.showTemporaryToast(ok ? "已批准并生效为 \(severity) 结构门禁" : "批准失败（草稿可能已变更，请刷新后重试）")
+                self.refreshDashboardAndList()
+            }
+        }
+    }
+
+    func dismissRulepackCandidate(workspace: String, candidateId: String) {
+        guard !isBusyAction else { return }
+        isBusyAction = true
+        toastMessage = "正在忽略此门禁草稿…"
+        let localCLI = cli
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let data = localCLI.executeJSON([
+                "rulepack-candidates", "dismiss", candidateId,
+                "--workspace", workspace, "--approve"
+            ])
+            let ok: Bool = {
+                guard let data = data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+                return (obj["status"] as? String) == "DISMISSED"
+            }()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isBusyAction = false
+                self.showTemporaryToast(ok ? "已忽略该候选规则" : "忽略失败")
+                self.refreshDashboardAndList()
+            }
+        }
+    }
+
+    func retrospectSelfPrNow(workspace: String, repository: String, prNumber: Int) {
+        guard !isBusyAction else { return }
+        isBusyAction = true
+        toastMessage = "正在复盘 PR #\(prNumber) 评审返工…"
+        let localCLI = cli
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var args = ["pr-retrospect", "run", "--workspace", workspace, "--pr", String(prNumber)]
+            if !repository.isEmpty {
+                args += ["--repository", repository]
+            }
+            let data = localCLI.executeJSON(args)
+            let msg: String = {
+                guard let data = data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let st = obj["status"] as? String else { return "复盘失败，请检查网络或 CLI 鉴权" }
+                if st == "OK" || st == "PARTIAL" {
+                    let pairs = obj["distilled_pairs"] as? Int ?? 0
+                    return "PR #\(prNumber) 复盘完成：沉淀 \(pairs) 条高权重返工经验"
+                }
+                return "复盘跳过：\(obj["reason"] as? String ?? st)"
+            }()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isBusyAction = false
+                self.showTemporaryToast(msg)
+                self.refreshDashboardAndList()
             }
         }
     }
@@ -5185,6 +5401,14 @@ struct AutoDreamGuideView: View {
                                 disabled: vm.isBusyAction,
                                 action: { vm.runDreamPass() }
                             )
+                            if let ws = vm.snapshot?.primary_workspace, !ws.isEmpty {
+                                LiquidCapsuleButton(
+                                    title: "体检 DPO",
+                                    systemImage: "heart.text.square",
+                                    disabled: vm.isBusyAction,
+                                    action: { vm.reconcileDpoNow(workspace: ws) }
+                                )
+                            }
                             Spacer()
                         }
                         .padding(.top, 2)
@@ -5202,6 +5426,8 @@ struct AutoDreamGuideView: View {
                                   body: "清理已删除或废弃节点的引用，保持渐进式 L0~L3 上下文干净紧凑。")
                         bulletRow(num: "3", title: "排障翻盘与耗时账本同步",
                                   body: "汇总近期 fail → pass 排障记录并结算 Hook 排查时间统计。")
+                        bulletRow(num: "4", title: "DPO 新陈代谢、PR 增量蒸馏与门禁提炼",
+                                  body: "自动验活/淘汰失效 DPO、拉取新合入 PR 与自己 PR 返工，并将高频反模式经零误报回测草拟为待审硬门禁。")
                     }
                     .padding(12)
                     .liquidDroplet(cornerRadius: 14)
@@ -5613,10 +5839,367 @@ struct WorkspaceListView: View {
                             : (item.authorized ? GlassPalette.onlineDot : GlassPalette.tertiaryLabel)
                     )
                 }
+
+                if item.exists && item.authorized {
+                    let dpoActive = item.dpo_active ?? 0
+                    let dpoStale = item.dpo_stale ?? 0
+                    let pendCand = item.pending_rulepack_candidates ?? 0
+                    let collectorOn = item.pr_collector_enabled ?? false
+                    let autoDreamOn = vm.snapshot?.host.auto_dream ?? false
+                    let collectorPaused = collectorOn && !autoDreamOn
+                    HStack(spacing: 6) {
+                        if dpoActive > 0 || dpoStale > 0 || pendCand > 0 {
+                            Text(
+                                "DPO \(dpoActive)"
+                                + (dpoStale > 0 ? " · 过时 \(dpoStale)" : "")
+                                + (pendCand > 0 ? " · 待审门禁 \(pendCand)" : "")
+                            )
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundColor(pendCand > 0 ? .orange : GlassPalette.secondaryLabel)
+                            .lineLimit(1)
+                        } else {
+                            Text("自主 PR 经验")
+                                .font(.system(size: 9.5))
+                                .foregroundColor(GlassPalette.tertiaryLabel)
+                        }
+                        Spacer(minLength: 4)
+                        Button(action: {
+                            if collectorPaused {
+                                vm.showList(.dream)
+                            } else {
+                                vm.togglePrCollector(workspace: item.id, enable: !collectorOn)
+                            }
+                        }) {
+                            HStack(spacing: 3.5) {
+                                Circle()
+                                    .fill(
+                                        collectorPaused
+                                            ? Color.orange
+                                            : (collectorOn ? GlassPalette.onlineDot : GlassPalette.standbyDot)
+                                    )
+                                    .frame(width: 5.5, height: 5.5)
+                                Text(
+                                    collectorPaused
+                                        ? "采集暂停(未点亮🌙)"
+                                        : (collectorOn ? "自动采集 PR: 开" : "自动采集 PR: 关")
+                                )
+                                .font(.system(size: 9.5, weight: .medium))
+                            }
+                            .foregroundColor(collectorPaused ? .orange : (collectorOn ? GlassPalette.primaryLabel : GlassPalette.secondaryLabel))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(GlassPalette.microCapsuleFill(colorScheme)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vm.isBusyAction)
+                        .help(
+                            collectorPaused
+                                ? "PR 采集器已注册，但空闲自动整理未开启 · 点击前往一键点亮 🌙"
+                                : (collectorOn ? "点击关闭后台自动拉取新合入 PR 蒸馏 DPO" : "点击授权开启后台无人值守增量采集 PR 经验")
+                        )
+
+                        Button(action: {
+                            vm.runPrCollectorNow(workspace: item.id)
+                        }) {
+                            Text("立即拉取")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundColor(.accentColor)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(GlassPalette.microCapsuleFill(colorScheme)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vm.isBusyAction)
+                        .help("立即增量拉取该仓库最新合入 PR 并蒸馏 DPO")
+                    }
+                    .padding(.top, 2)
+                }
             }
         }
         .padding(11.5)
         .liquidDroplet(cornerRadius: 14, emphasized: item.is_primary, activeRim: item.open_sessions > 0)
+    }
+}
+
+struct AutonomousLearningView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject var vm: DashboardViewModel
+
+    var body: some View {
+        let auto = vm.snapshot?.autonomous_learning
+        let primaryWs = vm.snapshot?.primary_workspace ?? ""
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                LiquidCapsuleButton(
+                    title: "返回概览",
+                    systemImage: "chevron.left",
+                    disabled: false,
+                    action: { vm.showList(.overview) }
+                )
+                Spacer()
+                Text("自主项目经验")
+                    .font(.headline)
+            }
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 10) {
+                    // 1. Weekly rework convergence + DPO health card
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Image(systemName: "chart.line.downtrend.xyaxis")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.accentColor)
+                            Text("项目经验与返工收敛（近 7 天）")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundColor(GlassPalette.primaryLabel)
+                            Spacer()
+                        }
+
+                        let activeTotal = auto?.dpo_active_total ?? 0
+                        let staleTotal = auto?.dpo_stale_total ?? 0
+                        let selfTotal = auto?.dpo_self_rework_total ?? 0
+                        let retro7d = auto?.retrospected_prs_7d ?? 0
+                        let avgRework = auto?.avg_rework_per_pr_7d ?? 0.0
+                        let repeatHits = auto?.repeat_category_hits_7d ?? 0
+                        let collectors = auto?.enabled_collectors_count ?? 0
+
+                        HStack(spacing: 10) {
+                            metricPill(title: "活跃 DPO", value: "\(activeTotal)", accent: GlassPalette.onlineDot)
+                            metricPill(title: "自返工沉淀", value: "\(selfTotal)", accent: .accentColor)
+                            metricPill(
+                                title: "7d 均返工/PR",
+                                value: retro7d > 0 ? String(format: "%.1f", avgRework) : "—",
+                                accent: (retro7d > 0 && avgRework <= 1.0) ? GlassPalette.onlineDot : .orange
+                            )
+                        }
+
+                        Text(
+                            "过时 DPO \(staleTotal) 条 · 已启自动 PR 采集 \(collectors) 仓 · 近 7 天已复盘 \(retro7d) 个 PR（同类复发 \(repeatHits) 次）"
+                        )
+                        .font(.system(size: 10.5))
+                        .foregroundColor(GlassPalette.secondaryLabel)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                        HStack(spacing: 8) {
+                            if !primaryWs.isEmpty {
+                                LiquidCapsuleButton(
+                                    title: "体检 DPO",
+                                    systemImage: "heart.text.square",
+                                    disabled: vm.isBusyAction,
+                                    action: { vm.reconcileDpoNow(workspace: primaryWs) }
+                                )
+                            }
+                            LiquidCapsuleButton(
+                                title: "管理工作区采集开关",
+                                systemImage: "folder.badge.gearshape",
+                                disabled: false,
+                                action: { vm.showList(.workspaces) }
+                            )
+                            Spacer()
+                        }
+                    }
+                    .padding(12)
+                    .liquidDroplet(cornerRadius: 14, emphasized: true)
+
+                    // 2. Pending zero-FP rulepack promotion candidates
+                    VStack(alignment: .leading, spacing: 8) {
+                        let candidates = auto?.pending_candidates ?? []
+                        HStack {
+                            Image(systemName: "shield.lefthalf.filled.badge.checkmark")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(candidates.isEmpty ? GlassPalette.secondaryLabel : .orange)
+                            Text("待审硬门禁草稿 (\(auto?.pending_candidates_total ?? 0))")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundColor(GlassPalette.primaryLabel)
+                            Spacer()
+                        }
+
+                        if candidates.isEmpty {
+                            Text("当前没有待审草稿。当同一反模式在 ≥3 个独立 PR 中反复出现且通过历史零误报回测后，会自动浮现于此等待你一键批准。")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(GlassPalette.secondaryLabel)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            ForEach(candidates) { cand in
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(spacing: 6) {
+                                        Text(cand.workspace)
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                            .foregroundColor(.accentColor)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1.5)
+                                            .background(Capsule().fill(GlassPalette.microCapsuleFill(colorScheme)))
+                                        Text("复现 \(cand.support_pr_count) PR · 0 误报")
+                                            .font(.system(size: 9.5, weight: .medium))
+                                            .foregroundColor(GlassPalette.onlineDot)
+                                        Spacer()
+                                    }
+                                    Text(cand.title)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundColor(GlassPalette.primaryLabel)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    if let kind = cand.rule_kind, !kind.isEmpty {
+                                        let scopeText = (cand.layer_paths ?? []).isEmpty
+                                            ? "全局源码"
+                                            : (cand.layer_paths ?? []).joined(separator: ", ")
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("规则类型：\(kind) · 范围：\(scopeText)")
+                                                .font(.system(size: 9.5))
+                                                .foregroundColor(GlassPalette.secondaryLabel)
+                                            if let pat = cand.rule_pattern, !pat.isEmpty {
+                                                Text("匹配断言：\(pat)")
+                                                    .font(.system(size: 9.5, design: .monospaced))
+                                                    .foregroundColor(GlassPalette.primaryLabel)
+                                                    .textSelection(.enabled)
+                                            }
+                                        }
+                                        .padding(6)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                .fill(Color.black.opacity(colorScheme == .dark ? 0.22 : 0.05))
+                                        )
+                                    }
+                                    HStack(spacing: 6) {
+                                        Button("批准 WARN") {
+                                            vm.approveRulepackCandidate(
+                                                workspace: cand.workspace,
+                                                candidateId: cand.candidate_id,
+                                                specSha256: cand.spec_sha256,
+                                                severity: "WARN"
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3.5)
+                                        .background(Capsule().fill(Color.accentColor))
+                                        .disabled(vm.isBusyAction)
+
+                                        Button("升格阻断 ERROR") {
+                                            vm.approveRulepackCandidate(
+                                                workspace: cand.workspace,
+                                                candidateId: cand.candidate_id,
+                                                specSha256: cand.spec_sha256,
+                                                severity: "ERROR"
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundColor(.orange)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3.5)
+                                        .background(Capsule().fill(Color.orange.opacity(colorScheme == .dark ? 0.20 : 0.12)))
+                                        .disabled(vm.isBusyAction)
+
+                                        Spacer()
+
+                                        Button("忽略") {
+                                            vm.dismissRulepackCandidate(
+                                                workspace: cand.workspace,
+                                                candidateId: cand.candidate_id
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundColor(GlassPalette.secondaryLabel)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3.5)
+                                        .background(Capsule().fill(GlassPalette.microCapsuleFill(colorScheme)))
+                                        .disabled(vm.isBusyAction)
+                                    }
+                                }
+                                .padding(9)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(GlassPalette.microCapsuleFill(colorScheme))
+                                )
+                            }
+                        }
+                    }
+                    .padding(12)
+                    .liquidDroplet(cornerRadius: 14)
+
+                    // 3. Active watched self PRs
+                    VStack(alignment: .leading, spacing: 8) {
+                        let watched = auto?.watched_prs ?? []
+                        HStack {
+                            Image(systemName: "arrow.triangle.pull")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.accentColor)
+                            Text("盯盘中的个人 PR (\(auto?.open_watched_prs_total ?? 0))")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundColor(GlassPalette.primaryLabel)
+                            Spacer()
+                        }
+
+                        if watched.isEmpty {
+                            Text("会话里创建或关联 PR 后会自动进入盯盘；合并后自动复盘返工评论，也可随时手动触发复盘。")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(GlassPalette.secondaryLabel)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            ForEach(watched) { pr in
+                                HStack(spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("#\(pr.pr_number) · \(pr.workspace)")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundColor(GlassPalette.primaryLabel)
+                                        Text("\(pr.repository) · 更新于 \(pr.updated_ago)")
+                                            .font(.system(size: 9.5))
+                                            .foregroundColor(GlassPalette.secondaryLabel)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    Spacer()
+                                    Button("立即复盘") {
+                                        vm.retrospectSelfPrNow(
+                                            workspace: pr.workspace,
+                                            repository: pr.repository,
+                                            prNumber: pr.pr_number
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundColor(.accentColor)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3.5)
+                                    .background(Capsule().fill(GlassPalette.microCapsuleFill(colorScheme)))
+                                    .disabled(vm.isBusyAction)
+                                }
+                                .padding(8)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(GlassPalette.microCapsuleFill(colorScheme))
+                                )
+                            }
+                        }
+                    }
+                    .padding(12)
+                    .liquidDroplet(cornerRadius: 14)
+                }
+            }
+        }
+    }
+
+    private func metricPill(title: String, value: String, accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.system(size: 9.5))
+                .foregroundColor(GlassPalette.secondaryLabel)
+            Text(value)
+                .font(.system(size: 14, weight: .semibold, design: .rounded))
+                .foregroundColor(accent)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(GlassPalette.microCapsuleFill(colorScheme))
+        )
     }
 }
 
@@ -5683,6 +6266,9 @@ struct DashboardPopoverView: View {
         case .learning:
             LearningHomeView(vm: vm)
                 .transition(.move(edge: .trailing).combined(with: .opacity))
+        case .autonomous:
+            AutonomousLearningView(vm: vm)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
         case .catalog(let kind):
             KnowledgeCatalogView(vm: vm, kind: kind)
                 .id(kind)
@@ -5692,6 +6278,12 @@ struct DashboardPopoverView: View {
                 headerSection
                 if let snap = vm.snapshot {
                     learningEntry(snap)
+                    if let auto = snap.autonomous_learning,
+                       (auto.dpo_active_total > 0 || auto.dpo_stale_total > 0
+                        || auto.pending_candidates_total > 0 || auto.open_watched_prs_total > 0
+                        || auto.retrospected_prs_7d > 0 || auto.enabled_collectors_count > 0) {
+                        autonomousLearningEntry(auto)
+                    }
                     frequentKnowledgeSection(snap)
                     if let tg = snap.time_gauge {
                         HStack(spacing: 8) {
@@ -5927,6 +6519,45 @@ struct DashboardPopoverView: View {
         }
         .buttonStyle(.plain)
         .help(today?.headline ?? fallback)
+    }
+
+    private func autonomousLearningEntry(_ auto: AutonomousLearningSnapshot) -> some View {
+        let pend = auto.pending_candidates_total
+        let watched = auto.open_watched_prs_total
+        let subtitle: String = {
+            if pend > 0 {
+                return "有 \(pend) 条高频反模式已通过零误报回测，点击一键审批升格硬门禁"
+            }
+            if watched > 0 {
+                return "正在盯盘 \(watched) 个个人 PR · 近 7 天均返工 \(String(format: "%.1f", auto.avg_rework_per_pr_7d)) 条/PR"
+            }
+            return "已沉淀 \(auto.dpo_active_total) 条代码对比 DPO · 自动采集已启用 \(auto.enabled_collectors_count) 个仓库"
+        }()
+        return Button { vm.showList(.autonomous) } label: {
+            HStack(spacing: 8) {
+                Image(systemName: pend > 0 ? "shield.lefthalf.filled.badge.checkmark" : "sparkles")
+                    .foregroundColor(pend > 0 ? .orange : .accentColor)
+                VStack(alignment: .leading, spacing: 2.5) {
+                    Text(
+                        "自主项目经验 · DPO \(auto.dpo_active_total)"
+                        + (pend > 0 ? " · 待审门禁 \(pend)" : "")
+                        + (watched > 0 ? " · 盯盘 PR \(watched)" : "")
+                    )
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(pend > 0 ? .orange : GlassPalette.primaryLabel)
+                    Text(subtitle)
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.caption)
+            }
+            .padding(.horizontal, 11).padding(.vertical, 7.5)
+            .liquidDroplet(cornerRadius: 14, emphasized: pend > 0)
+        }
+        .buttonStyle(.plain)
+        .help(subtitle)
     }
 
     private func frequentKnowledgeSection(_ snap: MenuBarSnapshot) -> some View {
