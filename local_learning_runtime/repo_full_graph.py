@@ -53,17 +53,26 @@ def has_materialized_graph(store: Store, workspace: str) -> bool:
 
 
 def _module_owner_fn(modules: Sequence[Dict[str, Any]]):
-    ordered = sorted(
-        ((m["path"].strip("/"), m["name"]) for m in modules if m.get("path")),
-        key=lambda item: (-len(item[0]), item[0]),
-    )
+    root_mod: Optional[str] = None
+    specific = []
+    for m in modules:
+        raw_path = m.get("path")
+        if not raw_path:
+            continue
+        clean_p = raw_path.strip("/")
+        if clean_p in ("", "."):
+            if root_mod is None:
+                root_mod = m["name"]
+        else:
+            specific.append((clean_p, m["name"]))
+    ordered = sorted(specific, key=lambda item: (-len(item[0]), item[0]))
 
     def owner(rel_path: str) -> Optional[str]:
         norm = rel_path.strip("/")
         for mod_path, mod_name in ordered:
             if norm == mod_path or norm.startswith(mod_path + "/"):
                 return mod_name
-        return None
+        return root_mod
 
     return owner
 
@@ -99,13 +108,16 @@ def materialize_graph(store: Store, workspace: str, *,
     nodes: Dict[str, Tuple[Any, ...]] = {}
     names: Dict[str, List[str]] = defaultdict(list)
     short_types: Dict[str, List[str]] = defaultdict(list)
+    objc_impl_nodes: Set[str] = set()
     file_node_ids: Dict[str, str] = {}
+    topo_mods: List[Dict[str, Any]] = list(topology.get("modules") or ())
+    owner_of = _module_owner_fn(topo_mods)
 
     def add_node(path: str, name: str, line: int, end: Optional[int],
                  node_role: str, parsed: str, flags: Dict[str, Any], module: str) -> str:
         key = _identity(workspace, path, name, line if name and parsed != "ast" else 0)
         qualified = ".".join(filter(None, (module, name)))
-        if parsed == "jvm" and not name:
+        if parsed in ("jvm", "swift", "objc") and not name:
             qualified = path
         while key in nodes:
             key = _identity(key, line)
@@ -117,7 +129,10 @@ def materialize_graph(store: Store, workspace: str, *,
             node_role, kind, parsed, canonical(flags),
         )
         names[qualified].append(key)
-        if name and (flags.get("class") or flags.get("declaration") in ("class", "interface", "struct", "enum")):
+        if flags.get("objc_impl"):
+            objc_impl_nodes.add(key)
+        if (name and not flags.get("objc_impl")
+                and (flags.get("class") or flags.get("declaration") in ("class", "interface", "protocol", "actor", "struct", "enum"))):
             short_types[short_name].append(key)
         return key
 
@@ -136,9 +151,55 @@ def materialize_graph(store: Store, workspace: str, *,
             if len(lines) < 32 and int(line) not in lines:
                 lines.append(int(line))
 
-    def unique_name(qualified: str) -> Optional[str]:
+    def unique_name(qualified: str, src_path: Optional[str] = None, *, prefer_same_file: bool = False) -> Optional[str]:
         matches = names.get(qualified)
-        return matches[0] if matches and len(matches) == 1 else None
+        if not matches:
+            return None
+        if len(matches) == 1:
+            return matches[0]
+        if prefer_same_file and src_path:
+            same_file = [k for k in matches if nodes[k][2] == src_path]
+            if len(same_file) == 1:
+                return same_file[0]
+        # Prefer Objective-C @interface header declarations over duplicate @implementation nodes.
+        non_impl = [k for k in matches if k not in objc_impl_nodes]
+        if len(non_impl) == 1:
+            return non_impl[0]
+        pool = non_impl or matches
+        if src_path:
+            same_file = [k for k in pool if nodes[k][2] == src_path]
+            if len(same_file) == 1:
+                return same_file[0]
+            src_mod = owner_of(src_path)
+            if src_mod:
+                same_mod = [k for k in pool if owner_of(nodes[k][2]) == src_mod]
+                if len(same_mod) == 1:
+                    return same_mod[0]
+        return None
+
+    def resolve_swift_qualified(target: str, src_path: str) -> Optional[str]:
+        """Resolve `Module.Type.method` against the named target module before falling back to unqualified `Type.method`."""
+        direct = unique_name(target, src_path)
+        if direct:
+            return direct
+        parts = target.split(".")
+        if len(parts) >= 2:
+            mod_hint = parts[0]
+            remainder = ".".join(parts[1:])
+            matches = names.get(remainder)
+            if matches:
+                non_impl = [k for k in matches if k not in objc_impl_nodes]
+                pool = non_impl or matches
+                norm_hint = re.sub(r"[^a-z0-9]", "", mod_hint.lower())
+                mod_filtered = [
+                    k for k in pool
+                    if (m := owner_of(nodes[k][2])) and re.sub(r"[^a-z0-9]", "", m.split(":")[-1].lower()) == norm_hint
+                ]
+                if len(mod_filtered) == 1:
+                    return mod_filtered[0]
+                if len(pool) == 1:
+                    return pool[0]
+        return None
 
     for path, body in files.items():
         parsed = str(body.get("parsed") or "metadata")
@@ -149,6 +210,15 @@ def materialize_graph(store: Store, workspace: str, *,
         for name, line, end, flags in body.get("definitions", ()):
             add_node(path, name, line, end, node_role, parsed, flags or {}, module)
 
+    # Link Objective-C @implementation nodes to their matching @interface header declarations
+    # so caller -> header -> implementation -> callee chains remain connected in the graph.
+    for impl_key in objc_impl_nodes:
+        impl_node = nodes[impl_key]
+        qualified = impl_node[3]
+        hdr_cands = [k for k in names.get(qualified, ()) if k not in objc_impl_nodes]
+        if len(hdr_cands) == 1:
+            add_edge(impl_key, hdr_cands[0], "implements", impl_node[2], impl_node[5])
+
     for path, body in files.items():
         module = str(body.get("module") or "")
         prefix = module + "." if module else ""
@@ -156,30 +226,33 @@ def materialize_graph(store: Store, workspace: str, *,
         parsed = str(body.get("parsed") or "metadata")
         node_role = str(body.get("role") or "source")
         jvm = parsed == "jvm"
+        native_structured = parsed in ("jvm", "swift", "objc")
 
-        if body.get("entry") and node_role == "source" and jvm:
+        if body.get("entry") and node_role == "source" and native_structured:
             for name, line, _, flags in body.get("definitions", ()):
                 if (flags or {}).get("entry"):
-                    entry_id = unique_name(prefix + name)
+                    entry_id = unique_name(prefix + name, path)
                     if entry_id:
                         add_edge(file_id, entry_id, "entry", path, line)
         for target, line in body.get("scripts", ()):
-            dest = unique_name(target)
+            dest = unique_name(target, path)
             if dest:
                 add_edge(file_id, dest, "entry", path, line)
         for target, line in body.get("imports", ()):
-            dest = unique_name(target)
-            if not dest and not jvm:
-                dest = unique_name(target.rpartition(".")[0])
+            dest = unique_name(target, path)
+            if not dest and not native_structured:
+                dest = unique_name(target.rpartition(".")[0], path)
             if dest:
                 add_edge(file_id, dest, "imports", path, line)
         for scope, target, line in body.get("bases", ()):
-            src = unique_name(prefix + scope) if scope else None
+            src = unique_name(prefix + scope, path) if scope else None
+            if not src and scope and parsed in ("swift", "objc") and "." in scope:
+                src = unique_name(scope.rsplit(".", 1)[-1], path)
             if not src:
                 continue
-            dest = unique_name(target)
-            if not dest and not jvm and "." not in target:
-                dest = unique_name(prefix + target)
+            dest = unique_name(target, path)
+            if not dest and not native_structured and "." not in target:
+                dest = unique_name(prefix + target, path)
             if not dest:
                 short = target.rsplit(".", 1)[-1]
                 cands = short_types.get(short, ())
@@ -188,21 +261,25 @@ def materialize_graph(store: Store, workspace: str, *,
             if dest and dest != src:
                 add_edge(src, dest, "implements", path, line)
         for scope, target, line in body.get("calls", ()):
-            src = unique_name(prefix + scope) if scope else file_id
-            if jvm or ("." in target and target in names):
-                dest = unique_name(target)
+            src = unique_name(prefix + scope, path, prefer_same_file=True) if scope else file_id
+            if not src and scope and parsed in ("swift", "objc") and "." in scope:
+                src = unique_name(scope.rsplit(".", 1)[-1], path, prefer_same_file=True)
+            if parsed in ("swift", "objc"):
+                dest = resolve_swift_qualified(target, path)
+            elif jvm or ("." in target and target in names):
+                dest = unique_name(target, path)
             else:
-                dest = unique_name(prefix + target)
+                dest = unique_name(prefix + target, path)
             if src and dest:
                 add_edge(src, dest, "tests" if node_role == "test" else "calls", path, line)
         for src_t, dst_t, di_kind, line in body.get("di_bindings", ()):
-            src = unique_name(src_t)
+            src = unique_name(src_t, path)
             if not src:
                 s_short = src_t.rsplit(".", 1)[-1]
                 s_cands = short_types.get(s_short, ())
                 if len(s_cands) == 1:
                     src = s_cands[0]
-            dest = unique_name(dst_t)
+            dest = unique_name(dst_t, path)
             if not dest:
                 d_short = dst_t.rsplit(".", 1)[-1]
                 d_cands = short_types.get(d_short, ())
@@ -212,8 +289,6 @@ def materialize_graph(store: Store, workspace: str, *,
                 add_edge(src, dest, di_kind, path, line)
 
     # Compute module file/symbol counts & typed DAG rows
-    topo_mods: List[Dict[str, Any]] = list(topology.get("modules") or ())
-    owner_of = _module_owner_fn(topo_mods)
     mod_file_counts: Counter = Counter()
     mod_sym_counts: Counter = Counter()
     for path, body in files.items():
@@ -371,14 +446,22 @@ def sync_repo(store: Store, workspace: str, *, scope: Optional[str] = None,
     snapshot = json.loads(idx_row["body"]) if idx_row else {}
     cursor = dict(snapshot.get("cursor") or {}) if snapshot.get("format") == FORMAT else {}
     excluded: Dict[str, str] = dict(cursor.get("excluded") or {})
-    known = {
-        r["path"]: (r["stamp"], r["sha256"])
-        for r in store.db.execute(
-            "SELECT path, stamp, sha256 FROM repo_files "
-            "WHERE workspace=? AND json_extract(body,'$.format')=?",
-            (workspace, FORMAT),
-        )
-    }
+    known = {}
+    needs_upgrade: Set[str] = set()
+    for r in store.db.execute(
+        "SELECT path, stamp, sha256, json_extract(body,'$.parsed') AS parsed FROM repo_files "
+        "WHERE workspace=? AND json_extract(body,'$.format')=?",
+        (workspace, FORMAT),
+    ):
+        p = r["path"]
+        known[p] = (r["stamp"], r["sha256"])
+        low_p = p.lower()
+        # Mark cached Swift/ObjC files from legacy regex/metadata summaries for in-place re-parse
+        # without dropping out-of-scope or over-budget entries from `selected`.
+        if low_p.endswith(".swift") and Path(p).name.lower() not in ("package.swift", "project.swift", "workspace.swift") and r["parsed"] == "declarations":
+            needs_upgrade.add(p)
+        elif low_p.endswith((".m", ".mm", ".h")) and r["parsed"] == "metadata":
+            needs_upgrade.add(p)
     selected: Dict[str, str] = {
         p: sha for p, sha in (snapshot.get("paths") or {}).items()
         if p in known and known[p][1] == sha
@@ -424,7 +507,7 @@ def sync_repo(store: Store, workspace: str, *, scope: Optional[str] = None,
         except (OSError, RuntimeErrorBase, RuntimeError):
             unavailable += 1
             continue
-        if not force:
+        if not force and rel not in needs_upgrade:
             old = known.get(rel)
             if old is not None and old[0] == fp:
                 selected[rel] = old[1]
@@ -1026,14 +1109,19 @@ def query_seams_and_exemplars(store: Store, workspace: str, scope_prefix: str, *
         rec = {
             "id": r["id"], "path": r["path"], "name": r["name"],
             "short_name": r["short_name"], "line": r["line"],
-            "is_class": bool(flags.get("class") or flags.get("declaration") in ("class", "interface", "struct", "enum")),
-            "annotations": anns, "has_lock": "lock" in struct,
+            "is_class": bool(flags.get("class") or flags.get("declaration") in ("class", "interface", "protocol", "actor", "struct", "enum")),
+            "annotations": anns, "has_lock": "lock" in struct, "is_actor": "actor" in struct or "Actor" in anns,
         }
         parsed_nodes.append(rec)
         node_ids.append(r["id"])
-        markers = [a for a in anns if a in ("Singleton", "MainThread", "UiThread", "WorkerThread", "GuardedBy")]
+        markers = [a for a in anns if a in (
+            "Singleton", "MainThread", "UiThread", "WorkerThread", "GuardedBy",
+            "MainActor", "globalActor", "Actor", "Observable", "StateObject", "Published",
+        )]
         if rec["has_lock"]:
             markers.append("synchronized")
+        if rec["is_actor"] and "Actor" not in markers:
+            markers.append("actor")
         if markers and len(stateful_singletons) < 12:
             stateful_singletons.append({
                 "name": rec["name"], "path": rec["path"], "line": rec["line"], "markers": markers,
@@ -1097,7 +1185,11 @@ def query_seams_and_exemplars(store: Store, workspace: str, scope_prefix: str, *
         short_low = rec["short_name"].lower()
         di_cnt = in_di[nid] + len(di_targets_by_src.get(nid, ()))
         xfiles = in_caller_files[nid]
-        has_structural_role = (in_impls[nid] >= 1 or di_cnt >= 1 or "Module" in anns or "Singleton" in anns)
+        has_structural_role = (
+            in_impls[nid] >= 1 or di_cnt >= 1
+            or "Module" in anns or "Singleton" in anns
+            or rec["is_actor"] or "MainActor" in anns
+        )
         if not has_structural_role:
             if short_low in generic_leaf_names:
                 continue
@@ -1174,7 +1266,7 @@ def query_seams_and_exemplars(store: Store, workspace: str, scope_prefix: str, *
 
 def detect_stateful_contracts(store: Store, workspace: str,
                               changed_files: Sequence[str]) -> List[Dict[str, Any]]:
-    """Identify @Singleton / @MainThread / lock-guarded declarations inside changed files."""
+    """Identify @Singleton / @MainThread / @MainActor / actor / lock-guarded declarations inside changed files."""
     clean = [p.strip().strip("/").replace("\\", "/") for p in changed_files if isinstance(p, str) and p.strip()]
     if not clean:
         return []
@@ -1190,9 +1282,14 @@ def detect_stateful_contracts(store: Store, workspace: str,
             flags = json.loads(r["flags"]) if r["flags"] else {}
             anns = set(flags.get("annotations") or ())
             struct = flags.get("structure") or {}
-            markers = sorted(anns & {"Singleton", "MainThread", "UiThread", "WorkerThread", "GuardedBy"})
+            markers = sorted(anns & {
+                "Singleton", "MainThread", "UiThread", "WorkerThread", "GuardedBy",
+                "MainActor", "globalActor", "Actor", "Observable", "StateObject", "Published",
+            })
             if "lock" in struct:
                 markers.append("synchronized")
+            if "actor" in struct and "Actor" not in markers:
+                markers.append("actor")
             if markers:
                 found.append({"path": r["path"], "name": r["name"], "line": r["line"], "markers": markers})
     return found[:8]
@@ -1250,7 +1347,8 @@ def find_cross_module_callees(store: Store, workspace: str, changed_files: Seque
 
 _CONTRACT_CALLEE_RE = re.compile(
     r"(?i)(?:UseCase|Repository|Store|Manager|Provider|Controller|Client|Handler|Coordinator|"
-    r"Registry|Module|Service|Adapter|Dispatcher|StateFlow|Cache|Policy|Validator|Renderer)"
+    r"Registry|Module|Service|Adapter|Dispatcher|StateFlow|Cache|Policy|Validator|Renderer|"
+    r"Protocol|ViewModel|Interactor|Router|Presenter|DataSource|Factory|Engine|Bridge|Delegate)"
 )
 
 
@@ -1302,7 +1400,8 @@ def find_one_hop_callee_and_impl_contracts(
                         _CONTRACT_CALLEE_RE.search(r["short_name"])
                         or _CONTRACT_CALLEE_RE.search(Path(tpath).stem)
                         or ("lock" in struct)
-                        or (anns & {"Singleton", "MainThread", "UiThread", "GuardedBy"})
+                        or ("actor" in struct)
+                        or (anns & {"Singleton", "MainThread", "UiThread", "GuardedBy", "MainActor", "globalActor", "Actor"})
                     )
                     if is_contract:
                         seen_callee.add(tpath)
@@ -1467,6 +1566,10 @@ _SEMANTIC_GENERIC_TOKENS = frozenset((
     "SharedPreferences", "DataStore", "OkHttpClient", "JsonObject", "JsonElement", "JsonPrimitive",
     "NonCancellable", "CompletableDeferred", "DeprecationLevel", "SerializedName",
     "StringBuilder", "AtomicBoolean", "AtomicInteger", "AtomicReference", "AtomicLong",
+    "ObservableObject", "ViewController", "UIViewController", "DispatchQueue", "UserDefaults",
+    "NotificationCenter", "AnyCancellable", "CurrentValueSubject", "PassthroughSubject",
+    "TaskGroup", "CheckedContinuation", "UnsafeContinuation", "OSAllocatedUnfairLock",
+    "CodingKeys", "LocalizedError", "NSObject", "XCTestCase",
 ))
 _GATE_SIGNAL_RE = re.compile(r"(?i)(?:FeatureGate|ChangeGate|KillSwitch|FeatureFlag|PlatFG|ExperimentFlag|\b[A-Z][A-Za-z0-9]+CG\b)")
 _TELEMETRY_SIGNAL_RE = re.compile(r"(?i)(?:Telemetry|Metrics|Analytics|AppBoot|Performance|Checkpoint|LandingView|DataBag|LogEvent)")
@@ -1498,8 +1601,13 @@ def find_semantic_doc_and_query_companions(
     boundary = git_root.resolve() if git_root and git_root.is_dir() else ws_root
 
     def _is_test_path(p: str) -> bool:
-        low = p.lower()
-        return "/test/" in low or "/androidtest/" in low or low.endswith(("test.kt", "tests.kt", "test.java", "test.py"))
+        norm = p.replace("\\", "/")
+        parts = [seg for seg in norm.split("/") if seg]
+        if any(seg.lower() in ("test", "tests", "androidtest", "uitests", "unittests", "__tests__")
+               or seg.lower().endswith(("tests", "uitests", "unittests")) for seg in parts[:-1]):
+            return True
+        stem = Path(norm).stem
+        return bool(re.search(r"(?:^test_|_tests?$|\.test$|\.spec$|(?<=[a-z0-9])Tests?$|^Tests?$)", stem))
 
     prod_files = [p for p in clean if not _is_test_path(p)] or clean
     changed_norm = set(clean)

@@ -42,6 +42,16 @@ DEFAULT_STATE_COLLECTION_REGEX = (
     r"LinkedHashMap|LinkedHashSet|ConcurrentHashMap|AtomicReference|AtomicBoolean)\b"
 )
 DEFAULT_PRIVATE_VAR_REGEX = r"^\s*private\s+var\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=\n]+)?="
+DEFAULT_SWIFT_STATE_COLLECTION_REGEX = (
+    r"^\s*(?:@[A-Za-z_][A-Za-z0-9_]*\s+)*(?:private(?:\(set\))?|fileprivate)\s+(?:let|var)\s+"
+    r"([A-Za-z_][A-Za-z0-9_]*)\s*"
+    r"(?::\s*(?:CurrentValueSubject|PassthroughSubject|OSAllocatedUnfairLock|NSCache|Set|Dictionary|Array|\[[^\]\n]+\])"
+    r"|(?::[^=\n]+)?=\s*(?:CurrentValueSubject|PassthroughSubject|OSAllocatedUnfairLock|NSCache|Set|Dictionary|Array|\[:\]|\[\]))"
+)
+DEFAULT_SWIFT_PRIVATE_VAR_REGEX = (
+    r"^\s*(?:@[A-Za-z_][A-Za-z0-9_]*\s+)*(?:private(?:\(set\))?|fileprivate)\s+var\s+"
+    r"([A-Za-z_][A-Za-z0-9_]*)\b"
+)
 DEFAULT_SURVIVOR_ANNOTATION = "@IntentionalResetSurvivor"
 
 # Reject catastrophic nested-quantifier groups such as (.+)+, (a*)*, ([a-z]+)+.

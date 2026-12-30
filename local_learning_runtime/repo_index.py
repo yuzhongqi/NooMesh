@@ -10,7 +10,7 @@ import time
 from collections import Counter, deque
 from pathlib import Path
 
-from . import repo_jvm
+from . import repo_jvm, repo_swift
 from .activity import activity_cooccurrences
 from .core import RuntimeErrorBase, canonical, digest, now, require, workspace_file
 from .history import _git
@@ -29,13 +29,15 @@ PRIVATE = re.compile(r"secret|credential|password|private[-_.]?key|keystore|id_r
                      r"(?:^|[._-])(?:token|tokens|auth|env|cookie|cert)(?:$|[._-])", re.I)
 CONFIGS = frozenset(("pyproject.toml", "package.json", "cargo.toml", "setup.cfg", "go.mod", "pom.xml",
                      "settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts",
-                     "androidmanifest.xml", "dockerfile", "makefile", "package.swift", "cmakelists.txt",
+                     "androidmanifest.xml", "dockerfile", "makefile", "package.swift", "project.swift",
+                     "workspace.swift", "podfile", "cmakelists.txt", ".swiftlint.yml", ".swift-format",
                      ".editorconfig", ".prettierrc", "ruff.toml", "tsconfig.json"))
 CODE = frozenset((".py", ".kt", ".java", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".swift", ".cs",
                   ".h", ".c", ".cpp", ".cc", ".rb", ".m", ".mm", ".php", ".scala"))
-ENTRY = frozenset(("main", "__main__", "index", "app", "server", "application", "mainactivity"))
+ENTRY = frozenset(("main", "__main__", "index", "app", "server", "application", "mainactivity", "appdelegate"))
 SOURCE_DIRS = frozenset(("src", "main", "kotlin", "java", "lib", "pkg", "app", "core", "cmd",
-                         "internal", "sources", "commonmain", "androidmain"))
+                         "internal", "sources", "source", "classes", "swift", "objc", "modules",
+                         "packages", "commonmain", "androidmain"))
 DEFERRED_DIRS = frozenset(("res", "assets", "resources", "docs", "doc", "locales", "i18n", "l10n",
                            "screenshots", "snapshots", "testdata", "fixtures", "fonts", "images", "icons", "raw"))
 DEFERRED_PREFIXES = ("drawable", "mipmap", "values", "layout", "anim", "color", "menu", "xml")
@@ -85,14 +87,18 @@ def goal_terms(goal):
 
 def role(path):
     name = path.name.lower()
-    if name in CONFIGS:
+    if name in CONFIGS or name.endswith(".podspec"):
         return "config"
     if name.endswith(".schema.json"):
         return "schema"
     if path.suffix.lower() in (".md", ".rst", ".adoc"):
         return "doc"
     if path.suffix.lower() in CODE:
-        test = any(p.lower() in ("tests", "test", "__tests__", "androidtest", "spec") for p in path.parts)
+        test = any(
+            p.lower() in ("tests", "test", "__tests__", "androidtest", "uitests", "unittests", "spec")
+            or p.lower().endswith(("tests", "uitests", "unittests"))
+            for p in path.parts[:-1]
+        )
         if test or re.search(r"(^test_|_test$|\.test$|\.spec$|Tests?$)", path.stem):
             return "test"
         return "source"
@@ -403,13 +409,18 @@ def summarize(path, data, key):
         text = data.decode("utf-8-sig")
         if "\0" in text or re.search(r"(?i)(@generated|auto[- ]generated|generated .*do not edit)", text[:300]):
             return None
-        if path.suffix == ".py":
+        low_suf = path.suffix.lower()
+        if low_suf == ".py":
             tree = ast.parse(text)
             PythonSymbols(path, result).visit(tree)
             result["parsed"] = "ast"
-        elif path.suffix in (".kt", ".java"):
-            repo_jvm.parse(text, result, kotlin=path.suffix == ".kt")
-        elif path.suffix in (".ts", ".tsx", ".js", ".swift", ".go", ".rs"):
+        elif low_suf in (".kt", ".java"):
+            repo_jvm.parse(text, result, kotlin=low_suf == ".kt")
+        elif low_suf == ".swift" and result["role"] != "config":
+            repo_swift.parse_swift(text, result)
+        elif low_suf in (".m", ".mm", ".h") and result["role"] != "config":
+            repo_swift.parse_objc(text, result)
+        elif low_suf in (".ts", ".tsx", ".js", ".go", ".rs"):
             result["parsed"] = "declarations"
             for line, content in enumerate(text.splitlines(), 1):
                 match = re.match(r"\s*(?:(?:export|default|abstract|internal|public|private|open|data|"
@@ -427,10 +438,6 @@ def summarize(path, data, key):
                                 for base in re.findall(r"[A-Za-z_][\w.]*", clause):
                                     if base not in ("extends", "implements"):
                                         result["bases"].append([name, base, line])
-                        elif path.suffix == ".swift" and ":" in tail:
-                            clause = tail.split(":", 1)[1].split("where", 1)[0]
-                            for base in re.findall(r"[A-Za-z_][\w.]*", clause):
-                                result["bases"].append([name, base, line])
         elif result["role"] in ("config", "schema", "doc"):
             scripts = False
             fence = None
@@ -613,14 +620,14 @@ def _infer_module_layer(name, path, public_surface=(), in_degree=0, out_degree=0
     return "domain"
 
 
-def _discover_manifests(root, filenames, max_depth=2):
+def _discover_manifests(root, filenames, max_depth=2, *, stop_at_root=True):
     """Find manifest files at root or shallow non-ignored subdirectories (up to max_depth)."""
     found = []
     for fname in filenames:
         cand = root / fname
         if cand.is_file() and not cand.is_symlink() and permitted(Path(fname)):
             found.append((0, fname))
-    if found or max_depth <= 0:
+    if (found and stop_at_root) or max_depth <= 0:
         return found
     queue = deque([(root, "", 0)])
     visited = 0
@@ -749,6 +756,402 @@ def _parse_gradle_build_deps(btxt, self_name, mod_by_norm):
     return impl_deps, api_deps, test_deps
 
 
+def _discover_suffix_manifests(root, suffix, max_depth=3, max_entries=1024):
+    """Find manifest files ending with `suffix` (e.g. `.podspec`) up to `max_depth`."""
+    found = []
+    queue = deque([(root, "", 0)])
+    visited = 0
+    low_suffix = suffix.lower()
+    while queue and visited < max_entries:
+        folder, rel_prefix, depth = queue.popleft()
+        try:
+            entries = sorted(os.scandir(folder), key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            visited += 1
+            if visited >= max_entries:
+                break
+            if entry.is_symlink():
+                continue
+            name = entry.name
+            if name.startswith(".") or name.lower() in IGNORED or PRIVATE.search(name):
+                continue
+            sub_rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            if not permitted(Path(sub_rel)):
+                continue
+            if entry.is_file(follow_symlinks=False) and name.lower().endswith(low_suffix):
+                found.append((depth, sub_rel))
+            elif entry.is_dir(follow_symlinks=False) and depth < max_depth:
+                queue.append((folder / name, sub_rel, depth + 1))
+    return found
+
+
+def _extract_balanced(text, open_idx, open_ch="(", close_ch=")"):
+    """Return (inner_text, close_idx) for balanced delimiters, skipping quoted strings."""
+    depth = 0
+    quote = None
+    escaped = False
+    n = len(text)
+    for idx in range(open_idx, n):
+        ch = text[idx]
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1:idx], idx
+    return "", -1
+
+
+def _glob_dir_prefix(glob_pattern):
+    """Extract the concrete directory prefix before any wildcard or filename in a source glob."""
+    norm = glob_pattern.strip().replace("\\", "/").lstrip("./")
+    if not norm:
+        return ""
+    parts = []
+    for seg in norm.split("/"):
+        if not seg or any(ch in seg for ch in ("*", "?", "{", "}", "[")):
+            break
+        if "." in seg and seg.rsplit(".", 1)[-1].lower() in ("swift", "m", "mm", "h", "c", "cpp"):
+            break
+        parts.append(seg)
+    return "/".join(parts)
+
+
+def _extract_bracket_list(body, key_regex):
+    m = re.search(key_regex, body)
+    if not m:
+        return ""
+    open_idx = body.find("[", m.start())
+    if open_idx < 0:
+        return ""
+    inner, _ = _extract_balanced(body, open_idx, "[", "]")
+    return inner
+
+
+def _disambiguate_manifest_modules(raw_mods):
+    """Namespace colliding module names across different manifests and resolve deps intra-manifest first."""
+    name_counts = Counter(rec["name"] for rec in raw_mods)
+    by_manifest_norm = {}
+    by_global_norm = {}
+    for rec in raw_mods:
+        orig_name = rec["name"]
+        if name_counts[orig_name] > 1:
+            mf_dir = Path(rec["manifest"]).parent.as_posix()
+            prefix = mf_dir if mf_dir not in ("", ".") else rec["path"]
+            rec["name"] = f"{prefix}:{orig_name}"
+        rec["_orig_name"] = orig_name
+        norm_orig = _norm_mod_key(orig_name)
+        by_manifest_norm[(rec["manifest"], norm_orig)] = rec["name"]
+        if name_counts[orig_name] == 1:
+            by_global_norm[norm_orig] = rec["name"]
+    for rec in raw_mods:
+        is_test = rec.pop("_is_test", False)
+        rec.pop("_orig_name", None)
+        resolved = []
+        for dep in rec.pop("_raw_deps", ()):
+            norm_dep = _norm_mod_key(dep)
+            target = by_manifest_norm.get((rec["manifest"], norm_dep)) or by_global_norm.get(norm_dep)
+            if target and target != rec["name"] and target not in resolved:
+                resolved.append(target)
+        if is_test:
+            rec["test_deps"] = resolved[:MAX_MODULE_DEPS]
+        else:
+            rec["deps"] = resolved[:MAX_MODULE_DEPS]
+    return raw_mods
+
+
+def _parse_swift_package_manifests(root):
+    """Parse SwiftPM Package.swift targets and inter-target dependency edges."""
+    candidates = _discover_manifests(root, ("Package.swift",), max_depth=2, stop_at_root=False)
+    if not candidates:
+        return [], []
+    raw_mods = []
+    used_manifests = []
+    seen_keys = set()
+    for _, mf_rel in candidates[:32]:
+        text = _read_small_text(root, mf_rel, max_bytes=524288)
+        if not text:
+            continue
+        clean = _strip_slash_comments(text)
+        mf_dir = Path(mf_rel).parent.as_posix()
+        mf_prefix = "" if mf_dir in ("", ".") else mf_dir + "/"
+        found_in_mf = False
+        target_rx = re.compile(r"\.(target|executableTarget|testTarget|macro|systemLibrary)\s*\(")
+        scan_pos = 0
+        while scan_pos < len(clean):
+            m = target_rx.search(clean, scan_pos)
+            if not m:
+                break
+            t_kind = m.group(1)
+            open_idx = clean.find("(", m.start())
+            if open_idx < 0:
+                break
+            body, close_idx = _extract_balanced(clean, open_idx, "(", ")")
+            if close_idx < 0:
+                break
+            scan_pos = close_idx + 1
+            if not body:
+                continue
+            nm = re.search(r'\bname\s*:\s*"([^"]+)"', body)
+            if not nm:
+                continue
+            t_name = nm.group(1).strip()
+            if not t_name:
+                continue
+            pm = re.search(r'\bpath\s*:\s*"([^"]+)"', body)
+            is_test = t_kind == "testTarget"
+            dir_cands = []
+            if pm:
+                raw_p = pm.group(1).strip().lstrip("./")
+                if not raw_p:
+                    dir_cands.append(mf_dir if mf_dir not in ("", ".") else ".")
+                else:
+                    dir_cands.append(mf_prefix + raw_p)
+            else:
+                default_parent = "Tests" if is_test else "Sources"
+                dir_cands.extend([
+                    f"{mf_prefix}{default_parent}/{t_name}",
+                    f"{mf_prefix}{t_name}",
+                    f"{mf_prefix}Source/{t_name}",
+                    f"{mf_prefix}{default_parent}",
+                ])
+            rel_dir = None
+            for cand in dir_cands:
+                if cand == ".":
+                    rel_dir = "."
+                    break
+                rel_dir = _safe_subdir(root, cand)
+                if rel_dir:
+                    break
+            if not rel_dir:
+                continue
+            dedup_key = (mf_rel, t_name, rel_dir)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            dep_chunk = _extract_bracket_list(body, r"\bdependencies\s*:\s*\[")
+            raw_deps = []
+            if dep_chunk:
+                for dm in re.finditer(
+                    r'(?:\.(?:target|byName|product)\s*\([^)]*\bname\s*:\s*"([^"]+)"|^\s*"([^"]+)"|,\s*"([^"]+)")',
+                    dep_chunk,
+                    re.M,
+                ):
+                    dep_name = dm.group(1) or dm.group(2) or dm.group(3)
+                    if dep_name and dep_name not in raw_deps:
+                        raw_deps.append(dep_name)
+            raw_mods.append({
+                "name": t_name,
+                "path": rel_dir,
+                "manifest": mf_rel,
+                "deps": [],
+                "api_deps": [],
+                "test_deps": [],
+                "public_surface": _detect_public_surface(root, rel_dir) if rel_dir != "." else [],
+                "_raw_deps": raw_deps,
+                "_is_test": is_test,
+            })
+            found_in_mf = True
+            if len(raw_mods) >= MAX_TOPOLOGY_MODULES:
+                break
+        if found_in_mf:
+            used_manifests.append(mf_rel)
+    if not raw_mods:
+        return [], []
+    return _disambiguate_manifest_modules(raw_mods), used_manifests
+
+
+def _parse_tuist_project_manifests(root):
+    """Parse Tuist Project.swift target definitions and inter-target dependency edges."""
+    candidates = _discover_manifests(root, ("Project.swift",), max_depth=2, stop_at_root=False)
+    if not candidates:
+        return [], []
+    raw_mods = []
+    used_manifests = []
+    seen_keys = set()
+    for _, mf_rel in candidates[:64]:
+        text = _read_small_text(root, mf_rel, max_bytes=524288)
+        if not text:
+            continue
+        clean = _strip_slash_comments(text)
+        mf_dir = Path(mf_rel).parent.as_posix()
+        mf_prefix = "" if mf_dir in ("", ".") else mf_dir + "/"
+        found_in_mf = False
+        tuist_target_rx = re.compile(r"(?:\bTarget(?:\s*\.\s*target)?|\.target)\s*\(")
+        scan_pos = 0
+        while scan_pos < len(clean):
+            m = tuist_target_rx.search(clean, scan_pos)
+            if not m:
+                break
+            open_idx = clean.find("(", m.start())
+            if open_idx < 0:
+                break
+            body, close_idx = _extract_balanced(clean, open_idx, "(", ")")
+            if close_idx < 0:
+                break
+            scan_pos = close_idx + 1
+            if not body:
+                continue
+            # Distinguish real Tuist Target declarations from TargetDependency `.target(name: ...)` entries.
+            if not any(k in body for k in ("product:", "sources:", "destinations:", "platform:", "bundleId:")):
+                continue
+            nm = re.search(r'\bname\s*:\s*"([^"]+)"', body)
+            if not nm:
+                continue
+            t_name = nm.group(1).strip()
+            if not t_name:
+                continue
+            pm = re.search(r"\bproduct\s*:\s*\.([A-Za-z0-9_]+)", body)
+            product = pm.group(1).lower() if pm else ""
+            is_test = "test" in product or t_name.lower().endswith(("tests", "uitests"))
+            dir_cands = []
+            src_arr = _extract_bracket_list(body, r"\bsources\s*:\s*\[")
+            if src_arr:
+                for sm in re.findall(r'"([^"]+)"', src_arr)[:4]:
+                    pref = _glob_dir_prefix(sm)
+                    if pref:
+                        dir_cands.append(mf_prefix + pref)
+            else:
+                sm = re.search(r'\bsources\s*:\s*"([^"]+)"', body)
+                if sm:
+                    pref = _glob_dir_prefix(sm.group(1))
+                    if pref:
+                        dir_cands.append(mf_prefix + pref)
+            dir_cands.extend([
+                f"{mf_prefix}{t_name}",
+                f"{mf_prefix}Sources/{t_name}",
+                f"{mf_prefix}Tests/{t_name}" if is_test else f"{mf_prefix}Source/{t_name}",
+            ])
+            rel_dir = None
+            for cand in dir_cands:
+                rel_dir = _safe_subdir(root, cand)
+                if rel_dir:
+                    break
+            if not rel_dir:
+                continue
+            dedup_key = (mf_rel, t_name, rel_dir)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            dep_chunk = _extract_bracket_list(body, r"\bdependencies\s*:\s*\[")
+            raw_deps = []
+            if dep_chunk:
+                for dm in re.finditer(
+                    r'\.(?:target\s*\(\s*name\s*:\s*"([^"]+)"|project\s*\(\s*target\s*:\s*"([^"]+)")',
+                    dep_chunk,
+                ):
+                    dep_name = dm.group(1) or dm.group(2)
+                    if dep_name and dep_name not in raw_deps:
+                        raw_deps.append(dep_name)
+            raw_mods.append({
+                "name": t_name,
+                "path": rel_dir,
+                "manifest": mf_rel,
+                "deps": [],
+                "api_deps": [],
+                "test_deps": [],
+                "public_surface": _detect_public_surface(root, rel_dir),
+                "_raw_deps": raw_deps,
+                "_is_test": is_test,
+            })
+            found_in_mf = True
+            if len(raw_mods) >= MAX_TOPOLOGY_MODULES:
+                break
+        if found_in_mf:
+            used_manifests.append(mf_rel)
+    if not raw_mods:
+        return [], []
+    return _disambiguate_manifest_modules(raw_mods), used_manifests
+
+
+def _parse_podspec_manifests(root):
+    """Parse CocoaPods *.podspec files to map pod modules and intra-repo pod dependencies."""
+    candidates = _discover_suffix_manifests(root, ".podspec", max_depth=3)
+    if not candidates:
+        return [], []
+    raw_mods = []
+    used_manifests = []
+    seen_keys = set()
+    for _, mf_rel in candidates[:256]:
+        text = _read_small_text(root, mf_rel, max_bytes=131072)
+        if not text:
+            continue
+        nm = re.search(r"""\.\s*name\s*=\s*['"]([^'"]+)['"]""", text)
+        pod_name = nm.group(1).strip() if nm else Path(mf_rel).stem
+        if not pod_name:
+            continue
+        mf_parent = Path(mf_rel).parent
+        parent_rel = "" if mf_parent.as_posix() in ("", ".") else mf_parent.as_posix() + "/"
+        grand_rel = ""
+        if mf_parent.parent.as_posix() not in ("", "."):
+            grand_rel = mf_parent.parent.as_posix() + "/"
+        elif mf_parent.as_posix() not in ("", "."):
+            grand_rel = ""
+
+        dir_cands = []
+        for sm in re.finditer(r"""\.\s*source_files\s*=\s*(?:\[([^\]]+)\]|['"]([^'"]+)['"])""", text):
+            raw_globs = re.findall(r"""['"]([^'"]+)['"]""", sm.group(1)) if sm.group(1) else [sm.group(2)]
+            for g in raw_globs[:3]:
+                pref = _glob_dir_prefix(g)
+                if pref:
+                    dir_cands.append(parent_rel + pref)
+                    if mf_parent.as_posix() not in ("", "."):
+                        dir_cands.append(grand_rel + pref)
+        dir_cands.extend([
+            f"{parent_rel}{pod_name}",
+            f"{grand_rel}{pod_name}" if mf_parent.as_posix() not in ("", ".") else pod_name,
+            f"{parent_rel}Sources/{pod_name}",
+            f"{grand_rel}Sources/{pod_name}" if mf_parent.as_posix() not in ("", ".") else f"Sources/{pod_name}",
+        ])
+        if mf_parent.as_posix() not in ("", ".") and "template" not in mf_parent.name.lower() and "podspec" not in mf_parent.name.lower():
+            dir_cands.append(mf_parent.as_posix())
+        rel_dir = None
+        for cand in dir_cands:
+            rel_dir = _safe_subdir(root, cand)
+            if rel_dir:
+                break
+        if not rel_dir:
+            continue
+        dedup_key = (pod_name, rel_dir)
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        raw_deps = []
+        for dm in re.finditer(r"""\.\s*dependency\s+['"]([^'"/]+)(?:/[^'"]*)?['"]""", text):
+            dep = dm.group(1).strip()
+            if dep and dep != pod_name and dep not in raw_deps:
+                raw_deps.append(dep)
+        raw_mods.append({
+            "name": pod_name,
+            "path": rel_dir,
+            "manifest": mf_rel,
+            "deps": [],
+            "api_deps": [],
+            "test_deps": [],
+            "public_surface": _detect_public_surface(root, rel_dir),
+            "_raw_deps": raw_deps,
+        })
+        used_manifests.append(mf_rel)
+        if len(raw_mods) >= MAX_TOPOLOGY_MODULES:
+            break
+    if not raw_mods:
+        return [], []
+    return _disambiguate_manifest_modules(raw_mods), used_manifests
+
+
 def _finalize_topology_layers(modules):
     """Refine module layers with DAG in-degree / out-degree across declared modules."""
     known = {m["name"] for m in modules}
@@ -772,7 +1175,7 @@ def extract_topology(root):
     manifests, modules, export_files = [], [], []
     kind = "directory"
     marker_names = ("gradle/libs.versions.toml", "CMakeLists.txt", "INTEGRATION_GUIDE.md",
-                    "README.md", "STRINGS.md", "DESIGN.md", "AGENTS.md")
+                    "README.md", "STRINGS.md", "DESIGN.md", "AGENTS.md", "CLAUDE.md")
     for marker in marker_names:
         if (root / marker).is_file() and not (root / marker).is_symlink() and permitted(Path(marker)):
             export_files.append(marker)
@@ -919,7 +1322,23 @@ def extract_topology(root):
                 modules = found_mods[:MAX_TOPOLOGY_MODULES]
                 break
 
-    # 5. Directory-level L1 fallback (works for Python, non-manifest repos, and docs trees)
+    # 5. Swift / Apple workspaces (SwiftPM Package.swift, Tuist Project.swift, CocoaPods *.podspec)
+    if not modules:
+        swift_candidates = []
+        for sw_kind, parser_fn in (
+            ("tuist", _parse_tuist_project_manifests),
+            ("swiftpm", _parse_swift_package_manifests),
+            ("cocoapods", _parse_podspec_manifests),
+        ):
+            sw_mods, sw_mfs = parser_fn(root)
+            if sw_mods:
+                swift_candidates.append((len(sw_mods), sw_kind, sw_mods, sw_mfs))
+        if swift_candidates:
+            swift_candidates.sort(key=lambda item: (-item[0], item[1]))
+            _, kind, modules, sw_mfs = swift_candidates[0]
+            manifests.extend(sw_mfs[:8])
+
+    # 6. Directory-level L1 fallback (works for Python, non-manifest repos, and docs trees)
     if not modules:
         try:
             for entry in sorted(os.scandir(root), key=lambda e: e.name):
