@@ -59,11 +59,14 @@ def growth_report(store, workspace, days=7):
         outcomes["resolved_in_window"] += int(records[-1]["result"] == "PASS" and
                                               any(r["result"] == "FAIL" for r in records))
         outcomes["still_failing"] += int(records[-1]["result"] == "FAIL")
+    from .self_pr_retrospect import self_pr_rework_summary
+    self_pr_rework = self_pr_rework_summary(store, workspace, since_iso=bounds[1], until_iso=bounds[2])
     return {"workspace": workspace, "days": days, "since": bounds[1], "until": bounds[2],
             "episode_states": dict(totals), "reported_work": [
                 dict(value, model=k[0], task_type=k[1], complexity=k[2]) for k, value in sorted(cohorts.items())],
             "study": dict(study), "events": dict(events), "checks": dict(outcomes),
             "coverage": {"matched_tasks": len(reached), "also_measured": len(reached & measured)},
+            "self_pr_rework": self_pr_rework,
             "scope": "One task per policy version. Unreported work is unknown. Scores are self-assessments. "
                      "No attribution of prevented errors or causal effectiveness."}
 
@@ -82,4 +85,12 @@ def weekly_lines(report):
     if checks:
         lines.append(f"同条件检查 · {checks['measured']} 项，失败后修复 {checks['resolved_in_window']} 项，"
                      f"仍失败 {checks['still_failing']} 项")
+    rework = report.get("self_pr_rework") or {}
+    if rework.get("retrospected_prs") or rework.get("open_watching"):
+        lines.append(
+            f"自 PR 返工复盘 · 已复盘 {rework.get('retrospected_prs', 0)} 个 PR，"
+            f"均值 {rework.get('avg_rework_per_pr', 0.0)} 条/PR，"
+            f"同类复发 {rework.get('repeat_category_hits', 0)} 次，"
+            f"盯盘中 {rework.get('open_watching', 0)} 个"
+        )
     return lines

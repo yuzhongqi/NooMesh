@@ -462,25 +462,31 @@ def _fetch_ado_merged_prs(
             return collected, i_err, i_msg
         raw_iters = list(iters_resp.get("value") or ()) if isinstance(iters_resp, dict) else []
         iter_commit_by_id: Dict[int, str] = {}
-        norm_iters: List[Dict[str, Any]] = []
+        max_iter_id = 0
         for it in raw_iters:
             if not isinstance(it, dict) or it.get("id") is None:
                 continue
             iid = int(it["id"])
+            max_iter_id = max(max_iter_id, iid)
             csha = str(((it.get("sourceRefCommit") or {}).get("commitId")) or "")
             if csha:
                 iter_commit_by_id[iid] = csha
-            norm_iters.append({"id": iid, "files": []})
 
         pr_enriched = dict(pr)
+        thread_files = sorted({
+            ((th.get("threadContext") or {}).get("filePath") or "")
+            for th in threads if isinstance(th, dict) and (th.get("threadContext") or {}).get("filePath")
+        })
         if "changedFilesSummary" not in pr_enriched:
-            thread_files = sorted({
-                ((th.get("threadContext") or {}).get("filePath") or "")
-                for th in threads if isinstance(th, dict) and (th.get("threadContext") or {}).get("filePath")
-            })
-            pr_enriched["changedFiles"] = [{"path": fp} for fp in thread_files]
+            pr_enriched["changedFilesSummary"] = {
+                "secondComparingIteration": max_iter_id or 1,
+                "changeEntries": [{"item": {"path": fp}} for fp in thread_files],
+            }
+        elif max_iter_id and not (pr_enriched["changedFilesSummary"] or {}).get("secondComparingIteration"):
+            pr_enriched["changedFilesSummary"] = dict(pr_enriched["changedFilesSummary"], secondComparingIteration=max_iter_id)
 
-        normalized = normalize_ado_pr(pr_enriched, threads, path_prefix=clean_prefix, iterations=norm_iters)
+        # Pass iterations=None unless per-iteration changed-file maps are populated (empty maps force caused_edit=False).
+        normalized = normalize_ado_pr(pr_enriched, threads, path_prefix=clean_prefix)
         merge_sha = ((pr.get("lastMergeCommit") or {}).get("commitId") or "") if isinstance(pr.get("lastMergeCommit"), dict) else ""
         source_sha = ((pr.get("lastMergeSourceCommit") or {}).get("commitId") or "") if isinstance(pr.get("lastMergeSourceCommit"), dict) else ""
         final_sha = merge_sha or source_sha or (iter_commit_by_id.get(max(iter_commit_by_id)) if iter_commit_by_id else "")
@@ -677,9 +683,16 @@ def run_pr_collector(
         }
     resolved_prefix = (meta.get("path_prefix") or "") if path_prefix is None else path_prefix.strip("/")
     repo_slug = meta.get("repo_slug") or workspace
+    deadline = time.monotonic() + max(10, min(180, int(max_seconds)))
+    # High-priority sweep of the user's own watched PRs sharing one bounded wall-clock deadline.
+    watchlist_summary: Dict[str, Any] = {"status": "SKIPPED", "checked": 0, "distilled_pairs": 0}
+    if fetcher is None:
+        from .self_pr_retrospect import sweep_self_pr_watchlist
+        watchlist_summary = sweep_self_pr_watchlist(
+            store, workspace, max_prs=min(max_prs, 8), dry_run=dry_run, deadline=deadline,
+        )
     cursor = load_pr_cursor(store, workspace, resolved_provider, repo_slug, resolved_prefix)
     processed_set = set(cursor["processed_ids"])
-    deadline = time.monotonic() + max(10, min(180, int(max_seconds)))
 
     fetch_fn = fetcher or (_fetch_github_merged_prs if resolved_provider == "github" else _fetch_ado_merged_prs)
     if fetcher is not None:
@@ -748,6 +761,7 @@ def run_pr_collector(
         "with_code_contrast": distilled["with_code_contrast"],
         "incomplete_pr_ids": distilled["incomplete_pr_ids"],
         "modules_touched": distilled["modules_touched"],
+        "self_pr_watchlist_sweep": watchlist_summary,
         "model_calls": 0,
     }
 
