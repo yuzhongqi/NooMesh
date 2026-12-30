@@ -1,6 +1,6 @@
 # What We Learned
 
-Open **What We Learned** in the macOS menu bar or Windows tray. The overview automatically shows a headline and count for the primary workspace. Open the dedicated view, switch workspaces, choose today or the last seven days, then filter by topic. Each lesson links to its original record. Copying a question prepares a prompt. You decide which agent receives it.
+Open **What We Learned** from the unified project-experience hub card (**学习回顾** pill) in the macOS menu bar or from the Windows tray. Open the dedicated view, switch workspaces, choose today or the last seven days, then filter by topic. Each lesson links to its original record. Copying a question prepares a prompt. You decide which agent receives it.
 
 The learning home uses local midnight and the preceding six calendar days for the weekly view. The existing learning digest keeps its rolling 24-hour and 168-hour windows. New and revised Memos and locally checked observations count toward the list. A retrieval or a background source refresh does not create another lesson. The home shows the most recent 100 records. Use the full catalog for older records.
 

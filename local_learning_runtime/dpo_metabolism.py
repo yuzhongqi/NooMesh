@@ -16,7 +16,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from .core import Store, canonical, digest, identifier, now, require
+from .core import RuntimeErrorBase, Store, canonical, digest, identifier, now, require
 from .learning import load_policy
 from .lifecycle import parsed
 from .rulepacks import (
@@ -456,7 +456,7 @@ def reconcile_dpo_lifecycle(
             for mkey in sorted(touched_modules):
                 try:
                     synthesize_module_priors(store, workspace, module=mkey)
-                except Exception:
+                except (RuntimeErrorBase, OSError, ValueError):
                     pass
 
     counts = {k: sum(1 for it in items if it["new_lifecycle"] == k) for k in DPO_LIFECYCLES}
@@ -597,7 +597,7 @@ def synthesize_rulepack_candidates(
             }
             try:
                 validate_rulepack(store, spec, check_workspace=False)
-            except Exception:
+            except (RuntimeErrorBase, ValueError):
                 continue
 
             cand_id = prev[0] if prev else ("rpc-" + digest(canonical([workspace, cluster_key]).encode())[:14])
@@ -670,7 +670,7 @@ def synthesize_rulepack_candidates(
         }
         try:
             validate_rulepack(store, spec, check_workspace=False)
-        except Exception:
+        except (RuntimeErrorBase, ValueError):
             continue
         cand_id = prev[0] if prev else ("rpc-" + digest(canonical([workspace, cluster_key]).encode())[:14])
         proposed.append({
@@ -752,7 +752,7 @@ def synthesize_rulepack_candidates(
         }
         try:
             validate_rulepack(store, spec, check_workspace=False)
-        except Exception:
+        except (RuntimeErrorBase, ValueError):
             continue
         cand_id = prev[0] if prev else ("rpc-" + digest(canonical([workspace, cluster_key]).encode())[:14])
         proposed.append({

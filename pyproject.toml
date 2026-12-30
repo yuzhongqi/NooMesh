@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "local-learning-runtime"
-version = "0.4.1"
+version = "0.5.0"
 description = "NooMesh is a local-first AI companion that turns work into lessons you and your agents can reuse."
 requires-python = ">=3.9"
 dependencies = []

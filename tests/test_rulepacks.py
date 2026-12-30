@@ -313,19 +313,25 @@ class RulepacksTests(unittest.TestCase):
             repo_root / "schemas",
             repo_root / "adapters",
             repo_root / "tests",
+            repo_root / "tools",
+            repo_root / "docs",
         ]
+        extra_files = [repo_root / "README.md"]
         hits = []
+        scan_paths = list(extra_files)
         for directory in scan_dirs:
-            for path in sorted(directory.rglob("*")):
-                if not path.is_file() or path.suffix in (".pyc", ".png", ".ico", ".exe"):
-                    continue
-                if "__pycache__" in path.parts:
-                    continue
-                content = path.read_text(encoding="utf-8", errors="ignore")
-                lower_content = content.lower()
-                for token in forbidden:
-                    if token.lower() in lower_content:
-                        hits.append(f"{path.relative_to(repo_root)} -> {token}")
+            if directory.is_dir():
+                scan_paths.extend(sorted(directory.rglob("*")))
+        for path in scan_paths:
+            if not path.is_file() or path.suffix in (".pyc", ".png", ".ico", ".exe"):
+                continue
+            if "__pycache__" in path.parts:
+                continue
+            content = path.read_text(encoding="utf-8", errors="ignore")
+            lower_content = content.lower()
+            for token in forbidden:
+                if token.lower() in lower_content:
+                    hits.append(f"{path.relative_to(repo_root)} -> {token}")
         self.assertEqual(hits, [], "Repository hygiene violation(s) found:\n" + "\n".join(hits))
 
     def test_mcp_platform_enums_and_default_source_extensions_support_generic_workspaces(self):

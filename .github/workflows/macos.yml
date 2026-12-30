@@ -5,6 +5,9 @@ on:
     paths:
       - "adapters/macos_menubar/**"
       - "local_learning_runtime/menubar.py"
+      - "local_learning_runtime/dpo_metabolism.py"
+      - "local_learning_runtime/pr_distill_collector.py"
+      - "local_learning_runtime/self_pr_retrospect.py"
       - "local_learning_runtime/platform_compat.py"
       - "local_learning_runtime/host.py"
       - ".github/workflows/macos.yml"
@@ -12,6 +15,9 @@ on:
     paths:
       - "adapters/macos_menubar/**"
       - "local_learning_runtime/menubar.py"
+      - "local_learning_runtime/dpo_metabolism.py"
+      - "local_learning_runtime/pr_distill_collector.py"
+      - "local_learning_runtime/self_pr_retrospect.py"
       - "local_learning_runtime/platform_compat.py"
       - "local_learning_runtime/host.py"
       - ".github/workflows/macos.yml"
