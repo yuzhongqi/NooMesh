@@ -633,7 +633,7 @@ def distill_fetched_prs(
         for mkey in modules_touched:
             try:
                 synthesize_module_priors(store, workspace, module=mkey)
-            except Exception:
+            except (RuntimeErrorBase, OSError, ValueError):
                 pass
     else:
         ingested = len(pairs_to_ingest)

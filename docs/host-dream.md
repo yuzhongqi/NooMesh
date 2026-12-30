@@ -9,7 +9,7 @@ The moon in the desktop app shows whether **idle consolidation** is on. Host sel
 ```mermaid
 flowchart TD
     inspect["dream-pass without --apply<br/>or local_learning_dream"] --> report["Preview findings only"]
-    manual["dream-pass --apply --approve<br/>or the desktop action"] --> maintain["Run approved collectors, refresh eligible<br/>anchors, repair links and sync time records"]
+    manual["dream-pass --apply --approve<br/>or the desktop action"] --> maintain["Run approved collectors (incl. pr-collector & self-PR sweep),<br/>refresh repo graph & DPO lifecycle, scan rulepack candidates,<br/>re-anchor symbols, repair links and sync time records"]
     idle["Local service idle for 10 minutes<br/>by default"] --> ready{"Auto-Dream enabled and<br/>workspace eligible?"}
     ready -->|No| skip["Skip this workspace"]
     ready -->|Yes| maintain
@@ -21,7 +21,7 @@ flowchart TD
     route -->|None| offline["Keep local reading<br/>and practice available"]
 ```
 
-- **Preview and manual apply.** Run `llr dream-pass --workspace example/generic` for a preview. The MCP report is read-only. Use `llr dream-pass --workspace example/generic --apply --approve` to apply local maintenance. Neither manual path starts teaching. A refreshed anchor records a new file digest after checking the declared symbols. Verify the behavior separately.
+- **Preview and manual apply.** Run `llr dream-pass --workspace example/generic` for a preview. The MCP report is read-only. Use `llr dream-pass --workspace example/generic --apply --approve` to apply local maintenance: running approved workspace collectors (including any opted-in `pr-collector` & self-PR rework sweep), incrementally refreshing materialized repo graphs (`sync_repo`) and module priors, reconciling DPO liveness (`stale`/`superseded`/`evicted`), scanning for zero-FP rulepack promotion candidates, re-anchoring eligible symbols, repairing topic links, and syncing time records. Neither manual path starts teaching. Verify behavioral changes separately.
 - **Idle pass.** The workspace must be authorized, available and free of running missions and Solution runs. The default **12-hour cooldown** is a minimum interval between automatic passes for that workspace. It does not schedule two runs per day.
 - **Patterns.** Dream compares [episodes](episodes.md#compare-and-review) from distinct tasks by module and mechanism, groups related Memos and flags repeated tool failures followed by success. A matching tool name alone cannot establish a common cause or a fix.
 - **Teaching.** A selected host takes priority over an [optional local model](what-we-learned.md#optional-local-model-for-dream). If the host is unavailable, NooMesh keeps the work local and does not switch providers. A separately scheduled [wake](#a-scheduled-wake-outside-the-ide) can process a background job without waiting for an idle pass.
