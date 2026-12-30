@@ -1446,6 +1446,29 @@ class MenuBarDashboardTests(unittest.TestCase):
         self.assertEqual(ws_entry["open_watched_prs"], 1)
         self.assertFalse(ws_entry["pr_collector_enabled"])
 
+        # Verify file:// screenshot link cleanup and stale >30min active session downgrade
+        self.assertEqual(
+            _clean_task_title("[Screenshot 2026-12-25 at 23.16.26.png](file:///var/folders/tmp/Screenshot.png)"),
+            "附截图对话",
+        )
+        self.assertEqual(
+            _clean_task_title("[Screenshot.png](file:///tmp/a.png) 帮我看下这个报错"),
+            "帮我看下这个报错",
+        )
+        old_ts = (datetime.now(timezone.utc) - timedelta(days=4)).isoformat()
+        fresh_hb = datetime.now(timezone.utc).isoformat()
+        with self.store.transaction():
+            self.store.db.execute(
+                "INSERT INTO live_sessions (session, client, workspace, cwd, title, state, updated_at, heartbeat_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                ("zombie-sess-1", "copilot", "demo/android", str(self.android_repo),
+                 "[Shot.png](file:///tmp/Shot.png)", "active", old_ts, fresh_hb),
+            )
+        snap2 = menubar_snapshot(self.store)
+        z = next(s for s in snap2["live_sessions"] if s["session"] == "zombie-sess-1")
+        self.assertEqual(z["state"], "idle")
+        self.assertEqual(z["title"], "附截图对话")
+
     def test_probe_turn_tokens_reverse_tail_scan_matches_forward_reference_and_utf8_boundaries(self):
         import time as _time
         from local_learning_runtime.tokens import _probe_turn_tokens_from_file
