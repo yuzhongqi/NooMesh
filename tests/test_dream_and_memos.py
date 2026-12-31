@@ -530,6 +530,96 @@ class DreamAndMemoTests(unittest.TestCase):
             self.assertIn("additionalContext", sub_out)
             self.assertIn("sdk-abi-hygiene", sub_out["additionalContext"])
 
+    def test_passive_heartbeats_do_not_starve_idle_auto_dream(self):
+        import threading
+        import time
+        from local_learning_runtime.host import AgentServer, raw_call
+
+        propose_memo(self.store, self.memo_spec(), 0, True)
+        authorize(self.store, ["sample/android"], True,
+                  auto_dream_source=True, dream_interval_seconds=3600)
+        self.source.write_text(
+            "package sample.host\n// edited while IDE keeps sending heartbeats\n"
+            "class HostConfigProvider {\n"
+            "    fun observeInvalidation(): Boolean = true\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            search(self.store, self.repo, "HostConfigProvider", "pre-hb")["matches"][0]["reuse"],
+            "SOFT_DRIFT",
+        )
+
+        server = AgentServer(self.store.home, idle_seconds=0.35)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # Continuously send passive inbox-heartbeat & health probes faster than idle_seconds.
+            deadline = time.monotonic() + 3.0
+            dreamed = False
+            while time.monotonic() < deadline:
+                raw_call(self.store.home, {"method": "health"}, timeout=2)
+                raw_call(self.store.home, {
+                    "method": "command",
+                    "payload": {
+                        "argv": [
+                            "--home", str(self.store.home),
+                            "inbox-heartbeat",
+                            "--session", "vscode-bg-session",
+                            "--client", "copilot",
+                            "--cwd", str(self.repo),
+                            "--state", "active",
+                            "--heartbeat-only",
+                        ],
+                    },
+                }, timeout=2)
+                row = self.store.db.execute(
+                    "SELECT value FROM state WHERE key='last_dream:sample/android'"
+                ).fetchone()
+                if row is not None:
+                    dreamed = True
+                    break
+                time.sleep(0.08)
+
+            self.assertTrue(dreamed, "Passive heartbeats starved run_idle_dreams")
+            # Host must stay warm while heartbeats keep arriving (not prematurely shut down).
+            self.assertTrue(thread.is_alive())
+            after = search(self.store, self.repo, "HostConfigProvider", "post-hb")["matches"][0]
+            self.assertEqual(after["reuse"], "APPLICABLE")
+            self.assertEqual(after["version"], 2)
+        finally:
+            server.stopping.set()
+            server.shutdown()
+            thread.join(timeout=5)
+            server.server_close()
+
+    def test_run_idle_dreams_isolates_failing_workspace(self):
+        from unittest.mock import patch
+        from local_learning_runtime.dream import dream_pass as real_dream_pass, run_idle_dreams
+
+        repo_b = self.root / "repo-b"
+        repo_b.mkdir()
+        (repo_b / "App.kt").write_text("class App\n", encoding="utf-8")
+        self.store.register("second/android", repo_b, "android")
+        authorize(self.store, ["sample/android", "second/android"], True,
+                  auto_dream_source=True, dream_interval_seconds=3600)
+
+        def flaky_dream(store, workspace, apply=False, approve=False):
+            if workspace == "sample/android":
+                raise RuntimeErrorBase("simulated transient failure in workspace 1")
+            return real_dream_pass(store, workspace, apply=apply, approve=approve)
+
+        with patch("local_learning_runtime.dream.dream_pass", side_effect=flaky_dream):
+            completed = run_idle_dreams(self.store)
+
+        self.assertEqual([c["workspace"] for c in completed], ["second/android"])
+        self.assertIsNotNone(
+            self.store.db.execute("SELECT value FROM state WHERE key='last_dream:second/android'").fetchone()
+        )
+        self.assertIsNone(
+            self.store.db.execute("SELECT value FROM state WHERE key='last_dream:sample/android'").fetchone()
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,8 @@ Strictly vendor-neutral and zero-model (`model_calls: 0`):
 """
 
 import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -18,6 +20,9 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -157,8 +162,15 @@ def save_pr_cursor(
         )
 
 
-def _git_show_file(git_root: Path, sha: str, repo_rel_path: str, *, timeout: int = 8) -> Tuple[str, bool]:
-    """Read one local file revision with `GIT_NO_LAZY_FETCH=1` so partial clones never hang."""
+def _git_show_file(
+    git_root: Path,
+    sha: str,
+    repo_rel_path: str,
+    *,
+    timeout: int = 8,
+    deadline: Optional[float] = None,
+) -> Tuple[str, bool]:
+    """Read one local file revision without lazy-fetch or GVFS/Scalar network fallback."""
     if not sha or not repo_rel_path:
         return "", False
     clean_sha = sha.strip()
@@ -167,11 +179,22 @@ def _git_show_file(git_root: Path, sha: str, repo_rel_path: str, *, timeout: int
     clean_rel = repo_rel_path.strip().lstrip("/").replace("\\", "/")
     if not clean_rel or ".." in Path(clean_rel).parts:
         return "", False
+    if deadline is not None:
+        rem = deadline - time.monotonic()
+        if rem <= 0.5:
+            return "", False
+        timeout = max(1, min(timeout, int(rem)))
     env = dict(os.environ)
     env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
     try:
         proc = subprocess.run(
-            ["git", "-C", str(git_root), "show", f"{clean_sha}:{clean_rel}"],
+            [
+                "git", "-C", str(git_root),
+                "-c", "core.usegvfshelper=false",
+                "-c", "core.gvfs=0",
+                "show", f"{clean_sha}:{clean_rel}",
+            ],
             capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL, env=env,
         )
         if proc.returncode != 0 or len(proc.stdout) > 512_000:
@@ -179,6 +202,192 @@ def _git_show_file(git_root: Path, sha: str, repo_rel_path: str, *, timeout: int
         return proc.stdout.decode("utf-8", errors="replace"), True
     except (OSError, subprocess.SubprocessError):
         return "", False
+
+
+def _get_ado_access_token(cwd: Path, *, timeout: int = 12) -> Optional[str]:
+    """Acquire an in-memory Azure DevOps Bearer token from the user's logged-in `az` CLI (never persisted/logged)."""
+    if shutil.which("az") is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                "az", "account", "get-access-token",
+                "--resource", _ADO_RESOURCE_ID,
+                "--query", "accessToken",
+                "-o", "tsv",
+            ],
+            cwd=str(cwd), capture_output=True, text=True,
+            timeout=timeout, stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    tok = (proc.stdout or "").strip()
+    return tok if len(tok) >= 20 else None
+
+
+def _ado_repo_api_base(meta: Dict[str, Any]) -> str:
+    org_url = str(meta["org_url"]).rstrip("/")
+    project = urllib.parse.quote(str(meta["project"]), safe="")
+    repo_name = urllib.parse.quote(str(meta["repo_name"]), safe="")
+    return f"{org_url}/{project}/_apis/git/repositories/{repo_name}"
+
+
+class _AdoSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTPS downgrade or cross-host redirects so Bearer tokens never leave Azure DevOps hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old_p = urllib.parse.urlparse(req.full_url)
+        new_p = urllib.parse.urlparse(newurl)
+        if new_p.scheme != "https" or (new_p.hostname or "").lower() != (old_p.hostname or "").lower():
+            raise urllib.error.HTTPError(newurl, code, "Blocked cross-host redirect", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _is_allowed_ado_host(hostname: Optional[str]) -> bool:
+    host = (hostname or "").strip().lower()
+    return host == "dev.azure.com" or host.endswith(".dev.azure.com") or host.endswith(".visualstudio.com")
+
+
+def _ado_http_json(
+    url: str,
+    token: str,
+    *,
+    method: str = "GET",
+    body: Optional[Dict[str, Any]] = None,
+    timeout: int = 20,
+) -> Tuple[Optional[Any], Optional[str], str]:
+    """Direct HTTPS JSON call to Azure DevOps REST using an in-memory Bearer token (zero subprocess startup overhead)."""
+    parsed_url = urllib.parse.urlparse(url)
+    if parsed_url.scheme != "https" or not _is_allowed_ado_host(parsed_url.hostname):
+        return None, "FETCH_ERROR", "ADO API URL must use https:// on an Azure DevOps host"
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {
+        "Authorization": "Bearer " + token,
+        "Accept": "application/json",
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    opener = urllib.request.build_opener(_AdoSafeRedirectHandler)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(8 * 1024 * 1024 + 1)
+            if len(raw) > 8 * 1024 * 1024:
+                return None, "FETCH_ERROR", "ADO response exceeded 8MB safety limit"
+            text = raw.decode("utf-8", errors="replace").strip()
+            return (json.loads(text) if text else {}), None, ""
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return None, "SKIPPED_AUTH_REQUIRED", f"ADO HTTP {exc.code}"
+        return None, "FETCH_ERROR", f"ADO HTTP {exc.code}"
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return None, "SKIPPED_OFFLINE", f"ADO network error: {type(exc).__name__}"
+    except ValueError as exc:
+        return None, "FETCH_ERROR", f"Invalid ADO JSON: {exc}"
+
+
+def _ado_api_json(
+    url: str,
+    *,
+    token: Optional[str],
+    cwd: Path,
+    method: str = "GET",
+    body: Optional[Dict[str, Any]] = None,
+    timeout: int = 20,
+) -> Tuple[Optional[Any], Optional[str], str]:
+    if token:
+        return _ado_http_json(url, token, method=method, body=body, timeout=timeout)
+    if method != "GET":
+        return None, "FETCH_ERROR", "POST requires in-memory ADO access token"
+    return _run_json_cmd(
+        ["az", "rest", "--method", "get", "--resource", _ADO_RESOURCE_ID, "--uri", url],
+        cwd=cwd, timeout=timeout,
+    )
+
+
+def _make_remote_file_fetcher(
+    provider: str,
+    meta: Dict[str, Any],
+    *,
+    ado_token: Optional[str] = None,
+) -> Optional[Callable[[str, str, Optional[float]], Tuple[str, bool]]]:
+    """Create a bounded read-only remote file fetcher fallback for partial clones / unpulled commits."""
+    git_root = Path(meta["git_root"]) if meta.get("git_root") else None
+    if git_root is None:
+        return None
+
+    if provider == "ado" and meta.get("org_url") and meta.get("project") and meta.get("repo_name"):
+        repo_api = _ado_repo_api_base(meta)
+
+        def _fetch_ado_item(sha: str, repo_rel: str, deadline: Optional[float] = None) -> Tuple[str, bool]:
+            clean_sha = (sha or "").strip()
+            clean_rel = (repo_rel or "").strip().lstrip("/").replace("\\", "/")
+            if not _SHA_RE.match(clean_sha) or not clean_rel or ".." in Path(clean_rel).parts:
+                return "", False
+            timeout = 10
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 1.5:
+                    return "", False
+                timeout = max(2, min(10, int(rem)))
+            q = urllib.parse.urlencode({
+                "path": "/" + clean_rel,
+                "versionDescriptor.version": clean_sha,
+                "versionDescriptor.versionType": "commit",
+                "includeContent": "true",
+                "api-version": "7.1",
+            })
+            data, err_code, _ = _ado_api_json(
+                f"{repo_api}/items?{q}", token=ado_token, cwd=git_root, timeout=timeout,
+            )
+            if err_code or not isinstance(data, dict):
+                return "", False
+            content = data.get("content")
+            if not isinstance(content, str) or len(content.encode("utf-8")) > 512_000:
+                return "", False
+            return content, True
+
+        return _fetch_ado_item
+
+    if provider == "github" and meta.get("repo_slug") and shutil.which("gh"):
+        slug = str(meta["repo_slug"])
+
+        def _fetch_gh_item(sha: str, repo_rel: str, deadline: Optional[float] = None) -> Tuple[str, bool]:
+            clean_sha = (sha or "").strip()
+            clean_rel = (repo_rel or "").strip().lstrip("/").replace("\\", "/")
+            if not _SHA_RE.match(clean_sha) or not clean_rel or ".." in Path(clean_rel).parts:
+                return "", False
+            timeout = 10
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 1.5:
+                    return "", False
+                timeout = max(2, min(10, int(rem)))
+            quoted_rel = urllib.parse.quote(clean_rel, safe="/")
+            data, err_code, _ = _run_json_cmd(
+                ["gh", "api", f"repos/{slug}/contents/{quoted_rel}?ref={clean_sha}"],
+                cwd=git_root, timeout=timeout,
+            )
+            if err_code or not isinstance(data, dict):
+                return "", False
+            if int(data.get("size") or 0) > 512_000 or data.get("encoding") != "base64":
+                return "", False
+            raw_b64 = data.get("content")
+            if not isinstance(raw_b64, str):
+                return "", False
+            try:
+                decoded = base64.b64decode(raw_b64.encode("ascii"), validate=False)
+            except ValueError:
+                return "", False
+            if len(decoded) > 512_000:
+                return "", False
+            return decoded.decode("utf-8", errors="replace"), True
+
+        return _fetch_gh_item
+
+    return None
 
 
 def _extract_criticized_code_from_diff_hunk(diff_hunk: str) -> str:
@@ -367,79 +576,128 @@ def _fetch_ado_merged_prs(
     since_iso: str = "",
     pr_numbers: Optional[Sequence[int]] = None,
     deadline: Optional[float] = None,
+    ado_token: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[str], str]:
     """Read-only fetch of completed Azure DevOps PRs + iterations + review threads via local `az` CLI."""
     if shutil.which("az") is None:
         return [], "SKIPPED_TOOL_MISSING", "az CLI is not installed"
     git_root = Path(meta["git_root"])
-    org_url = meta["org_url"]
-    project = meta["project"]
-    repo_name = meta["repo_name"]
-
-    base_api = f"{org_url.rstrip('/')}/{project}/_apis/git/repositories/{repo_name}/pullRequests"
+    token = ado_token if ado_token is not None else _get_ado_access_token(git_root)
+    repo_api = _ado_repo_api_base(meta)
+    base_api = f"{repo_api}/pullRequests"
+    clean_prefix = path_prefix.strip("/")
     raw_prs: List[Dict[str, Any]] = []
+    path_scoped_discovery = False
+
+    def _req_timeout(cap: int = 20) -> int:
+        if deadline is None:
+            return cap
+        return max(2, min(cap, int(deadline - time.monotonic())))
+
     if pr_numbers:
         for num in pr_numbers[:max_prs]:
             if deadline and time.monotonic() >= deadline:
                 break
-            data, err_code, err_msg = _run_json_cmd(
-                [
-                    "az", "rest", "--method", "get",
-                    "--resource", _ADO_RESOURCE_ID,
-                    "--uri", f"{base_api}/{int(num)}?api-version=7.1",
-                ],
-                cwd=git_root, timeout=20,
+            data, err_code, err_msg = _ado_api_json(
+                f"{base_api}/{int(num)}?api-version=7.1",
+                token=token, cwd=git_root, timeout=_req_timeout(20),
             )
             if err_code:
                 return [], err_code, err_msg
             if isinstance(data, dict):
                 raw_prs.append(data)
     else:
-        page_size = min(max(max_prs * 2, 25), 50)
-        for page in range(4):
-            if deadline and time.monotonic() >= deadline:
-                break
-            skip = page * page_size
-            data, err_code, err_msg = _run_json_cmd(
-                [
-                    "az", "rest", "--method", "get",
-                    "--resource", _ADO_RESOURCE_ID,
-                    "--uri", f"{base_api}?searchCriteria.status=completed&$top={page_size}&$skip={skip}&api-version=7.1",
-                ],
-                cwd=git_root, timeout=25,
+        # Fast path for monorepos: query commits scoped strictly to `path_prefix` and batch-resolve PRs.
+        if clean_prefix and token and not (deadline and time.monotonic() >= deadline):
+            commit_limit = min(max(max_prs * 3, 30), 100)
+            q = urllib.parse.urlencode({
+                "searchCriteria.itemPath": "/" + clean_prefix,
+                "$top": str(commit_limit),
+                "api-version": "7.1",
+            })
+            commits_resp, c_err, c_msg = _ado_api_json(
+                f"{repo_api}/commits?{q}",
+                token=token, cwd=git_root, timeout=_req_timeout(20),
             )
-            if err_code:
-                if raw_prs:
+            if c_err in ("SKIPPED_AUTH_REQUIRED", "SKIPPED_OFFLINE"):
+                return [], c_err, c_msg
+            commits = list(commits_resp.get("value") or ()) if (not c_err and isinstance(commits_resp, dict)) else []
+            shas = [str(c.get("commitId") or "") for c in commits if isinstance(c, dict) and c.get("commitId")]
+            seen_pids: Set[str] = set()
+            for start in range(0, len(shas), 50):
+                if deadline and time.monotonic() >= deadline:
                     break
-                return [], err_code, err_msg
-            batch = list(data.get("value") or ()) if isinstance(data, dict) else []
-            if not batch:
-                break
-            raw_prs.extend(batch)
-            oldest = str(batch[-1].get("closedDate") or "")
-            if since_iso and oldest and oldest < since_iso:
-                break
-            if len(batch) < page_size:
-                break
+                chunk = shas[start:start + 50]
+                prq_resp, q_err, _ = _ado_api_json(
+                    f"{repo_api}/pullrequestquery?api-version=7.1",
+                    token=token, cwd=git_root, method="POST",
+                    body={"queries": [{"type": "lastMergeCommit", "items": chunk}]},
+                    timeout=_req_timeout(20),
+                )
+                if q_err or not isinstance(prq_resp, dict):
+                    break
+                res_list = prq_resp.get("results") or []
+                mapping = res_list[0] if (res_list and isinstance(res_list[0], dict)) else {}
+                for sha in chunk:
+                    for pr in mapping.get(sha) or ():
+                        if not isinstance(pr, dict):
+                            continue
+                        pid = pr.get("pullRequestId")
+                        if pid is None:
+                            continue
+                        pid_str = str(pid)
+                        if pid_str in seen_pids:
+                            continue
+                        if str(pr.get("status") or "").lower() != "completed":
+                            continue
+                        seen_pids.add(pid_str)
+                        raw_prs.append(pr)
+            if raw_prs:
+                path_scoped_discovery = True
 
-    clean_prefix = path_prefix.strip("/")
+        if not raw_prs:
+            page_size = min(max(max_prs * 2, 25), 50)
+            for page in range(4):
+                if deadline and time.monotonic() >= deadline:
+                    break
+                skip = page * page_size
+                data, err_code, err_msg = _ado_api_json(
+                    f"{base_api}?searchCriteria.status=completed&$top={page_size}&$skip={skip}&api-version=7.1",
+                    token=token, cwd=git_root, timeout=_req_timeout(25),
+                )
+                if err_code:
+                    if raw_prs:
+                        break
+                    return [], err_code, err_msg
+                batch = list(data.get("value") or ()) if isinstance(data, dict) else []
+                if not batch:
+                    break
+                raw_prs.extend(batch)
+                oldest = str(batch[-1].get("closedDate") or "")
+                if since_iso and oldest and oldest < since_iso:
+                    break
+                if len(batch) < page_size:
+                    break
+
     collected: List[Dict[str, Any]] = []
-    for pr in raw_prs:
-        if len(collected) >= max_prs or (deadline and time.monotonic() >= deadline):
-            break
+    comment_bearing = 0
+    max_total = max(max_prs * 3, max_prs)
+    candidates = [
+        pr for pr in raw_prs
+        if pr.get("pullRequestId") is not None and str(pr.get("pullRequestId")) not in processed_ids
+    ]
+
+    def _fetch_one_ado_pr(pr: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], bool, Optional[str], str]:
+        """Return (collected_item_or_None, has_matching_comments, err_code, err_msg)."""
+        if deadline and time.monotonic() >= deadline:
+            return None, False, None, ""
         pid = pr.get("pullRequestId")
-        if pid is None or str(pid) in processed_ids:
-            continue
-        threads_resp, t_err, t_msg = _run_json_cmd(
-            [
-                "az", "rest", "--method", "get",
-                "--resource", _ADO_RESOURCE_ID,
-                "--uri", f"{base_api}/{int(pid)}/threads?api-version=7.1",
-            ],
-            cwd=git_root, timeout=20,
+        threads_resp, t_err, t_msg = _ado_api_json(
+            f"{base_api}/{int(pid)}/threads?api-version=7.1",
+            token=token, cwd=git_root, timeout=_req_timeout(20),
         )
         if t_err:
-            return collected, t_err, t_msg
+            return None, False, t_err, t_msg
         threads = list(threads_resp.get("value") or ()) if isinstance(threads_resp, dict) else []
 
         if clean_prefix:
@@ -448,18 +706,31 @@ def _fetch_ado_merged_prs(
                 for th in threads if isinstance(th, dict)
             ]
             if not any(fp == clean_prefix or fp.startswith(clean_prefix + "/") for fp in anchored_paths if fp):
-                continue
+                if path_scoped_discovery:
+                    completed_ts = str(pr.get("closedDate") or pr.get("creationDate") or now())
+                    return ({
+                        "pr_id": str(pid),
+                        "completed_at": completed_ts,
+                        "comment_before_shas": {},
+                        "after_sha": "",
+                        "normalized": {
+                            "review_id": f"ado-pr-{pid}",
+                            "completed_at": completed_ts,
+                            "comments": [],
+                        },
+                        "diff_hunks": {},
+                        "state": str(pr.get("status") or "completed").upper(),
+                    }, False, None, "")
+                return None, False, None, ""
 
-        iters_resp, i_err, i_msg = _run_json_cmd(
-            [
-                "az", "rest", "--method", "get",
-                "--resource", _ADO_RESOURCE_ID,
-                "--uri", f"{base_api}/{int(pid)}/iterations?api-version=7.1",
-            ],
-            cwd=git_root, timeout=20,
+        if deadline and time.monotonic() >= deadline:
+            return None, False, None, ""
+        iters_resp, i_err, i_msg = _ado_api_json(
+            f"{base_api}/{int(pid)}/iterations?api-version=7.1",
+            token=token, cwd=git_root, timeout=_req_timeout(20),
         )
         if i_err:
-            return collected, i_err, i_msg
+            return None, False, i_err, i_msg
         raw_iters = list(iters_resp.get("value") or ()) if isinstance(iters_resp, dict) else []
         iter_commit_by_id: Dict[int, str] = {}
         max_iter_id = 0
@@ -501,7 +772,7 @@ def _fetch_ado_merged_prs(
             if csha and csha != final_sha:
                 comment_before_shas[str(th["id"])] = csha
 
-        collected.append({
+        return ({
             "pr_id": str(pid),
             "completed_at": normalized["completed_at"],
             "comment_before_shas": comment_before_shas,
@@ -509,7 +780,28 @@ def _fetch_ado_merged_prs(
             "normalized": normalized,
             "diff_hunks": {},
             "state": str(pr.get("status") or "completed").upper(),
-        })
+        }, True, None, "")
+
+    wave_size = 4 if (token and len(candidates) > 1) else 1
+    for start in range(0, len(candidates), wave_size):
+        if comment_bearing >= max_prs or len(collected) >= max_total or (deadline and time.monotonic() >= deadline):
+            break
+        wave = candidates[start:start + wave_size]
+        if wave_size > 1 and len(wave) > 1:
+            with ThreadPoolExecutor(max_workers=wave_size) as pool:
+                wave_results = list(pool.map(_fetch_one_ado_pr, wave))
+        else:
+            wave_results = [_fetch_one_ado_pr(pr) for pr in wave]
+        for item, has_comments, err_c, err_m in wave_results:
+            if err_c:
+                return collected, err_c, err_m
+            if item is None:
+                continue
+            collected.append(item)
+            if has_comments:
+                comment_bearing += 1
+            if comment_bearing >= max_prs or len(collected) >= max_total:
+                break
     return collected, None, ""
 
 
@@ -522,6 +814,8 @@ def distill_fetched_prs(
     path_prefix: str = "",
     origin: str = "team_pr",
     apply: bool = True,
+    remote_file_fetcher: Optional[Callable[[str, str, Optional[float]], Tuple[str, bool]]] = None,
+    deadline: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Convert normalized fetched PRs into verified code-contrast DPO pairs using exact reviewed-vs-fixed commits."""
     clean_prefix = path_prefix.strip("/")
@@ -531,8 +825,42 @@ def distill_fetched_prs(
     latest_pr_id = ""
     latest_completed_at = ""
 
-    for item in fetched_prs:
+    def _read_revision(
+        file_cache: Dict[Tuple[str, str], Tuple[str, bool]],
+        sha: str,
+        repo_rel: str,
+    ) -> Tuple[str, bool, bool]:
+        """Return (content, ok, deadline_exceeded) trying local git first and remote fallback second."""
+        key = (sha, repo_rel)
+        if key in file_cache:
+            content, ok = file_cache[key]
+            return content, ok, False
+        if deadline is not None and (deadline - time.monotonic()) <= 0.5:
+            return "", False, True
+        content, ok = ("", False)
+        if git_root is not None:
+            content, ok = _git_show_file(git_root, sha, repo_rel, deadline=deadline)
+        if not ok and remote_file_fetcher is not None:
+            if deadline is not None and (deadline - time.monotonic()) <= 1.5:
+                return "", False, True
+            content, ok = remote_file_fetcher(sha, repo_rel, deadline)
+        file_cache[key] = (content, ok)
+        return content, ok, False
+
+    # Process smaller PRs before oversized PRs (stable sort) so one giant PR never head-of-line-blocks a batch.
+    ordered_prs = sorted(
+        fetched_prs,
+        key=lambda it: len(((it.get("normalized") or {}).get("comments")) or ()),
+    )
+
+    for idx, item in enumerate(ordered_prs):
         pr_id = str(item.get("pr_id") or "")
+        if deadline is not None and time.monotonic() >= deadline:
+            for rem_item in ordered_prs[idx:]:
+                rem_id = str(rem_item.get("pr_id") or "")
+                if rem_id:
+                    incomplete_pr_ids.append(rem_id)
+            break
         norm = item.get("normalized") or {}
         review_id = str(norm.get("review_id") or f"pr-{pr_id}")
         completed_at = str(item.get("completed_at") or norm.get("completed_at") or now())
@@ -541,18 +869,61 @@ def distill_fetched_prs(
         after_sha = str(item.get("after_sha") or "")
         diff_hunks = item.get("diff_hunks") or {}
         pr_had_missing_blob = False
+        pr_hit_deadline = False
+        pr_pairs: List[Dict[str, Any]] = []
 
         file_cache: Dict[Tuple[str, str], Tuple[str, bool]] = {}
-        for cm in norm.get("comments") or ():
-            if not cm.get("caused_edit"):
-                continue
-            if cm.get("author_kind") in ("system", "bot_noise"):
-                continue
-            if cm.get("status") in ("wont_fix", "by_design"):
-                continue
+        eligible_comments = [
+            cm for cm in (norm.get("comments") or ())
+            if cm.get("caused_edit")
+            and cm.get("author_kind") not in ("system", "bot_noise")
+            and cm.get("status") not in ("wont_fix", "by_design")
+            and len((cm.get("text") or "").strip()) >= 12
+        ]
+        # Bounded parallel prefetch of unique (sha, path) revisions when remote fallback is enabled.
+        if remote_file_fetcher is not None and after_sha and len(eligible_comments) > 1:
+            needed_keys: List[Tuple[str, str]] = []
+            seen_keys: Set[Tuple[str, str]] = set()
+            for cm in eligible_comments:
+                rel_path = (cm.get("path") or "").strip().lstrip("/")
+                if not rel_path:
+                    continue
+                repo_rel = f"{clean_prefix}/{rel_path}" if clean_prefix else rel_path
+                cid = str(cm.get("id") or "")
+                reviewed_sha = comment_before_shas.get(cid) or fallback_before_sha
+                for sha in (after_sha, reviewed_sha):
+                    if sha and (sha, repo_rel) not in seen_keys:
+                        seen_keys.add((sha, repo_rel))
+                        needed_keys.append((sha, repo_rel))
+            if len(needed_keys) > 1:
+                def _prefetch_one(pair_key: Tuple[str, str]) -> Tuple[Tuple[str, str], str, bool, bool]:
+                    s, p = pair_key
+                    if deadline is not None and (deadline - time.monotonic()) <= 0.5:
+                        return pair_key, "", False, True
+                    c, ok_ = ("", False)
+                    if git_root is not None:
+                        c, ok_ = _git_show_file(git_root, s, p, deadline=deadline)
+                    if not ok_:
+                        if deadline is not None and (deadline - time.monotonic()) <= 1.5:
+                            return pair_key, "", False, True
+                        c, ok_ = remote_file_fetcher(s, p, deadline)
+                    return pair_key, c, ok_, False
+
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    for pkey, content, ok_, timed_out in pool.map(_prefetch_one, needed_keys):
+                        if timed_out:
+                            pr_hit_deadline = True
+                        else:
+                            file_cache[pkey] = (content, ok_)
+                if pr_hit_deadline:
+                    for rem_item in ordered_prs[idx:]:
+                        rem_id = str(rem_item.get("pr_id") or "")
+                        if rem_id:
+                            incomplete_pr_ids.append(rem_id)
+                    break
+
+        for cm in eligible_comments:
             text = (cm.get("text") or "").strip()
-            if len(text) < 12:
-                continue
             rel_path = (cm.get("path") or "").strip().lstrip("/")
             line = cm.get("line") if isinstance(cm.get("line"), int) and cm.get("line") >= 1 else None
             repo_rel = f"{clean_prefix}/{rel_path}" if (clean_prefix and rel_path) else rel_path
@@ -563,15 +934,17 @@ def distill_fetched_prs(
             rej_snip, cho_snip = "", ""
             before_ok, after_ok = False, False
 
-            if git_root is not None and repo_rel and after_sha:
-                if (after_sha, repo_rel) not in file_cache:
-                    file_cache[(after_sha, repo_rel)] = _git_show_file(git_root, after_sha, repo_rel)
-                after_text, after_ok = file_cache[(after_sha, repo_rel)]
+            if (git_root is not None or remote_file_fetcher is not None) and repo_rel and after_sha:
+                after_text, after_ok, timed_out = _read_revision(file_cache, after_sha, repo_rel)
+                if timed_out:
+                    pr_hit_deadline = True
+                    break
 
                 if reviewed_sha and reviewed_sha != after_sha:
-                    if (reviewed_sha, repo_rel) not in file_cache:
-                        file_cache[(reviewed_sha, repo_rel)] = _git_show_file(git_root, reviewed_sha, repo_rel)
-                    before_text, before_ok = file_cache[(reviewed_sha, repo_rel)]
+                    before_text, before_ok, timed_out = _read_revision(file_cache, reviewed_sha, repo_rel)
+                    if timed_out:
+                        pr_hit_deadline = True
+                        break
                     if not before_ok or not after_ok:
                         pr_had_missing_blob = True
 
@@ -602,8 +975,16 @@ def distill_fetched_prs(
             if pair.get("rejected_snippet") and pair["rejected_snippet"] == pair.get("chosen_snippet"):
                 pair["rejected_snippet"] = ""
                 pair["chosen_snippet"] = ""
-            pairs_to_ingest.append(pair)
+            pr_pairs.append(pair)
 
+        if pr_hit_deadline:
+            for rem_item in ordered_prs[idx:]:
+                rem_id = str(rem_item.get("pr_id") or "")
+                if rem_id:
+                    incomplete_pr_ids.append(rem_id)
+            break
+
+        pairs_to_ingest.extend(pr_pairs)
         if pr_id:
             if pr_had_missing_blob:
                 incomplete_pr_ids.append(pr_id)
@@ -683,7 +1064,9 @@ def run_pr_collector(
         }
     resolved_prefix = (meta.get("path_prefix") or "") if path_prefix is None else path_prefix.strip("/")
     repo_slug = meta.get("repo_slug") or workspace
-    deadline = time.monotonic() + max(10, min(180, int(max_seconds)))
+    budget_sec = max(10, min(180, int(max_seconds)))
+    start_mono = time.monotonic()
+    deadline = start_mono + budget_sec
     # High-priority sweep of the user's own watched PRs sharing one bounded wall-clock deadline.
     watchlist_summary: Dict[str, Any] = {"status": "SKIPPED", "checked": 0, "distilled_pairs": 0}
     if fetcher is None:
@@ -694,6 +1077,14 @@ def run_pr_collector(
     cursor = load_pr_cursor(store, workspace, resolved_provider, repo_slug, resolved_prefix)
     processed_set = set(cursor["processed_ids"])
 
+    git_root = Path(meta["git_root"]) if meta.get("git_root") else None
+    ado_token: Optional[str] = None
+    remote_fetcher: Optional[Callable[[str, str, Optional[float]], Tuple[str, bool]]] = None
+    if fetcher is None:
+        if resolved_provider == "ado" and git_root is not None:
+            ado_token = _get_ado_access_token(git_root)
+        remote_fetcher = _make_remote_file_fetcher(resolved_provider, meta, ado_token=ado_token)
+
     fetch_fn = fetcher or (_fetch_github_merged_prs if resolved_provider == "github" else _fetch_ado_merged_prs)
     if fetcher is not None:
         fetched, err_code, err_msg = fetch_fn(
@@ -703,14 +1094,19 @@ def run_pr_collector(
             max_prs=max_prs,
         )
     else:
-        fetched, err_code, err_msg = fetch_fn(
-            meta,
-            path_prefix=resolved_prefix,
-            processed_ids=processed_set,
-            max_prs=max_prs,
-            since_iso=cursor["last_completed_at"],
-            deadline=deadline,
-        )
+        # Reserve ~45% of remaining wall-clock budget for code slicing & SQLite persistence.
+        rem_sec = max(4.0, deadline - time.monotonic())
+        fetch_deadline = min(deadline, time.monotonic() + max(4.0, rem_sec * 0.55))
+        fetch_kwargs: Dict[str, Any] = {
+            "path_prefix": resolved_prefix,
+            "processed_ids": processed_set,
+            "max_prs": max_prs,
+            "since_iso": cursor["last_completed_at"],
+            "deadline": fetch_deadline,
+        }
+        if resolved_provider == "ado":
+            fetch_kwargs["ado_token"] = ado_token
+        fetched, err_code, err_msg = fetch_fn(meta, **fetch_kwargs)
     if err_code and not fetched:
         return {
             "schema": "llr.pr_collector_run.v1",
@@ -723,7 +1119,6 @@ def run_pr_collector(
             "model_calls": 0,
         }
 
-    git_root = Path(meta["git_root"]) if meta.get("git_root") else None
     distilled = distill_fetched_prs(
         store,
         workspace,
@@ -732,6 +1127,8 @@ def run_pr_collector(
         path_prefix=resolved_prefix,
         origin="team_pr",
         apply=not dry_run,
+        remote_file_fetcher=remote_fetcher,
+        deadline=deadline if fetcher is None else None,
     )
 
     if not dry_run and distilled["processed_pr_ids"]:

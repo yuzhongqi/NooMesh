@@ -25,6 +25,8 @@ from .pr_distill_collector import (
     SUPPORTED_PROVIDERS,
     _fetch_ado_merged_prs,
     _fetch_github_merged_prs,
+    _get_ado_access_token,
+    _make_remote_file_fetcher,
     detect_pr_provider,
     distill_fetched_prs,
 )
@@ -300,6 +302,14 @@ def retrospect_self_pr(
     existing_body = json.loads(wrow["body"]) if (wrow is not None and wrow["body"]) else {}
     existing_repo_key = wrow["repository"] if wrow is not None else repo_key
 
+    git_root = Path(meta["git_root"]) if meta.get("git_root") else None
+    ado_token: Optional[str] = None
+    remote_fetcher = None
+    if fetcher is None:
+        if resolved_provider == "ado" and git_root is not None:
+            ado_token = _get_ado_access_token(git_root)
+        remote_fetcher = _make_remote_file_fetcher(resolved_provider, meta, ado_token=ado_token)
+
     fetch_fn = fetcher or (_fetch_github_merged_prs if resolved_provider == "github" else _fetch_ado_merged_prs)
     if fetcher is not None:
         fetched, err_code, err_msg = fetch_fn(
@@ -310,14 +320,16 @@ def retrospect_self_pr(
             pr_numbers=[pr_number],
         )
     else:
-        fetched, err_code, err_msg = fetch_fn(
-            meta,
-            path_prefix=resolved_prefix,
-            processed_ids=set(),
-            max_prs=1,
-            pr_numbers=[pr_number],
-            deadline=deadline,
-        )
+        fetch_kwargs: Dict[str, Any] = {
+            "path_prefix": resolved_prefix,
+            "processed_ids": set(),
+            "max_prs": 1,
+            "pr_numbers": [pr_number],
+            "deadline": deadline,
+        }
+        if resolved_provider == "ado":
+            fetch_kwargs["ado_token"] = ado_token
+        fetched, err_code, err_msg = fetch_fn(meta, **fetch_kwargs)
     stamp = now()
     if err_code and not fetched:
         if not dry_run and wrow is not None:
@@ -356,7 +368,6 @@ def retrospect_self_pr(
     elif not pr_item.get("after_sha"):
         pr_item["after_sha"] = _current_head_sha(ws_root)
 
-    git_root = Path(meta["git_root"]) if meta.get("git_root") else None
     # Only use recorded initial_head_sha as reviewed_before_sha when verified to be an ancestor of after_sha!
     if (initial_sha and not pr_item.get("reviewed_before_sha")
             and git_root is not None and pr_item.get("after_sha")
@@ -380,6 +391,8 @@ def retrospect_self_pr(
         path_prefix=resolved_prefix,
         origin="self_pr_rework",
         apply=not dry_run,
+        remote_file_fetcher=remote_fetcher,
+        deadline=deadline if fetcher is None else None,
     )
 
     is_incomplete = bool(distilled.get("incomplete_pr_ids"))

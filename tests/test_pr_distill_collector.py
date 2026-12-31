@@ -250,6 +250,191 @@ class PrDistillCollectorTests(unittest.TestCase):
         self.assertEqual(dis_res["status"], "DISABLED")
         self.assertEqual(len(pr_collector_status(self.store, "demo-sdk/ios")["enabled_collectors"]), 0)
 
+    def test_git_show_disables_gvfs_and_distill_uses_remote_fallback_with_deadline(self):
+        import time
+        from unittest.mock import patch
+        from local_learning_runtime.pr_distill_collector import _git_show_file, distill_fetched_prs
+
+        seen_cmd = {}
+
+        def fake_run(cmd, **kwargs):
+            seen_cmd["argv"] = cmd
+            seen_cmd["env"] = kwargs.get("env", {})
+            return subprocess.CompletedProcess(cmd, 128, stdout=b"", stderr=b"missing")
+
+        with patch("local_learning_runtime.pr_distill_collector.subprocess.run", side_effect=fake_run):
+            text, ok = _git_show_file(self.mono, "deadbeef1234", "sdk/Sources/Core/BillingClient.swift")
+        self.assertFalse(ok)
+        self.assertEqual(text, "")
+        self.assertIn("core.usegvfshelper=false", seen_cmd["argv"])
+        self.assertIn("core.gvfs=0", seen_cmd["argv"])
+        self.assertEqual(seen_cmd["env"].get("GIT_NO_LAZY_FETCH"), "1")
+        self.assertEqual(seen_cmd["env"].get("GIT_TERMINAL_PROMPT"), "0")
+
+        # Remote fallback hydrates uncached partial-clone SHAs with full before/after contrast.
+        before_sha = "1111111111111111111111111111111111111111"
+        after_sha = "2222222222222222222222222222222222222222"
+        remote_blobs = {
+            (before_sha, "sdk/Sources/Core/BillingClient.swift"): (
+                "public final class BillingClient {\n    public func fetch() -> Int {\n        return DispatchQueue.main.sync { 1 }\n    }\n}\n",
+                True,
+            ),
+            (after_sha, "sdk/Sources/Core/BillingClient.swift"): (
+                "public final class BillingClient {\n    public func fetch() async -> Int {\n        return await MainActor.run { 1 }\n    }\n}\n",
+                True,
+            ),
+        }
+
+        def make_pr(pr_id: str, completed_at: str):
+            return {
+                "pr_id": pr_id,
+                "completed_at": completed_at,
+                "comment_before_shas": {"c1": before_sha},
+                "after_sha": after_sha,
+                "normalized": {
+                    "review_id": f"ado-pr-{pr_id}",
+                    "completed_at": completed_at,
+                    "comments": [{
+                        "id": "c1",
+                        "author_kind": "human",
+                        "status": "fixed",
+                        "path": "Sources/Core/BillingClient.swift",
+                        "line": 3,
+                        "text": "Avoid DispatchQueue.main.sync inside BillingClient.fetch; use MainActor.run asynchronously.",
+                        "caused_edit": True,
+                    }],
+                },
+                "diff_hunks": {},
+            }
+
+        res_remote = distill_fetched_prs(
+            self.store,
+            "demo-sdk/ios",
+            [make_pr("201", "2026-12-30T10:00:00Z")],
+            git_root=self.mono,
+            path_prefix="sdk",
+            apply=True,
+            remote_file_fetcher=lambda sha, rel, dl: remote_blobs.get((sha, rel), ("", False)),
+            deadline=time.monotonic() + 30,
+        )
+        self.assertEqual(res_remote["processed_pr_ids"], ["201"])
+        self.assertEqual(res_remote["incomplete_pr_ids"], [])
+        self.assertEqual(res_remote["with_code_contrast"], 1)
+
+        # Deadline hit after PR #1 preserves PR #1 progress and leaves PR #2 retryable in incomplete_pr_ids.
+        calls = {"n": 0}
+        base_t = time.monotonic()
+        fake_now = {"t": base_t}
+
+        def slowing_fetcher(sha, rel, dl):
+            calls["n"] += 1
+            if calls["n"] >= 3:
+                fake_now["t"] = base_t + 999.0
+            return remote_blobs.get((sha, rel), ("", False))
+
+        with patch("local_learning_runtime.pr_distill_collector.time.monotonic", side_effect=lambda: fake_now["t"]):
+            res_dl = distill_fetched_prs(
+                self.store,
+                "demo-sdk/ios",
+                [make_pr("202", "2026-12-30T11:00:00Z"), make_pr("203", "2026-12-30T12:00:00Z")],
+                git_root=self.mono,
+                path_prefix="sdk",
+                apply=False,
+                remote_file_fetcher=slowing_fetcher,
+                deadline=base_t + 10.0,
+            )
+        self.assertEqual(res_dl["processed_pr_ids"], ["202"])
+        self.assertEqual(res_dl["incomplete_pr_ids"], ["203"])
+        self.assertEqual(res_dl["distilled_pairs"], 1)
+
+    def test_ado_path_scoped_discovery_uses_commits_pullrequestquery_and_marks_zero_comment_prs(self):
+        from unittest.mock import patch
+        from local_learning_runtime.pr_distill_collector import _fetch_ado_merged_prs
+
+        meta = {
+            "provider": "ado",
+            "git_root": str(self.mono),
+            "org_url": "https://dev.azure.com/contoso",
+            "project": "CoreProj",
+            "repo_name": "MonoRepo",
+            "repo_slug": "contoso/CoreProj/MonoRepo",
+            "path_prefix": "sdk",
+        }
+        seen_urls = []
+
+        def fake_http(url, token, *, method="GET", body=None, timeout=20):
+            seen_urls.append((method, url))
+            if "/commits?" in url:
+                self.assertIn("searchCriteria.itemPath=%2Fsdk", url)
+                return {"value": [{"commitId": "aaaa1111"}, {"commitId": "bbbb2222"}]}, None, ""
+            if "/pullrequestquery?" in url:
+                self.assertEqual(method, "POST")
+                return {
+                    "results": [{
+                        "aaaa1111": [{
+                            "pullRequestId": 501,
+                            "status": "completed",
+                            "closedDate": "2026-12-30T12:00:00Z",
+                            "lastMergeCommit": {"commitId": "aaaa1111"},
+                        }],
+                        "bbbb2222": [{
+                            "pullRequestId": 502,
+                            "status": "completed",
+                            "closedDate": "2026-12-30T11:00:00Z",
+                            "lastMergeCommit": {"commitId": "bbbb2222"},
+                        }],
+                    }]
+                }, None, ""
+            if "/pullRequests/501/threads?" in url:
+                # Zero-comment PR on sdk -> marked processed without wasting /iterations call!
+                return {"value": []}, None, ""
+            if "/pullRequests/502/threads?" in url:
+                return {
+                    "value": [{
+                        "id": 9,
+                        "status": "fixed",
+                        "threadContext": {"filePath": "/sdk/Sources/Core/BillingClient.swift", "rightFileStart": {"line": 3}},
+                        "pullRequestThreadContext": {"iterationContext": {"secondComparingIteration": 1}},
+                        "comments": [{
+                            "id": 1,
+                            "commentType": "text",
+                            "author": {"displayName": "Reviewer"},
+                            "content": "Avoid DispatchQueue.main.sync in BillingClient.",
+                        }],
+                    }]
+                }, None, ""
+            if "/pullRequests/502/iterations?" in url:
+                return {"value": [
+                    {"id": 1, "sourceRefCommit": {"commitId": "cccc3333"}},
+                    {"id": 2, "sourceRefCommit": {"commitId": "dddd4444"}},
+                ]}, None, ""
+            raise AssertionError(f"Unexpected ADO URL: {method} {url}")
+
+        with patch("local_learning_runtime.pr_distill_collector.shutil.which", return_value="/usr/local/bin/az"), \
+             patch("local_learning_runtime.pr_distill_collector._ado_http_json", side_effect=fake_http):
+            collected, err_code, err_msg = _fetch_ado_merged_prs(
+                meta,
+                path_prefix="sdk",
+                processed_ids=set(),
+                max_prs=5,
+                ado_token="test-token-value-1234567890",
+            )
+
+        self.assertIsNone(err_code, err_msg)
+        self.assertEqual([item["pr_id"] for item in collected], ["501", "502"])
+        self.assertEqual(collected[0]["normalized"]["comments"], [])
+        self.assertEqual(collected[1]["comment_before_shas"], {"9": "cccc3333"})
+        # Verify zero-comment PR #501 did NOT trigger /iterations, and full-repo pagination was NOT called.
+        self.assertFalse(any("/pullRequests/501/iterations" in u for _, u in seen_urls))
+        self.assertFalse(any("searchCriteria.status=completed" in u for _, u in seen_urls))
+
+        # Verify ADO HTTP helper rejects non-HTTPS and non-ADO host URLs before sending Bearer token.
+        from local_learning_runtime.pr_distill_collector import _ado_http_json
+        _, err_http, _ = _ado_http_json("http://dev.azure.com/contoso/proj", "secret-token")
+        self.assertEqual(err_http, "FETCH_ERROR")
+        _, err_host, _ = _ado_http_json("https://evil.example.com/dev.azure.com", "secret-token")
+        self.assertEqual(err_host, "FETCH_ERROR")
+
 
 if __name__ == "__main__":
     unittest.main()
