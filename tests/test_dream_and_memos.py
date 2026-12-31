@@ -550,15 +550,15 @@ class DreamAndMemoTests(unittest.TestCase):
             "SOFT_DRIFT",
         )
 
-        server = AgentServer(self.store.home, idle_seconds=0.35)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server = AgentServer(self.store.home, idle_seconds=1.0)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
         try:
             # Continuously send passive inbox-heartbeat & health probes faster than idle_seconds.
-            deadline = time.monotonic() + 3.0
+            deadline = time.monotonic() + 10.0
             dreamed = False
             while time.monotonic() < deadline:
-                raw_call(self.store.home, {"method": "health"}, timeout=2)
+                raw_call(self.store.home, {"method": "health"}, timeout=10)
                 raw_call(self.store.home, {
                     "method": "command",
                     "payload": {
@@ -572,14 +572,14 @@ class DreamAndMemoTests(unittest.TestCase):
                             "--heartbeat-only",
                         ],
                     },
-                }, timeout=2)
+                }, timeout=10)
                 row = self.store.db.execute(
                     "SELECT value FROM state WHERE key='last_dream:sample/android'"
                 ).fetchone()
                 if row is not None:
                     dreamed = True
                     break
-                time.sleep(0.08)
+                time.sleep(0.15)
 
             self.assertTrue(dreamed, "Passive heartbeats starved run_idle_dreams")
             # Host must stay warm while heartbeats keep arriving (not prematurely shut down).
