@@ -223,7 +223,7 @@ def _resolve_workspace_rel_paths(
 
 
 def _has_post_training_data(store: Store, workspace: str) -> bool:
-    for tbl in ("repo_module_priors", "repo_preference_pairs"):
+    for tbl in ("repo_module_priors", "repo_preference_pairs", "repo_knowledge_slots"):
         if store.db.execute(f"SELECT 1 FROM {tbl} WHERE workspace=? LIMIT 1", (workspace,)).fetchone():
             return True
     return False
@@ -270,7 +270,7 @@ def _maybe_auto_pre_coding_brief(
         )
     except (RuntimeErrorBase, OSError, ValueError):
         return None
-    if not brief.get("module_priors") and not brief.get("in_context_dpo_pairs"):
+    if not brief.get("module_priors") and not brief.get("in_context_dpo_pairs") and not brief.get("atlas_slots"):
         return None
 
     compact_priors = []
@@ -295,6 +295,35 @@ def _maybe_auto_pre_coding_brief(
         }
         for p in brief.get("in_context_dpo_pairs", ())[:3]
     ]
+    compact_slots = [
+        {
+            "slot_id": s["slot_id"],
+            "title": s["title"],
+            "maturity": s["maturity"],
+            "repo_delta": s.get("repo_delta", "")[:200],
+            "legacy_do_not_copy": [
+                {"symbol": w.get("symbol", ""), "reason": str(w.get("reason", ""))[:100]}
+                for w in (s.get("legacy_do_not_copy") or ())[:2]
+            ],
+        }
+        for s in brief.get("atlas_slots", ())[:2]
+    ]
+    missing_jit: List[Dict[str, Any]] = []
+    if store.db.execute(
+        "SELECT 1 FROM repo_knowledge_slots WHERE workspace=? LIMIT 1", (workspace,),
+    ).fetchone() is not None:
+        from .repo_atlas import build_design_blueprint
+        bp = build_design_blueprint(store, workspace, goal=query_text, target_files=rel_paths[:6], max_slots=3)
+        missing_jit = [
+            {
+                "slot_id": m["slot_id"],
+                "title": m["title"],
+                "maturity": m["maturity"],
+                "candidate_files": m.get("candidate_files", [])[:2],
+            }
+            for m in (bp.get("missing_slots") or ())[:2]
+        ]
+
     out: Dict[str, Any] = {
         "schema": "llr.auto_pre_coding_brief.v1",
         "workspace": workspace,
@@ -302,8 +331,15 @@ def _maybe_auto_pre_coding_brief(
         "trust_notice": brief.get("trust_notice", ""),
         "module_prior": compact_priors[0] if compact_priors else None,
         "in_context_dpo_pairs": compact_pairs,
+        "atlas_slots": compact_slots,
+        "semantic_findings": brief.get("semantic_findings", [])[:2],
+        "runtime_claims": brief.get("runtime_claims", [])[:2],
+        "missing_slots_jit": missing_jit,
         "directives": brief.get("design_directives", ())[:4],
     }
+    for trim_key in ("missing_slots_jit", "semantic_findings", "runtime_claims", "atlas_slots"):
+        while len(canonical(out).encode("utf-8")) > 4800 and out.get(trim_key):
+            out[trim_key].pop()
     while len(canonical(out).encode("utf-8")) > 4800 and len(out["in_context_dpo_pairs"]) > 1:
         out["in_context_dpo_pairs"].pop()
     with store.transaction():

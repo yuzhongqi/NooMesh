@@ -1,5 +1,6 @@
 """Deterministic zero-model structural gate engine driven by workspace rulepacks."""
 
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -754,6 +755,71 @@ def audit_diff(
             for violation in violations[before:]:
                 violation["memo"] = link
 
+    # Built-in Periodic Table ('Repo Atlas') legacy anti-pattern advisory check & build/test hints.
+    recommended_verification: List[Dict[str, str]] = []
+    if workspace:
+        slot_rows = store.db.execute(
+            "SELECT slot_id, title, body FROM repo_knowledge_slots WHERE workspace=?",
+            (workspace,),
+        ).fetchall()
+        legacy_checks: List[Tuple[str, str, str, re.Pattern, str]] = []
+        seen_leg_syms: Set[str] = set()
+        for srow in slot_rows:
+            try:
+                sbody = json.loads(srow["body"]) if srow["body"] else {}
+            except ValueError:
+                continue
+            if srow["slot_id"] == "build_test_verify":
+                for c in ((sbody.get("explored") or {}).get("build_test_commands") or ())[:3]:
+                    recommended_verification.append({"kind": "explored", "command": str(c), "source": "repo_atlas"})
+                for h in (sbody.get("build_test_hints") or ())[:3]:
+                    if isinstance(h, dict) and h.get("command"):
+                        recommended_verification.append({
+                            "kind": str(h.get("kind") or "check"),
+                            "command": str(h["command"]),
+                            "source": str(h.get("source") or "manifest"),
+                        })
+            for leg in sbody.get("legacy_do_not_copy") or ():
+                if not isinstance(leg, dict):
+                    continue
+                if leg.get("source") not in ("explored", "pr_falsification"):
+                    continue
+                sym = str(leg.get("symbol") or "").strip()
+                if not re.match(r"^[A-Za-z_][A-Za-z0-9_.]{4,64}$", sym) or sym in seen_leg_syms:
+                    continue
+                seen_leg_syms.add(sym)
+                legacy_checks.append((
+                    srow["slot_id"],
+                    srow["title"],
+                    sym,
+                    re.compile(r"\b" + re.escape(sym) + r"\b"),
+                    str(leg.get("reason") or "Marked legacy_do_not_copy in Repo Atlas")[:180],
+                ))
+        if legacy_checks:
+            for fpath, added_lines in sorted(added_by_file.items()):
+                if _is_test_or_snapshot(fpath):
+                    continue
+                if default_code_exts and not any(fpath.lower().endswith(ext.lower()) for ext in default_code_exts):
+                    continue
+                for line_no, text in added_lines:
+                    stripped = text.strip()
+                    if not stripped or stripped.startswith(("//", "/*", "*", "#", "import ", "package ")):
+                        continue
+                    for slot_id, slot_title, sym, pat, reason in legacy_checks:
+                        if pat.search(stripped):
+                            violations.append({
+                                "rule": "atlas_legacy_do_not_copy",
+                                "severity": "WARN",
+                                "slot_id": slot_id,
+                                "symbol": sym,
+                                "file": fpath,
+                                "line": line_no,
+                                "message": (
+                                    f"Added code references '{sym}', marked legacy_do_not_copy in Repo Atlas "
+                                    f"slot '{slot_id}' ({slot_title}): {reason}"
+                                ),
+                            })
+
     # Built-in diff scope baseline (always active, thresholds configurable via diff_limits).
     max_prod = int(diff_limits["max_prod_files"])
     max_total = int(diff_limits["max_total_files"])
@@ -784,5 +850,6 @@ def audit_diff(
         "error_count": error_count,
         "warn_count": warn_count,
         "violations": violations,
+        "recommended_verification": recommended_verification[:4],
         "model_calls": 0,
     }

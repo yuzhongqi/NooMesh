@@ -142,7 +142,7 @@ TOOLS = [
                     "(with Repo Deltas, authoritative seams, legacy warnings, PR contrasts, and missing JIT slots).",
      "inputSchema": {"type": "object", "properties": {
          "workspace": _TEXT,
-         "action": {"type": "string", "enum": ["show", "sync", "slot", "blueprint"]},
+         "action": {"type": "string", "enum": ["show", "sync", "slot", "blueprint", "next"]},
          "slot_id": {"type": "string", "minLength": 1, "maxLength": 64},
          "goal": {"type": "string", "maxLength": 2000},
          "target_files": {"type": "array", "items": {"type": "string", "maxLength": 400}, "maxItems": 40},
@@ -475,7 +475,13 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
                 max_modules=args.get("max_modules", 2),
             )
         elif params["name"] == "local_repo_atlas":
-            from .repo_atlas import build_design_blueprint, show_repo_atlas, show_repo_slot, sync_repo_atlas
+            from .repo_atlas import (
+                build_design_blueprint,
+                pick_next_curriculum_slot,
+                show_repo_atlas,
+                show_repo_slot,
+                sync_repo_atlas,
+            )
             object_fields(args, {"workspace"}, {"action", "slot_id", "goal", "target_files", "max_slots"})
             action = args.get("action") or ("blueprint" if args.get("goal") or args.get("target_files") else ("slot" if args.get("slot_id") else "show"))
             if action == "sync":
@@ -483,6 +489,8 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
             elif action == "slot":
                 require(bool(args.get("slot_id")), "slot_id is required when action='slot'")
                 result = show_repo_slot(store, args["workspace"], args["slot_id"])
+            elif action == "next":
+                result = pick_next_curriculum_slot(store, args["workspace"], slot_id=args.get("slot_id"))
             elif action == "blueprint":
                 result = build_design_blueprint(
                     store, args["workspace"],

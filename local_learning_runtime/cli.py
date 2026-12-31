@@ -349,6 +349,7 @@ def parser() -> argparse.ArgumentParser:
     learn.add_argument("--profile", help="Dedicated CLI login directory for --mode background")
     learn.add_argument("--model", help="Optional background CLI model name (default auto)")
     learn.add_argument("--goal", default="", help="Omit to explore architecture and open questions")
+    learn.add_argument("--slot", help="Target one Periodic Table slot ID or 'next' to explore the highest-priority gap")
     learn.add_argument("--max-items", type=int, default=8)
     learn.add_argument("--max-seconds", type=int, default=120)
     learn.add_argument("--max-files", type=int, default=250)
@@ -787,6 +788,9 @@ def parser() -> argparse.ArgumentParser:
     atlas_bp.add_argument("--goal", default="")
     atlas_bp.add_argument("--file", dest="files", action="append", default=[])
     atlas_bp.add_argument("--max-slots", type=int, default=5)
+    atlas_next = atlas_sub.add_parser("next")
+    atlas_next.add_argument("--workspace", required=True)
+    atlas_next.add_argument("--slot", default="next")
     atlas_save = atlas_sub.add_parser("save")
     atlas_save.add_argument("--workspace", required=True)
     atlas_save.add_argument("--slot", required=True)
@@ -1085,8 +1089,15 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
         require(not args.wait or args.run, "--wait requires --run")
         checks = read_json(args.checks) if args.checks else []
         require(isinstance(checks, list), "--checks requires a JSON array")
+        mission_goal = args.goal
+        slot_packet = None
+        if getattr(args, "slot", None):
+            from .repo_atlas import pick_next_curriculum_slot
+            slot_packet = pick_next_curriculum_slot(store, args.workspace, slot_id=args.slot)
+            if slot_packet.get("status") == "READY" and not mission_goal:
+                mission_goal = slot_packet["mission_goal"]
         spec = provider.mission_spec(
-            args.workspace, args.mission, args.goal, max_items=args.max_items,
+            args.workspace, args.mission, mission_goal, max_items=args.max_items,
             max_seconds=args.max_seconds, max_files=args.max_files, max_bytes=args.max_bytes,
             max_model_calls=args.max_model_calls, max_spend_micro=args.max_spend_micro,
             checks=checks, share=args.share, mode=args.mode, host=args.host,
@@ -1251,6 +1262,7 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
     if args.command == "repo-atlas":
         from .repo_atlas import (
             build_design_blueprint,
+            pick_next_curriculum_slot,
             record_slot_exploration,
             show_repo_atlas,
             show_repo_slot,
@@ -1262,6 +1274,8 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
             return show_repo_atlas(store, args.workspace)
         if args.atlas_action == "slot":
             return show_repo_slot(store, args.workspace, args.slot)
+        if args.atlas_action == "next":
+            return pick_next_curriculum_slot(store, args.workspace, slot_id=args.slot)
         if args.atlas_action == "blueprint":
             return build_design_blueprint(
                 store, args.workspace, goal=args.goal, target_files=args.files, max_slots=args.max_slots,
