@@ -12,6 +12,7 @@ Strictly vendor-neutral and zero-model (`model_calls: 0`):
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -681,18 +682,22 @@ def _fetch_ado_merged_prs(
     collected: List[Dict[str, Any]] = []
     comment_bearing = 0
     max_total = max(max_prs * 3, max_prs)
-    for pr in raw_prs:
-        if comment_bearing >= max_prs or len(collected) >= max_total or (deadline and time.monotonic() >= deadline):
-            break
+    candidates = [
+        pr for pr in raw_prs
+        if pr.get("pullRequestId") is not None and str(pr.get("pullRequestId")) not in processed_ids
+    ]
+
+    def _fetch_one_ado_pr(pr: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], bool, Optional[str], str]:
+        """Return (collected_item_or_None, has_matching_comments, err_code, err_msg)."""
+        if deadline and time.monotonic() >= deadline:
+            return None, False, None, ""
         pid = pr.get("pullRequestId")
-        if pid is None or str(pid) in processed_ids:
-            continue
         threads_resp, t_err, t_msg = _ado_api_json(
             f"{base_api}/{int(pid)}/threads?api-version=7.1",
             token=token, cwd=git_root, timeout=_req_timeout(20),
         )
         if t_err:
-            return collected, t_err, t_msg
+            return None, False, t_err, t_msg
         threads = list(threads_resp.get("value") or ()) if isinstance(threads_resp, dict) else []
 
         if clean_prefix:
@@ -703,7 +708,7 @@ def _fetch_ado_merged_prs(
             if not any(fp == clean_prefix or fp.startswith(clean_prefix + "/") for fp in anchored_paths if fp):
                 if path_scoped_discovery:
                     completed_ts = str(pr.get("closedDate") or pr.get("creationDate") or now())
-                    collected.append({
+                    return ({
                         "pr_id": str(pid),
                         "completed_at": completed_ts,
                         "comment_before_shas": {},
@@ -715,17 +720,17 @@ def _fetch_ado_merged_prs(
                         },
                         "diff_hunks": {},
                         "state": str(pr.get("status") or "completed").upper(),
-                    })
-                continue
+                    }, False, None, "")
+                return None, False, None, ""
 
         if deadline and time.monotonic() >= deadline:
-            break
+            return None, False, None, ""
         iters_resp, i_err, i_msg = _ado_api_json(
             f"{base_api}/{int(pid)}/iterations?api-version=7.1",
             token=token, cwd=git_root, timeout=_req_timeout(20),
         )
         if i_err:
-            return collected, i_err, i_msg
+            return None, False, i_err, i_msg
         raw_iters = list(iters_resp.get("value") or ()) if isinstance(iters_resp, dict) else []
         iter_commit_by_id: Dict[int, str] = {}
         max_iter_id = 0
@@ -767,7 +772,7 @@ def _fetch_ado_merged_prs(
             if csha and csha != final_sha:
                 comment_before_shas[str(th["id"])] = csha
 
-        collected.append({
+        return ({
             "pr_id": str(pid),
             "completed_at": normalized["completed_at"],
             "comment_before_shas": comment_before_shas,
@@ -775,8 +780,28 @@ def _fetch_ado_merged_prs(
             "normalized": normalized,
             "diff_hunks": {},
             "state": str(pr.get("status") or "completed").upper(),
-        })
-        comment_bearing += 1
+        }, True, None, "")
+
+    wave_size = 4 if (token and len(candidates) > 1) else 1
+    for start in range(0, len(candidates), wave_size):
+        if comment_bearing >= max_prs or len(collected) >= max_total or (deadline and time.monotonic() >= deadline):
+            break
+        wave = candidates[start:start + wave_size]
+        if wave_size > 1 and len(wave) > 1:
+            with ThreadPoolExecutor(max_workers=wave_size) as pool:
+                wave_results = list(pool.map(_fetch_one_ado_pr, wave))
+        else:
+            wave_results = [_fetch_one_ado_pr(pr) for pr in wave]
+        for item, has_comments, err_c, err_m in wave_results:
+            if err_c:
+                return collected, err_c, err_m
+            if item is None:
+                continue
+            collected.append(item)
+            if has_comments:
+                comment_bearing += 1
+            if comment_bearing >= max_prs or len(collected) >= max_total:
+                break
     return collected, None, ""
 
 
@@ -822,10 +847,16 @@ def distill_fetched_prs(
         file_cache[key] = (content, ok)
         return content, ok, False
 
-    for idx, item in enumerate(fetched_prs):
+    # Process smaller PRs before oversized PRs (stable sort) so one giant PR never head-of-line-blocks a batch.
+    ordered_prs = sorted(
+        fetched_prs,
+        key=lambda it: len(((it.get("normalized") or {}).get("comments")) or ()),
+    )
+
+    for idx, item in enumerate(ordered_prs):
         pr_id = str(item.get("pr_id") or "")
         if deadline is not None and time.monotonic() >= deadline:
-            for rem_item in fetched_prs[idx:]:
+            for rem_item in ordered_prs[idx:]:
                 rem_id = str(rem_item.get("pr_id") or "")
                 if rem_id:
                     incomplete_pr_ids.append(rem_id)
@@ -842,16 +873,57 @@ def distill_fetched_prs(
         pr_pairs: List[Dict[str, Any]] = []
 
         file_cache: Dict[Tuple[str, str], Tuple[str, bool]] = {}
-        for cm in norm.get("comments") or ():
-            if not cm.get("caused_edit"):
-                continue
-            if cm.get("author_kind") in ("system", "bot_noise"):
-                continue
-            if cm.get("status") in ("wont_fix", "by_design"):
-                continue
+        eligible_comments = [
+            cm for cm in (norm.get("comments") or ())
+            if cm.get("caused_edit")
+            and cm.get("author_kind") not in ("system", "bot_noise")
+            and cm.get("status") not in ("wont_fix", "by_design")
+            and len((cm.get("text") or "").strip()) >= 12
+        ]
+        # Bounded parallel prefetch of unique (sha, path) revisions when remote fallback is enabled.
+        if remote_file_fetcher is not None and after_sha and len(eligible_comments) > 1:
+            needed_keys: List[Tuple[str, str]] = []
+            seen_keys: Set[Tuple[str, str]] = set()
+            for cm in eligible_comments:
+                rel_path = (cm.get("path") or "").strip().lstrip("/")
+                if not rel_path:
+                    continue
+                repo_rel = f"{clean_prefix}/{rel_path}" if clean_prefix else rel_path
+                cid = str(cm.get("id") or "")
+                reviewed_sha = comment_before_shas.get(cid) or fallback_before_sha
+                for sha in (after_sha, reviewed_sha):
+                    if sha and (sha, repo_rel) not in seen_keys:
+                        seen_keys.add((sha, repo_rel))
+                        needed_keys.append((sha, repo_rel))
+            if len(needed_keys) > 1:
+                def _prefetch_one(pair_key: Tuple[str, str]) -> Tuple[Tuple[str, str], str, bool, bool]:
+                    s, p = pair_key
+                    if deadline is not None and (deadline - time.monotonic()) <= 0.5:
+                        return pair_key, "", False, True
+                    c, ok_ = ("", False)
+                    if git_root is not None:
+                        c, ok_ = _git_show_file(git_root, s, p, deadline=deadline)
+                    if not ok_:
+                        if deadline is not None and (deadline - time.monotonic()) <= 1.5:
+                            return pair_key, "", False, True
+                        c, ok_ = remote_file_fetcher(s, p, deadline)
+                    return pair_key, c, ok_, False
+
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    for pkey, content, ok_, timed_out in pool.map(_prefetch_one, needed_keys):
+                        if timed_out:
+                            pr_hit_deadline = True
+                        else:
+                            file_cache[pkey] = (content, ok_)
+                if pr_hit_deadline:
+                    for rem_item in ordered_prs[idx:]:
+                        rem_id = str(rem_item.get("pr_id") or "")
+                        if rem_id:
+                            incomplete_pr_ids.append(rem_id)
+                    break
+
+        for cm in eligible_comments:
             text = (cm.get("text") or "").strip()
-            if len(text) < 12:
-                continue
             rel_path = (cm.get("path") or "").strip().lstrip("/")
             line = cm.get("line") if isinstance(cm.get("line"), int) and cm.get("line") >= 1 else None
             repo_rel = f"{clean_prefix}/{rel_path}" if (clean_prefix and rel_path) else rel_path
@@ -906,7 +978,7 @@ def distill_fetched_prs(
             pr_pairs.append(pair)
 
         if pr_hit_deadline:
-            for rem_item in fetched_prs[idx:]:
+            for rem_item in ordered_prs[idx:]:
                 rem_id = str(rem_item.get("pr_id") or "")
                 if rem_id:
                     incomplete_pr_ids.append(rem_id)
