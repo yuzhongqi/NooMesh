@@ -624,6 +624,7 @@ def _autonomous_learning_snapshot(store: Store, clock: datetime) -> Tuple[Dict[s
             })
 
     seven_days_ago = (clock - timedelta(days=7)).isoformat()
+    one_day_ago = (clock - timedelta(hours=24)).isoformat()
     retrospected_7d = 0
     rework_7d = 0
     repeat_7d = 0
@@ -641,6 +642,38 @@ def _autonomous_learning_snapshot(store: Store, clock: datetime) -> Tuple[Dict[s
             repeat_7d += int(body.get("repeat_category_hits") or 0)
     avg_rework_7d = round(rework_7d / float(retrospected_7d), 2) if retrospected_7d > 0 else 0.0
 
+    indexed_files_total = int(store.db.execute("SELECT count(*) FROM repo_files").fetchone()[0])
+    module_priors_total = int(store.db.execute("SELECT count(*) FROM repo_module_priors").fetchone()[0])
+    recent_pairs_24h = int(store.db.execute(
+        "SELECT count(*) FROM repo_preference_pairs WHERE lifecycle='active' AND created_at>=?",
+        (one_day_ago,),
+    ).fetchone()[0])
+
+    from .repo_post_training import CATEGORY_LABELS_ZH, summarize_review_critique
+    recent_pairs_preview: List[Dict[str, Any]] = []
+    for r in store.db.execute(
+        "SELECT workspace, pair_id, source_review_id, module_key, category, origin, created_at, body "
+        "FROM repo_preference_pairs WHERE lifecycle='active' "
+        "ORDER BY created_at DESC, pair_id ASC LIMIT 5"
+    ):
+        try:
+            pb = json.loads(r["body"]) if r["body"] else {}
+        except ValueError:
+            pb = {}
+        cat = str(r["category"] or "general")
+        raw_crit = str(pb.get("critique") or pb.get("principle") or "")
+        recent_pairs_preview.append({
+            "workspace": r["workspace"],
+            "pair_id": r["pair_id"],
+            "source_review_id": r["source_review_id"],
+            "module_key": r["module_key"] or "",
+            "category_label": CATEGORY_LABELS_ZH.get(cat, cat),
+            "origin": str(r["origin"] or "team_pr"),
+            "summary": summarize_review_critique(raw_crit, max_chars=90),
+            "has_code_contrast": bool(pb.get("rejected_snippet") and pb.get("chosen_snippet")),
+            "created_ago": relative_time_zh(r["created_at"], clock),
+        })
+
     summary = {
         "dpo_active_total": dpo_active_total,
         "dpo_stale_total": dpo_stale_total,
@@ -654,6 +687,10 @@ def _autonomous_learning_snapshot(store: Store, clock: datetime) -> Tuple[Dict[s
         "avg_rework_per_pr_7d": avg_rework_7d,
         "repeat_category_hits_7d": repeat_7d,
         "enabled_collectors_count": enabled_collectors_count,
+        "indexed_files_total": indexed_files_total,
+        "module_priors_total": module_priors_total,
+        "recent_pairs_24h": recent_pairs_24h,
+        "recent_pairs_preview": recent_pairs_preview,
     }
     return by_ws, summary
 

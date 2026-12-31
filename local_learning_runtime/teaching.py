@@ -61,6 +61,8 @@ def _revision(store):
         UNION ALL SELECT count(*),max(updated_at) FROM memory_policies
         UNION ALL SELECT count(*),max(created_at) FROM explanations
         UNION ALL SELECT count(*),max(created_at) FROM study_events
+        UNION ALL SELECT count(*),max(created_at) FROM repo_preference_pairs
+        UNION ALL SELECT count(*),max(updated_at) FROM repo_module_priors
     """)]
     for provider in learning_capabilities.registered():
         stamps.extend(provider.revision_stamps(store))
