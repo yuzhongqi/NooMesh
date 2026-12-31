@@ -208,6 +208,19 @@ struct WatchedPrItem: Decodable, Identifiable, Equatable {
     let updated_ago: String
 }
 
+struct RecentPairPreviewItem: Decodable, Identifiable, Equatable {
+    var id: String { "\(workspace):\(pair_id)" }
+    let workspace: String
+    let pair_id: String
+    let source_review_id: String
+    let module_key: String
+    let category_label: String
+    let origin: String
+    let summary: String
+    let has_code_contrast: Bool
+    let created_ago: String
+}
+
 struct AutonomousLearningSnapshot: Decodable, Equatable {
     let dpo_active_total: Int
     let dpo_stale_total: Int
@@ -221,6 +234,10 @@ struct AutonomousLearningSnapshot: Decodable, Equatable {
     let avg_rework_per_pr_7d: Double
     let repeat_category_hits_7d: Int
     let enabled_collectors_count: Int
+    let indexed_files_total: Int?
+    let module_priors_total: Int?
+    let recent_pairs_24h: Int?
+    let recent_pairs_preview: [RecentPairPreviewItem]?
 }
 
 struct GasGaugeSnapshot: Decodable, Equatable {
@@ -354,9 +371,34 @@ struct LearningHome: Decodable {
         var rowID: [String] { [kind, id, String(version)] }
     }
     struct Receipt: Decodable { let status, message: String }
+    struct RepoPillars: Decodable {
+        let indexed_files, modules_count, priors_count, norms_count, recent_priors_count: Int
+        let active_memos_count, verified_claims_count, verified_solutions_count: Int
+        let active_pairs_total, recent_pairs_count, recent_prs_count, self_rework_total: Int
+        let pending_gates_count, active_rulepacks_count: Int
+    }
+    struct RepoContrastPair: Decodable, Identifiable {
+        var id: String { pair_id }
+        let pair_id, source_review_id, module_key, path, symbol: String
+        let line: Int?
+        let category, category_label, origin, created_at, completed_at: String
+        let summary, critique, author_reply, rejected_snippet, chosen_snippet: String
+        let has_code_contrast: Bool
+    }
+    struct RepoPriorUpdate: Decodable, Identifiable {
+        var id: String { module_key }
+        let module_key, layer, updated_at: String
+        let file_count, symbol_count, norms_count, style_pairs_count: Int
+    }
+    struct RepoLearning: Decodable {
+        let pillars: RepoPillars
+        let recent_pairs: [RepoContrastPair]
+        let recent_priors: [RepoPriorUpdate]
+    }
     let review_cards: [ReviewCard]?
     let highlights: [Int]?
     let weekly_changes: [String]?
+    let repo_learning: RepoLearning?
     let workspace, headline, date: String
     let days, count: Int
     let mode: String?
@@ -901,6 +943,7 @@ final class DashboardViewModel: ObservableObject {
     @Published var isLoadingDetail: Bool = false
     @Published var detailError: String? = nil
     @Published var listScreen: DashboardList = .overview
+    @Published var preferredLearningWorkspace: String? = nil
     @Published var inspectedKindInfo: KnowledgeKindInfo? = nil
     @Published var catalogRevision = 0
     @Published private(set) var evidenceOrigin: SelectedKnowledgeRef?
@@ -1222,7 +1265,7 @@ final class DashboardViewModel: ObservableObject {
                 }
                 let prs = obj["scanned_prs"] as? Int ?? 0
                 let pairs = obj["distilled_pairs"] as? Int ?? 0
-                return "完成：扫过 \(prs) 个新 PR，沉淀 \(pairs) 条 DPO 经验"
+                return "完成：扫过 \(prs) 个新 PR，沉淀 \(pairs) 条 PR 评审经验"
             }()
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -1236,7 +1279,7 @@ final class DashboardViewModel: ObservableObject {
     func reconcileDpoNow(workspace: String) {
         guard !isBusyAction else { return }
         isBusyAction = true
-        toastMessage = "正在体检 \(workspace) DPO 活性与硬门禁草稿…"
+        toastMessage = "正在体检 \(workspace) 评审对照活性与硬门禁草稿…"
         let localCLI = cli
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let data = localCLI.executeJSON(["repo-prior", "reconcile", "--workspace", workspace, "--apply", "--approve"])
@@ -1244,11 +1287,11 @@ final class DashboardViewModel: ObservableObject {
                 guard let data = data,
                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let meta = obj["metabolism"] as? [String: Any],
-                      let promo = obj["rulepack_promotion"] as? [String: Any] else { return "DPO 体检失败" }
+                      let promo = obj["rulepack_promotion"] as? [String: Any] else { return "经验库体检失败" }
                 let act = meta["active"] as? Int ?? 0
                 let st = meta["stale"] as? Int ?? 0
                 let pend = promo["pending_total"] as? Int ?? 0
-                return "体检完成：活跃 \(act) · 过时 \(st) · 待审门禁 \(pend)"
+                return "体检完成：有效 \(act) · 已过期 \(st) · 待审门禁 \(pend)"
             }()
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -1724,6 +1767,11 @@ final class DashboardViewModel: ObservableObject {
         withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
             listScreen = destination
         }
+    }
+
+    func openLearning(workspace: String? = nil) {
+        preferredLearningWorkspace = workspace
+        showList(.learning)
     }
 
     func refreshDashboardAndList() {
@@ -4136,11 +4184,13 @@ private struct InvestigationTimeView: View {
 // MARK: - What We Learned
 
 struct LearningHomeView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var vm: DashboardViewModel
     @State private var workspace: String
     @State private var days = 1
     @State private var topic = ""
     @State private var home: LearningHome?
+    @State private var expandedPairId: String? = nil
     @State private var expandedReview: [String] = []
     @State private var reviewAction: LearningHome.ReviewAction?
     @State private var reviewInput = ""
@@ -4150,7 +4200,7 @@ struct LearningHomeView: View {
     init(vm: DashboardViewModel) {
         self.vm = vm
         let snap = vm.snapshot
-        _workspace = State(initialValue: snap?.learning_today?.workspace ?? snap?.primary_workspace
+        _workspace = State(initialValue: vm.preferredLearningWorkspace ?? snap?.learning_today?.workspace ?? snap?.primary_workspace
                            ?? snap?.resolvedWorkspaces.first?.id ?? "")
     }
 
@@ -4394,11 +4444,19 @@ struct LearningHomeView: View {
     private func content(_ report: LearningHome) -> some View {
         let topics = Array(Set(report.items.map(\.category))).sorted()
         let lessons = report.items.filter { topic.isEmpty || $0.category == topic }
+        let repo = report.repo_learning
+        let recentPairs = repo?.recent_pairs ?? []
+        let recentPriors = repo?.recent_priors ?? []
+        let totalVisible = lessons.count + (topic.isEmpty ? recentPairs.count : 0)
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("\(report.date) · 显示 \(lessons.count) / 共 \(report.count) 条")
+                Text(
+                    recentPairs.isEmpty
+                        ? "\(report.date) · 显示 \(lessons.count) / 共 \(report.count) 条"
+                        : "\(report.date) · 排障实证 \(lessons.count) · PR 评审对照 \(recentPairs.count) 条"
+                )
                     .font(.caption).foregroundColor(.secondary)
-                    .help("按主题筛选当前已加载的记录。完整历史可在全部知识中查阅。")
+                    .help("涵盖本时间窗内的实证经验、排障总结与自动采集的 PR 评审对照。")
                 Spacer()
                 Picker("主题", selection: $topic) {
                     Text("全部主题").tag("")
@@ -4410,6 +4468,9 @@ struct LearningHomeView: View {
                 LazyVStack(alignment: .leading, spacing: 10) {
                     Text(report.headline).font(.title3.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                    if let pillars = repo?.pillars, topic.isEmpty {
+                        repoPillarsCard(pillars)
+                    }
                     if let status = report.dream_status, topic.isEmpty {
                         VStack(alignment: .leading, spacing: 5) {
                             Text(status.detail).font(.caption.weight(.semibold))
@@ -4435,8 +4496,52 @@ struct LearningHomeView: View {
                             insightCard(insight, sources: sources, model: report.mode == "model")
                         }
                     }
-                    if report.items.isEmpty && (report.review_cards ?? []).isEmpty {
-                        Text(days == 1 ? "今天还没有可复习的经验。切换到近 7 天，看看此前的收获。" : "本周尚无经验。发布经验或完成本地验证后，可以在这里复习。")
+                    if topic.isEmpty && !recentPairs.isEmpty {
+                        VStack(alignment: .leading, spacing: 7) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.left.arrow.right.square")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(.accentColor)
+                                Text("PR 评审代码对照 · 新增 \(repo?.pillars.recent_pairs_count ?? recentPairs.count) 条（来自 \(repo?.pillars.recent_prs_count ?? 0) 个 PR）")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(GlassPalette.primaryLabel)
+                                Spacer()
+                            }
+                            ForEach(recentPairs) { pair in
+                                prContrastCard(pair)
+                            }
+                        }
+                    }
+                    if topic.isEmpty && !recentPriors.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "cpu")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(GlassPalette.secondaryLabel)
+                                Text("已同步模块架构先验 · \(repo?.pillars.recent_priors_count ?? recentPriors.count) 个模块")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(GlassPalette.secondaryLabel)
+                                Spacer()
+                            }
+                            ForEach(recentPriors.prefix(5)) { prior in
+                                HStack(spacing: 6) {
+                                    Text(prior.module_key)
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(GlassPalette.primaryLabel)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text("\(prior.file_count) 文件 · \(prior.norms_count) 规范 · \(prior.style_pairs_count) 风格偏好")
+                                        .font(.system(size: 9.5))
+                                        .foregroundColor(GlassPalette.secondaryLabel)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6)
+                                .liquidDroplet(cornerRadius: 10, interactiveHover: false)
+                            }
+                        }
+                    }
+                    if totalVisible == 0 && (report.review_cards ?? []).isEmpty {
+                        Text(days == 1 ? "今天还没有新增经验或 PR 评审对照。切换到近 7 天，看看此前的收获。" : "本周尚无新记录。完成排障验证或开启自动 PR 采集后，收获会出现在这里。")
                             .foregroundColor(.secondary).padding(.vertical, 10)
                     }
                     ForEach(lessons) { item in
@@ -4458,6 +4563,189 @@ struct LearningHomeView: View {
                 .textSelection(.enabled).padding(.vertical, 3)
             }
             .id(topic)
+        }
+    }
+
+    private func repoPillarsCard(_ p: LearningHome.RepoPillars) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("仓库理解三支柱（写代码前自动注入）")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundColor(GlassPalette.secondaryLabel)
+            HStack(spacing: 6) {
+                pillarTile(
+                    icon: "doc.text.magnifyingglass",
+                    title: "读代码先验",
+                    primary: "\(p.priors_count) 模块",
+                    sub: "\(p.indexed_files) 文件 · \(p.norms_count) 规范"
+                )
+                pillarTile(
+                    icon: "checkmark.seal",
+                    title: "运行实证",
+                    primary: "\(p.active_memos_count) 经验",
+                    sub: "\(p.verified_claims_count) 实证 · \(p.verified_solutions_count) 流程"
+                )
+                pillarTile(
+                    icon: "arrow.left.arrow.right",
+                    title: "PR 评审对照",
+                    primary: "\(p.active_pairs_total) 有效",
+                    sub: (p.recent_pairs_count > 0 ? "本时段 +\(p.recent_pairs_count)" : "门禁 \(p.active_rulepacks_count)")
+                )
+            }
+        }
+        .padding(10)
+        .liquidDroplet(cornerRadius: 13, emphasized: p.recent_pairs_count > 0, interactiveHover: false)
+    }
+
+    private func pillarTile(icon: String, title: String, primary: String, sub: String) -> some View {
+        VStack(alignment: .leading, spacing: 2.5) {
+            HStack(spacing: 3.5) {
+                Image(systemName: icon)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(.accentColor)
+                Text(title)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundColor(GlassPalette.secondaryLabel)
+                    .lineLimit(1)
+            }
+            Text(primary)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(GlassPalette.primaryLabel)
+                .lineLimit(1)
+            Text(sub)
+                .font(.system(size: 9))
+                .foregroundColor(GlassPalette.secondaryLabel)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(GlassPalette.microCapsuleFill(colorScheme))
+        )
+    }
+
+    private func prContrastCard(_ pair: LearningHome.RepoContrastPair) -> some View {
+        let isExpanded = expandedPairId == pair.pair_id
+        let prBadge = pair.source_review_id
+            .replacingOccurrences(of: "ado-pr-", with: "PR #")
+            .replacingOccurrences(of: "gh-pr-", with: "PR #")
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    expandedPairId = isExpanded ? nil : pair.pair_id
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 5) {
+                        if !pair.module_key.isEmpty {
+                            Text(pair.module_key)
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .foregroundColor(.accentColor)
+                                .lineLimit(1)
+                        }
+                        Text(pair.category_label)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundColor(GlassPalette.secondaryLabel)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(GlassPalette.microCapsuleFill(colorScheme)))
+                        if pair.origin == "self_pr_rework" {
+                            Text("自返工")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundColor(.orange)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color.orange.opacity(colorScheme == .dark ? 0.20 : 0.12)))
+                        }
+                        Spacer(minLength: 4)
+                        Text(prBadge)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundColor(GlassPalette.secondaryLabel)
+                        if pair.has_code_contrast {
+                            Text("含代码对照")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundColor(GlassPalette.onlineDot)
+                        }
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundColor(GlassPalette.secondaryLabel)
+                    }
+                    Text(pair.summary)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(GlassPalette.primaryLabel)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    if !pair.path.isEmpty {
+                        let loc = pair.line.map { ":\($0)" } ?? ""
+                        let sym = pair.symbol.isEmpty ? "" : " · \(pair.symbol)"
+                        Text("\(pair.path)\(loc)\(sym)")
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundColor(GlassPalette.secondaryLabel)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if !pair.critique.isEmpty {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("💬 评审意见")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(GlassPalette.secondaryLabel)
+                            Text(pair.critique)
+                                .font(.system(size: 10.5))
+                                .foregroundColor(GlassPalette.primaryLabel)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    if !pair.rejected_snippet.isEmpty {
+                        codeDiffBlock(
+                            label: "❌ 改前写法（被打回）",
+                            code: pair.rejected_snippet,
+                            tint: Color.red
+                        )
+                    }
+                    if !pair.chosen_snippet.isEmpty {
+                        codeDiffBlock(
+                            label: "✅ 改后写法（已采纳）",
+                            code: pair.chosen_snippet,
+                            tint: Color.green
+                        )
+                    }
+                    if !pair.author_reply.isEmpty {
+                        Text("📝 作者说明：\(pair.author_reply)")
+                            .font(.system(size: 10))
+                            .foregroundColor(GlassPalette.secondaryLabel)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .liquidDroplet(cornerRadius: 13, interactiveHover: false)
+    }
+
+    private func codeDiffBlock(label: String, code: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundColor(tint)
+            Text(code)
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundColor(GlassPalette.primaryLabel)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(6.5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(tint.opacity(colorScheme == .dark ? 0.14 : 0.08))
+                )
         }
     }
 
@@ -5403,7 +5691,7 @@ struct AutoDreamGuideView: View {
                             )
                             if let ws = vm.snapshot?.primary_workspace, !ws.isEmpty {
                                 LiquidCapsuleButton(
-                                    title: "体检 DPO",
+                                    title: "体检经验库",
                                     systemImage: "heart.text.square",
                                     disabled: vm.isBusyAction,
                                     action: { vm.reconcileDpoNow(workspace: ws) }
@@ -5426,8 +5714,8 @@ struct AutoDreamGuideView: View {
                                   body: "清理已删除或废弃节点的引用，保持渐进式 L0~L3 上下文干净紧凑。")
                         bulletRow(num: "3", title: "排障翻盘与耗时账本同步",
                                   body: "汇总近期 fail → pass 排障记录并结算 Hook 排查时间统计。")
-                        bulletRow(num: "4", title: "DPO 新陈代谢、PR 增量蒸馏与门禁提炼",
-                                  body: "自动验活/淘汰失效 DPO、拉取新合入 PR 与自己 PR 返工，并将高频反模式经零误报回测草拟为待审硬门禁。")
+                        bulletRow(num: "4", title: "仓库理解三支柱自动进化（图谱、实证与 PR 评审对照）",
+                                  body: "自动同步源码图谱与模块架构先验、验活/淘汰过时评审对照、拉取新合入 PR 与自提 PR 返工，并将零误报高频反模式草拟为待审硬门禁。")
                     }
                     .padding(12)
                     .liquidDroplet(cornerRadius: 14)
@@ -5850,15 +6138,15 @@ struct WorkspaceListView: View {
                     HStack(spacing: 6) {
                         if dpoActive > 0 || dpoStale > 0 || pendCand > 0 {
                             Text(
-                                "DPO \(dpoActive)"
-                                + (dpoStale > 0 ? " · 过时 \(dpoStale)" : "")
+                                "PR 经验 \(dpoActive)"
+                                + (dpoStale > 0 ? " · 已过期 \(dpoStale)" : "")
                                 + (pendCand > 0 ? " · 待审门禁 \(pendCand)" : "")
                             )
                             .font(.system(size: 9.5, weight: .medium))
                             .foregroundColor(pendCand > 0 ? .orange : GlassPalette.secondaryLabel)
                             .lineLimit(1)
                         } else {
-                            Text("自主 PR 经验")
+                            Text("PR 评审经验")
                                 .font(.system(size: 9.5))
                                 .foregroundColor(GlassPalette.tertiaryLabel)
                         }
@@ -5895,7 +6183,7 @@ struct WorkspaceListView: View {
                         .help(
                             collectorPaused
                                 ? "PR 采集器已注册，但空闲自动整理未开启 · 点击前往一键点亮 🌙"
-                                : (collectorOn ? "点击关闭后台自动拉取新合入 PR 蒸馏 DPO" : "点击授权开启后台无人值守增量采集 PR 经验")
+                                : (collectorOn ? "点击关闭后台自动拉取新合入 PR 沉淀评审对照" : "点击授权开启后台无人值守增量采集 PR 经验")
                         )
 
                         Button(action: {
@@ -5910,7 +6198,7 @@ struct WorkspaceListView: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(vm.isBusyAction)
-                        .help("立即增量拉取该仓库最新合入 PR 并蒸馏 DPO")
+                        .help("立即增量拉取该仓库最新合入 PR 并沉淀改前/改后代码对照")
                     }
                     .padding(.top, 2)
                 }
@@ -5963,10 +6251,13 @@ struct AutonomousLearningView: View {
                         let avgRework = auto?.avg_rework_per_pr_7d ?? 0.0
                         let repeatHits = auto?.repeat_category_hits_7d ?? 0
                         let collectors = auto?.enabled_collectors_count ?? 0
+                        let indexedFiles = auto?.indexed_files_total ?? 0
+                        let modulePriors = auto?.module_priors_total ?? 0
+                        let recent24h = auto?.recent_pairs_24h ?? 0
 
                         HStack(spacing: 10) {
-                            metricPill(title: "活跃 DPO", value: "\(activeTotal)", accent: GlassPalette.onlineDot)
-                            metricPill(title: "自返工沉淀", value: "\(selfTotal)", accent: .accentColor)
+                            metricPill(title: "有效评审对照", value: "\(activeTotal)", accent: GlassPalette.onlineDot)
+                            metricPill(title: "模块架构先验", value: "\(modulePriors)", accent: .accentColor)
                             metricPill(
                                 title: "7d 均返工/PR",
                                 value: retro7d > 0 ? String(format: "%.1f", avgRework) : "—",
@@ -5975,7 +6266,7 @@ struct AutonomousLearningView: View {
                         }
 
                         Text(
-                            "过时 DPO \(staleTotal) 条 · 已启自动 PR 采集 \(collectors) 仓 · 近 7 天已复盘 \(retro7d) 个 PR（同类复发 \(repeatHits) 次）"
+                            "三支柱：读代码 \(indexedFiles) 文件 / \(modulePriors) 模块先验 · 评审对照 24h +\(recent24h)（已过期 \(staleTotal) · 自返工 \(selfTotal)）· 已启采集 \(collectors) 仓 · 7d 复盘 \(retro7d) PR（复发 \(repeatHits)）"
                         )
                         .font(.system(size: 10.5))
                         .foregroundColor(GlassPalette.secondaryLabel)
@@ -5984,7 +6275,7 @@ struct AutonomousLearningView: View {
                         HStack(spacing: 8) {
                             if !primaryWs.isEmpty {
                                 LiquidCapsuleButton(
-                                    title: "体检 DPO",
+                                    title: "体检经验库",
                                     systemImage: "heart.text.square",
                                     disabled: vm.isBusyAction,
                                     action: { vm.reconcileDpoNow(workspace: primaryWs) }
@@ -6001,6 +6292,68 @@ struct AutonomousLearningView: View {
                     }
                     .padding(12)
                     .liquidDroplet(cornerRadius: 14, emphasized: true)
+
+                    // 1b. Latest harvested PR review lessons preview (1-click jump to What We Learned)
+                    if let previews = auto?.recent_pairs_preview, !previews.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Image(systemName: "arrow.left.arrow.right.square")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(.accentColor)
+                                Text("最新学到的 PR 评审对照（24h +\(auto?.recent_pairs_24h ?? 0)）")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundColor(GlassPalette.primaryLabel)
+                                Spacer()
+                                Button("全部明细 →") {
+                                    vm.openLearning(workspace: previews.first?.workspace)
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(.accentColor)
+                            }
+
+                            ForEach(previews) { item in
+                                Button {
+                                    vm.openLearning(workspace: item.workspace)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 5) {
+                                            Text(item.workspace)
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                                .foregroundColor(.accentColor)
+                                            if !item.module_key.isEmpty {
+                                                Text(item.module_key)
+                                                    .font(.system(size: 9, design: .monospaced))
+                                                    .foregroundColor(GlassPalette.secondaryLabel)
+                                                    .lineLimit(1)
+                                            }
+                                            Text(item.category_label)
+                                                .font(.system(size: 9))
+                                                .foregroundColor(GlassPalette.secondaryLabel)
+                                            Spacer()
+                                            Text(item.created_ago)
+                                                .font(.system(size: 9))
+                                                .foregroundColor(GlassPalette.tertiaryLabel)
+                                        }
+                                        Text(item.summary)
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .foregroundColor(GlassPalette.primaryLabel)
+                                            .multilineTextAlignment(.leading)
+                                            .lineLimit(2)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(8)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                            .fill(GlassPalette.microCapsuleFill(colorScheme))
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(12)
+                        .liquidDroplet(cornerRadius: 14)
+                    }
 
                     // 2. Pending zero-FP rulepack promotion candidates
                     VStack(alignment: .leading, spacing: 8) {
@@ -6533,6 +6886,7 @@ struct DashboardPopoverView: View {
         let pendGates = auto?.pending_candidates_total ?? 0
         let pendLearning = today?.pending ?? 0
         let dpoTotal = auto?.dpo_active_total ?? 0
+        let recent24h = auto?.recent_pairs_24h ?? 0
         let watched = auto?.open_watched_prs_total ?? 0
         let retro7d = auto?.retrospected_prs_7d ?? 0
         let avgRework = auto?.avg_rework_per_pr_7d ?? 0.0
@@ -6540,12 +6894,15 @@ struct DashboardPopoverView: View {
 
         let headline: String = {
             if pendGates > 0 {
-                return "自主项目经验 · 待审门禁 \(pendGates) · DPO \(dpoTotal)"
+                return "自主项目经验 · 待审门禁 \(pendGates) · 评审对照 \(dpoTotal)"
+            }
+            if recent24h > 0 {
+                return "自主项目经验 · 评审对照 \(dpoTotal)（24h +\(recent24h)）"
             }
             if watched > 0 {
-                return "自主项目经验 · DPO \(dpoTotal) · 盯盘 PR \(watched)"
+                return "自主项目经验 · 评审对照 \(dpoTotal) · 盯盘 PR \(watched)"
             }
-            return "自主项目经验 · DPO \(dpoTotal)"
+            return "自主项目经验 · 评审对照 \(dpoTotal)"
         }()
         let subtitle: String = {
             if pendGates > 0 {
@@ -6555,9 +6912,9 @@ struct DashboardPopoverView: View {
                 return "近 7 天复盘 \(retro7d) 个 PR · 均返工 \(String(format: "%.1f", avgRework)) 条/PR"
             }
             if watched > 0 {
-                return "自动盯盘 \(watched) 个个人 PR · 点击可立即复盘或体检 DPO"
+                return "自动盯盘 \(watched) 个个人 PR · 点击查看新学对照、复盘或体检经验库"
             }
-            return "已启用 \(auto?.enabled_collectors_count ?? 0) 仓自动采集 · 点击管理经验与返工收敛"
+            return "已启用 \(auto?.enabled_collectors_count ?? 0) 仓自动采集 · 源码先验 + 运行实证 + PR 对照"
         }()
 
         return HStack(spacing: 8) {
@@ -6583,7 +6940,7 @@ struct DashboardPopoverView: View {
             .buttonStyle(.plain)
             .help(subtitle)
 
-            Button { vm.showList(.learning) } label: {
+            Button { vm.openLearning(workspace: nil) } label: {
                 HStack(spacing: 3.5) {
                     Image(systemName: "book.closed")
                         .font(.system(size: 9.5, weight: .medium))

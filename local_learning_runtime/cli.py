@@ -1259,10 +1259,18 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
         from .teaching import learning_home
         from .review import review_cards
         from .readiness import dream_status, reader_headline
+        from .repo_post_training import repo_learning_digest
         view = learning_home(store, args.workspace, args.days)
         view["dream_status"] = dream_status(store, args.workspace)
         view["headline"] = reader_headline(view, view["dream_status"])
         view["review_cards"] = review_cards(store, args.workspace, view.get("review_queue", ()))
+        repo_digest = repo_learning_digest(store, args.workspace, args.days)
+        view["repo_learning"] = repo_digest
+        recent_pairs_n = int(repo_digest["pillars"]["recent_pairs_count"])
+        recent_prs_n = int(repo_digest["pillars"]["recent_prs_count"])
+        if view["count"] == 0 and recent_pairs_n > 0:
+            span = "今天" if args.days == 1 else "近 7 天"
+            view["headline"] = f"{span}自动学到 {recent_pairs_n} 条 PR 评审对照（来自 {recent_prs_n} 个 PR）。"
         if args.days == 7:
             from .progress import growth_report, weekly_lines
             view["weekly_changes"].extend(weekly_lines(growth_report(store, args.workspace)))

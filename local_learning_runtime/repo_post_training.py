@@ -11,6 +11,7 @@ Distills two reusable, incrementally fresh pre-coding artifacts:
 import json
 import re
 from collections import Counter, defaultdict
+from datetime import datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -18,6 +19,7 @@ from .core import (MAX_PACKET_BYTES, Store, canonical, digest, identifier, now,
                    object_fields, require)
 from .discovery import federated_workspaces
 from .learning import LOW_SALIENCE_TERMS, load_policy, privacy_key, tokenize
+from .lifecycle import parsed
 from .privacy import sanitize
 from .ranking import cooccurrence_score, term_doc_stats
 from .repo_full_graph import _module_owner_fn, query_seams_and_exemplars
@@ -1147,3 +1149,198 @@ def build_pre_coding_brief(
         brief["module_priors"] = []
 
     return brief
+
+
+CATEGORY_LABELS_ZH: Dict[str, str] = {
+    "architecture_boundary": "架构边界",
+    "invariant_and_lifecycle": "生命周期与状态",
+    "contract_and_companion": "契约与配套",
+    "test_and_verification": "测试与验证",
+    "accessibility_and_ux": "体验与无障碍",
+    "general": "代码规范",
+}
+
+_CRITIQUE_PREFIX_RE = re.compile(
+    r"^(?:#+\s*|>\s*|[-*]\s*|(?:⚠️|💡|❗|🚨|🔴|🟡|🔵)\s*|"
+    r"(?:Blocking|Major|Minor|Nit|Suggestion|Critical|Warning|Note)\s*[:·\-]?\s*|"
+    r"`[^`]{1,32}`\s*[·:\-]\s*)+",
+    re.I,
+)
+
+
+def summarize_review_critique(raw_text: str, *, max_chars: int = 110) -> str:
+    """Turn raw PR critique prose into a crisp single-line human headline."""
+    text = " ".join((raw_text or "").replace("\r", "\n").split())
+    text = text.replace("**", "").replace("__", "")
+    text = _CRITIQUE_PREFIX_RE.sub("", text).strip()
+    if ">" in text:
+        head, tail = text.split(">", 1)
+        head = head.strip(" ·:-")
+        if len(head) >= 12:
+            text = head
+        elif tail.strip():
+            text = tail.strip()
+    if len(text) > max_chars:
+        text = text[:max_chars - 1].rstrip() + "…"
+    return text or "PR 评审代码对照"
+
+
+def repo_learning_digest(
+    store: Store,
+    workspace: str,
+    days: int = 1,
+    *,
+    at: Optional[datetime] = None,
+    limit: int = 40,
+) -> Dict[str, Any]:
+    """Read-only 3-pillar repository understanding digest (code priors + runtime verification + PR feedback)."""
+    require(type(days) is int and days in (1, 7), "Choose a one-day or seven-day digest")
+    store.workspace(workspace)
+    clock = (at or parsed(now())).astimezone(timezone.utc)
+    first_local_day = clock.astimezone().date() - timedelta(days=days - 1)
+    start_iso = datetime.combine(first_local_day, dt_time.min).astimezone(timezone.utc).isoformat()
+    end_iso = clock.isoformat()
+
+    indexed_files = int(store.db.execute(
+        "SELECT count(*) FROM repo_files WHERE workspace=?", (workspace,),
+    ).fetchone()[0])
+    modules_count = int(store.db.execute(
+        "SELECT count(*) FROM repo_modules WHERE workspace=?", (workspace,),
+    ).fetchone()[0])
+    priors_count = int(store.db.execute(
+        "SELECT count(*) FROM repo_module_priors WHERE workspace=?", (workspace,),
+    ).fetchone()[0])
+    norms_count = int(store.db.execute(
+        "SELECT count(*) FROM repo_norms WHERE workspace=?", (workspace,),
+    ).fetchone()[0])
+    recent_priors_count = int(store.db.execute(
+        "SELECT count(*) FROM repo_module_priors WHERE workspace=? AND updated_at>=? AND updated_at<=?",
+        (workspace, start_iso, end_iso),
+    ).fetchone()[0])
+
+    active_memos_count = int(store.db.execute(
+        "SELECT count(*) FROM memos WHERE workspace=? AND lifecycle='active'", (workspace,),
+    ).fetchone()[0])
+    verified_claims_count = int(store.db.execute(
+        "SELECT count(DISTINCT id) FROM claims "
+        "WHERE json_extract(body, '$.spec.workspace')=? AND json_extract(body, '$.lifecycle')='active'",
+        (workspace,),
+    ).fetchone()[0])
+    verified_solutions_count = int(store.db.execute(
+        "SELECT count(*) FROM solutions WHERE workspace=? AND lifecycle='active'", (workspace,),
+    ).fetchone()[0])
+
+    active_pairs_total = int(store.db.execute(
+        "SELECT count(*) FROM repo_preference_pairs WHERE workspace=? AND lifecycle='active'",
+        (workspace,),
+    ).fetchone()[0])
+    self_rework_total = int(store.db.execute(
+        "SELECT count(*) FROM repo_preference_pairs "
+        "WHERE workspace=? AND lifecycle='active' AND origin='self_pr_rework'",
+        (workspace,),
+    ).fetchone()[0])
+    recent_pairs_count = int(store.db.execute(
+        "SELECT count(*) FROM repo_preference_pairs "
+        "WHERE workspace=? AND lifecycle='active' AND created_at>=? AND created_at<=?",
+        (workspace, start_iso, end_iso),
+    ).fetchone()[0])
+    recent_prs_count = int(store.db.execute(
+        "SELECT count(DISTINCT source_review_id) FROM repo_preference_pairs "
+        "WHERE workspace=? AND lifecycle='active' AND created_at>=? AND created_at<=?",
+        (workspace, start_iso, end_iso),
+    ).fetchone()[0])
+    pending_gates_count = int(store.db.execute(
+        "SELECT count(*) FROM repo_rulepack_candidates WHERE workspace=? AND status='pending'",
+        (workspace,),
+    ).fetchone()[0])
+    active_rulepacks_count = int(store.db.execute(
+        "SELECT count(*) FROM rulepacks WHERE workspace=? AND lifecycle='active'",
+        (workspace,),
+    ).fetchone()[0])
+
+    recent_pairs: List[Dict[str, Any]] = []
+    pair_rows = store.db.execute(
+        "SELECT pair_id, source_review_id, module_key, path, category, origin, "
+        "completed_at, created_at, symbol_anchor, body "
+        "FROM repo_preference_pairs "
+        "WHERE workspace=? AND lifecycle='active' AND created_at>=? AND created_at<=? "
+        "ORDER BY created_at DESC, pair_id ASC LIMIT ?",
+        (workspace, start_iso, end_iso, max(1, min(100, int(limit)))),
+    ).fetchall()
+    for row in pair_rows:
+        try:
+            body = json.loads(row["body"]) if row["body"] else {}
+        except ValueError:
+            body = {}
+        cat = str(row["category"] or "general")
+        raw_critique = str(body.get("critique") or body.get("principle") or "")
+        rej = str(body.get("rejected_snippet") or "")[:520]
+        cho = str(body.get("chosen_snippet") or "")[:520]
+        recent_pairs.append({
+            "pair_id": row["pair_id"],
+            "source_review_id": row["source_review_id"],
+            "module_key": row["module_key"] or "",
+            "path": row["path"] or "",
+            "line": body.get("line"),
+            "symbol": str(row["symbol_anchor"] or body.get("symbol") or ""),
+            "category": cat,
+            "category_label": CATEGORY_LABELS_ZH.get(cat, cat),
+            "origin": str(row["origin"] or "team_pr"),
+            "created_at": row["created_at"] or "",
+            "completed_at": row["completed_at"] or "",
+            "summary": summarize_review_critique(raw_critique),
+            "critique": raw_critique[:420],
+            "author_reply": str(body.get("author_reply") or "")[:200],
+            "rejected_snippet": rej,
+            "chosen_snippet": cho,
+            "has_code_contrast": bool(rej and cho),
+        })
+
+    recent_priors: List[Dict[str, Any]] = []
+    prior_rows = store.db.execute(
+        "SELECT module_key, layer, body, updated_at FROM repo_module_priors "
+        "WHERE workspace=? AND updated_at>=? AND updated_at<=? "
+        "ORDER BY updated_at DESC, module_key ASC LIMIT 8",
+        (workspace, start_iso, end_iso),
+    ).fetchall()
+    for row in prior_rows:
+        try:
+            pb = json.loads(row["body"]) if row["body"] else {}
+        except ValueError:
+            pb = {}
+        recent_priors.append({
+            "module_key": row["module_key"],
+            "layer": row["layer"] or "",
+            "file_count": int(pb.get("file_count") or 0),
+            "symbol_count": int(pb.get("symbol_count") or 0),
+            "norms_count": len(pb.get("governing_norms") or ()),
+            "style_pairs_count": len(pb.get("module_style_preferences") or ()),
+            "updated_at": row["updated_at"] or "",
+        })
+
+    return {
+        "schema": "llr.repo_learning_digest.v1",
+        "workspace": workspace,
+        "days": days,
+        "since": start_iso,
+        "until": end_iso,
+        "pillars": {
+            "indexed_files": indexed_files,
+            "modules_count": modules_count,
+            "priors_count": priors_count,
+            "norms_count": norms_count,
+            "recent_priors_count": recent_priors_count,
+            "active_memos_count": active_memos_count,
+            "verified_claims_count": verified_claims_count,
+            "verified_solutions_count": verified_solutions_count,
+            "active_pairs_total": active_pairs_total,
+            "recent_pairs_count": recent_pairs_count,
+            "recent_prs_count": recent_prs_count,
+            "self_rework_total": self_rework_total,
+            "pending_gates_count": pending_gates_count,
+            "active_rulepacks_count": active_rulepacks_count,
+        },
+        "recent_pairs": recent_pairs,
+        "recent_priors": recent_priors,
+        "model_calls": 0,
+    }

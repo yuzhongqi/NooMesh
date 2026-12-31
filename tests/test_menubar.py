@@ -1438,6 +1438,55 @@ class MenuBarDashboardTests(unittest.TestCase):
         self.assertEqual(auto["pending_candidates"][0]["rule_kind"], "forbidden_pattern_in_layer")
         self.assertIn("GlobalScope", auto["pending_candidates"][0]["rule_pattern"])
         self.assertTrue(auto["pending_candidates"][0]["layer_paths"])
+        self.assertEqual(auto["recent_pairs_24h"], 3)
+        self.assertEqual(len(auto["recent_pairs_preview"]), 3)
+        self.assertTrue(auto["recent_pairs_preview"][0]["has_code_contrast"])
+        self.assertIn("indexed_files_total", auto)
+        self.assertIn("module_priors_total", auto)
+
+        # Verify What We Learned (`learning-home`) surfaces all 3 repo-understanding pillars & today's PR contrasts!
+        from local_learning_runtime.cli import dispatch, parser
+        from local_learning_runtime.repo_post_training import summarize_review_critique
+        self.assertEqual(
+            summarize_review_critique("### ⚠️ MAJOR · `logic` · **Blocking** Avoid GlobalScope.launch** > detail"),
+            "Avoid GlobalScope.launch",
+        )
+        lh_args = parser().parse_args(["--home", str(self.store.home), "learning-home", "--workspace", "demo/android", "--days", "1"])
+        lh = dispatch(self.store, lh_args)
+        rl = lh["repo_learning"]
+        self.assertEqual(rl["pillars"]["active_pairs_total"], 3)
+        self.assertEqual(rl["pillars"]["recent_pairs_count"], 3)
+        self.assertEqual(rl["pillars"]["recent_prs_count"], 3)
+        self.assertEqual(rl["pillars"]["self_rework_total"], 1)
+        self.assertEqual(len(rl["recent_pairs"]), 3)
+        self.assertTrue(all(p["has_code_contrast"] for p in rl["recent_pairs"]))
+        self.assertTrue(all("GlobalScope.launch" in p["rejected_snippet"] for p in rl["recent_pairs"]))
+        self.assertTrue(all("viewModelScope.launch" in p["chosen_snippet"] for p in rl["recent_pairs"]))
+
+        # When a workspace has 0 new Memos today but newly harvested PR contrasts, headline reflects PR contrasts!
+        ios_dir = self.root / "ios-pr-only"
+        ios_dir.mkdir()
+        self.store.register("demo-pr/ios", ios_dir, "ios")
+        authorize(self.store, ["demo/android", "demo-pr/ios"], True)
+        ingest_preference_pairs(
+            self.store,
+            "demo-pr/ios",
+            {"schema": "llr.preference_pair_batch.v1", "pairs": [
+                extract_dpo_pair_from_hunks(
+                    "ado-pr-9001", "Sources/App.swift",
+                    "Avoid DispatchQueue.main.sync in MainActor context.",
+                    rejected_snippet="DispatchQueue.main.sync { update() }",
+                    chosen_snippet="await MainActor.run { update() }",
+                ),
+            ]},
+            approve=True,
+        )
+        lh_ios = dispatch(
+            self.store,
+            parser().parse_args(["--home", str(self.store.home), "learning-home", "--workspace", "demo-pr/ios", "--days", "1"]),
+        )
+        self.assertEqual(lh_ios["count"], 0)
+        self.assertIn("自动学到 1 条 PR 评审对照（来自 1 个 PR）", lh_ios["headline"])
 
         ws_entry = next(w for w in snap["workspaces"] if w["id"] == "demo/android")
         self.assertEqual(ws_entry["dpo_active"], 3)
