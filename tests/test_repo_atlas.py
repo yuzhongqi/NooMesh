@@ -600,6 +600,35 @@ class RepoAtlasPeriodicTableTests(unittest.TestCase):
         self.assertEqual(dis_all["enabled_count"], 0)
         self.assertFalse(menubar_snapshot(self.store)["autonomous_learning"]["auto_learn_enabled"])
 
+    def test_repo_atlas_html_page_exports_offline_csp_slots_module_dag_and_audit_trail(self):
+        out_html = self.root / "sample-atlas.html"
+        sync_repo_atlas(self.store, "sample-mobile/android")
+        res = dispatch(
+            self.store,
+            parser().parse_args([
+                "--home", str(self.store.home), "repo-atlas", "open",
+                "--workspace", "sample-mobile/android",
+                "--output", str(out_html), "--no-open",
+            ]),
+        )
+        self.assertEqual(res["output"], str(out_html))
+        self.assertFalse(res["opened"])
+        self.assertEqual(res["total_slots"], 12)
+        self.assertTrue(out_html.is_file())
+        html = out_html.read_text(encoding="utf-8")
+        self.assertIn('data-view="noomesh-atlas-v1"', html)
+        self.assertIn("Content-Security-Policy", html)
+        self.assertIn("default-src 'none'", html)
+        self.assertIn("工程知识周期表", html)
+        self.assertIn("分层模块架构依赖图谱", html)
+        self.assertIn("sample-mobile/android", html)
+        start = html.index('<script id="atlas-data" type="application/json">') + len('<script id="atlas-data" type="application/json">')
+        end = html.index("</script>", start)
+        payload = json.loads(html[start:end])
+        self.assertEqual(len(payload["slots"]), 12)
+        self.assertGreaterEqual(len(payload["modules"]), 3)
+        self.assertTrue(payload["editor"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1440,6 +1440,26 @@ final class DashboardViewModel: ObservableObject {
         }
     }
 
+    func openRepoAtlasPage(workspace: String) {
+        guard !isBusyAction, !workspace.isEmpty else { return }
+        isBusyAction = true
+        toastMessage = "正在生成并打开 \(workspace) 完整知识架构图谱…"
+        let localCLI = cli
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let data = localCLI.executeJSON(["repo-atlas", "open", "--workspace", workspace])
+            let ok: Bool = {
+                guard let data = data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+                return (obj["output"] as? String)?.isEmpty == false
+            }()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isBusyAction = false
+                self.showTemporaryToast(ok ? "已在浏览器打开仓库知识架构图谱" : "生成知识架构图谱失败，请重试")
+            }
+        }
+    }
+
     func approveRulepackCandidate(workspace: String, candidateId: String, specSha256: String, severity: String) {
         guard !isBusyAction else { return }
         isBusyAction = true
@@ -4780,13 +4800,14 @@ struct LearningHomeView: View {
                         : "点击开启周期表自动研学：空闲后台或日常会话自动逐格精读并锚定 Repo Delta"
                 )
                 if atlas.synced {
-                    Button("研学一格") {
-                        vm.learnNextAtlasSlotNow(workspace: workspace)
+                    Button("知识图谱 ↗") {
+                        vm.openRepoAtlasPage(workspace: workspace)
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundColor(.accentColor)
                     .disabled(vm.isBusyAction)
+                    .help("在浏览器中打开完整的交互式「仓库知识架构图谱」（含周期表、分层依赖图与 PR 红黑对照验收流水）")
                 } else {
                     Button("立即建表") {
                         vm.syncRepoAtlasNow(workspace: workspace)
@@ -6457,6 +6478,20 @@ struct WorkspaceListView: View {
                         )
 
                         Button(action: {
+                            vm.openRepoAtlasPage(workspace: item.id)
+                        }) {
+                            Text("图谱 ↗")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundColor(.accentColor)
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(GlassPalette.microCapsuleFill(colorScheme)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vm.isBusyAction)
+                        .help("在浏览器中打开该仓库的完整知识架构图谱（周期表 + 模块依赖图 + PR 对照验收）")
+
+                        Button(action: {
                             vm.runPrCollectorNow(workspace: item.id)
                         }) {
                             Text("立即拉取")
@@ -6552,10 +6587,10 @@ struct AutonomousLearningView: View {
                             )
                             if !primaryWs.isEmpty {
                                 LiquidCapsuleButton(
-                                    title: "体检经验库",
-                                    systemImage: "heart.text.square",
+                                    title: "架构图谱 ↗",
+                                    systemImage: "map",
                                     disabled: vm.isBusyAction,
-                                    action: { vm.reconcileDpoNow(workspace: primaryWs) }
+                                    action: { vm.openRepoAtlasPage(workspace: primaryWs) }
                                 )
                             }
                             LiquidCapsuleButton(
