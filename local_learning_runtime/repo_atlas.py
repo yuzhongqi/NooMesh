@@ -1415,17 +1415,27 @@ def build_design_blueprint(
         "model_calls": 0,
     }
 
-    # Bound cleanly within MAX_PACKET_BYTES.
+    # Bound cleanly within MAX_PACKET_BYTES: compact verbose sub-fields FIRST before ever dropping a matched slot!
     def _size() -> int:
         return len(canonical(blueprint).encode("utf-8"))
 
-    while _size() > MAX_PACKET_BYTES and len(blueprint["matched_slots"]) > 1:
-        blueprint["matched_slots"].pop()
+    if _size() > MAX_PACKET_BYTES:
+        for slot in blueprint["matched_slots"]:
+            slot["governing_norms"] = []
+            for p in slot.get("pr_contrasts") or ():
+                p["critique"] = p.get("critique", "")[:120]
+                p["rejected_snippet"] = p.get("rejected_snippet", "")[:140]
+                p["chosen_snippet"] = p.get("chosen_snippet", "")[:140]
     if _size() > MAX_PACKET_BYTES:
         for slot in blueprint["matched_slots"]:
             slot["pr_contrasts"] = slot["pr_contrasts"][:1]
-            slot["governing_norms"] = []
             slot["verified_memos"] = slot["verified_memos"][:1]
+            slot["runtime_claims"] = slot["runtime_claims"][:1]
+    if _size() > MAX_PACKET_BYTES:
+        for slot in blueprint["matched_slots"]:
+            slot["pr_contrasts"] = []
+    while _size() > MAX_PACKET_BYTES and len(blueprint["matched_slots"]) > 1:
+        blueprint["matched_slots"].pop()
     return blueprint
 
 
