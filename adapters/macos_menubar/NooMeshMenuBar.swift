@@ -399,12 +399,18 @@ struct LearningHome: Decodable {
         let confidence: Double
         let has_explored_delta: Bool
     }
+    struct RepoAtlasAutoLearn: Decodable {
+        let enabled: Bool
+        let mode, backend, last_run_at: String
+        let slots_per_dream: Int
+    }
     struct RepoAtlasOverview: Decodable {
         let archetype: String
         let synced: Bool
         let total_slots: Int
         let completeness_pct: Double
         let slots: [RepoAtlasSlot]
+        let auto_learn: RepoAtlasAutoLearn?
     }
     struct RepoLearning: Decodable {
         let pillars: RepoPillars
@@ -1332,6 +1338,65 @@ final class DashboardViewModel: ObservableObject {
                       let total = obj["total_slots"] as? Int else { return "周期表同步失败" }
                 let pct = obj["completeness_pct"] as? Double ?? 0.0
                 return "周期表已更新：\(total) 格 · 认知完整度 \(String(format: "%.0f", pct))%"
+            }()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isBusyAction = false
+                self.showTemporaryToast(msg)
+                self.refreshDashboardAndList()
+            }
+        }
+    }
+
+    func toggleAtlasAutoLearn(workspace: String, enable: Bool) {
+        guard !isBusyAction, !workspace.isEmpty else { return }
+        isBusyAction = true
+        toastMessage = enable ? "正在开启 \(workspace) 周期表自动研学…" : "正在关闭 \(workspace) 周期表自动研学…"
+        let localCLI = cli
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let args = ["repo-atlas", "auto-learn", enable ? "enable" : "disable", "--workspace", workspace, "--approve"]
+            let data = localCLI.executeJSON(args)
+            let msg: String = {
+                guard let data = data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let isOn = obj["enabled"] as? Bool else { return "操作失败，请核对工作区授权" }
+                let backend = obj["backend"] as? String ?? "active_session_only"
+                if !isOn { return "已关闭 \(workspace) 周期表自动研学" }
+                return backend == "active_session_only"
+                    ? "已开启：日常会话中自动逐格精读补课并点亮周期表"
+                    : "已开启：空闲后台（\(backend)）+ 日常会话双引擎自动研学"
+            }()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isBusyAction = false
+                self.showTemporaryToast(msg)
+                self.refreshDashboardAndList()
+            }
+        }
+    }
+
+    func learnNextAtlasSlotNow(workspace: String) {
+        guard !isBusyAction, !workspace.isEmpty else { return }
+        isBusyAction = true
+        toastMessage = "正在定向研学 \(workspace) 下一个周期表空格…"
+        let localCLI = cli
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let data = localCLI.executeJSON(["repo-atlas", "learn", "--workspace", workspace, "--approve"])
+            let msg: String = {
+                guard let data = data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let st = obj["status"] as? String else { return "研学触发失败" }
+                let title = obj["title"] as? String ?? obj["slot_id"] as? String ?? ""
+                if st == "LEARNED" {
+                    return "已点亮「\(title)」→ \(obj["maturity_label"] as? String ?? "精读认知")"
+                }
+                if st == "ALL_SLOTS_EXPLORED" {
+                    return "本仓周期表全部槽位均已完成精读！"
+                }
+                if st == "DEFERRED_TO_ACTIVE_SESSION" {
+                    return "已锁定下一格「\(title)」：将在活跃 VS Code/Codex 会话中自动精读落库"
+                }
+                return "研学未完成：\(obj["reason"] as? String ?? st)"
             }()
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -4641,26 +4706,63 @@ struct LearningHomeView: View {
 
     private func repoAtlasCard(_ atlas: LearningHome.RepoAtlasOverview, workspace: String) -> some View {
         let cols = [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)]
+        let autoOn = atlas.auto_learn?.enabled == true
+        let backend = atlas.auto_learn?.backend ?? "active_session_only"
         return VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Image(systemName: "square.grid.3x3.topleft.filled")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(.accentColor)
                 Text(
                     atlas.synced
-                        ? "工程知识周期表 · \(atlas.total_slots) 格（认知度 \(String(format: "%.0f", atlas.completeness_pct))%）"
+                        ? "工程知识周期表 · \(atlas.total_slots) 格（\(String(format: "%.0f", atlas.completeness_pct))%）"
                         : "工程知识周期表 · 尚未初始化"
                 )
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(GlassPalette.primaryLabel)
-                Spacer()
-                Button(atlas.synced ? "刷新" : "立即建表") {
-                    vm.syncRepoAtlasNow(workspace: workspace)
+                .lineLimit(1)
+                Spacer(minLength: 4)
+                Button {
+                    vm.toggleAtlasAutoLearn(workspace: workspace, enable: !autoOn)
+                } label: {
+                    HStack(spacing: 3) {
+                        Circle()
+                            .fill(autoOn ? GlassPalette.onlineDot : GlassPalette.standbyDot)
+                            .frame(width: 5, height: 5)
+                        Text(autoOn ? "自动研学: 开" : "自动研学: 关")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .foregroundColor(autoOn ? GlassPalette.primaryLabel : GlassPalette.secondaryLabel)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2.5)
+                    .background(Capsule().fill(GlassPalette.microCapsuleFill(colorScheme)))
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(.accentColor)
                 .disabled(vm.isBusyAction)
+                .help(
+                    autoOn
+                        ? (backend == "active_session_only"
+                            ? "已开启：日常 Copilot/Codex 会话自动逐格补课并点亮周期表（配 Ollama 或后台 CLI 后可夜间无人值守）"
+                            : "已开启：空闲后台（\(backend)）+ 日常会话双引擎自动逐格研学")
+                        : "点击开启周期表自动研学：空闲后台或日常会话自动逐格精读并锚定 Repo Delta"
+                )
+                if atlas.synced {
+                    Button("研学一格") {
+                        vm.learnNextAtlasSlotNow(workspace: workspace)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(.accentColor)
+                    .disabled(vm.isBusyAction)
+                } else {
+                    Button("立即建表") {
+                        vm.syncRepoAtlasNow(workspace: workspace)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(.accentColor)
+                    .disabled(vm.isBusyAction)
+                }
             }
             if atlas.synced && !atlas.slots.isEmpty {
                 LazyVGrid(columns: cols, spacing: 6) {

@@ -324,6 +324,11 @@ def _maybe_auto_pre_coding_brief(
             for m in (bp.get("missing_slots") or ())[:2]
         ]
 
+    from .repo_atlas_learner import build_session_auto_study_directive
+    auto_study = build_session_auto_study_directive(
+        store, workspace, session, epoch, cur_seq, query_text=query_text, rel_paths=rel_paths[:6],
+    )
+
     out: Dict[str, Any] = {
         "schema": "llr.auto_pre_coding_brief.v1",
         "workspace": workspace,
@@ -335,11 +340,14 @@ def _maybe_auto_pre_coding_brief(
         "semantic_findings": brief.get("semantic_findings", [])[:2],
         "runtime_claims": brief.get("runtime_claims", [])[:2],
         "missing_slots_jit": missing_jit,
+        **({"atlas_auto_study": auto_study} if auto_study else {}),
         "directives": brief.get("design_directives", ())[:4],
     }
     for trim_key in ("missing_slots_jit", "semantic_findings", "runtime_claims", "atlas_slots"):
         while len(canonical(out).encode("utf-8")) > 4800 and out.get(trim_key):
             out[trim_key].pop()
+    if len(canonical(out).encode("utf-8")) > 4800 and "atlas_auto_study" in out:
+        out.pop("atlas_auto_study", None)
     while len(canonical(out).encode("utf-8")) > 4800 and len(out["in_context_dpo_pairs"]) > 1:
         out["in_context_dpo_pairs"].pop()
     with store.transaction():
