@@ -23,6 +23,15 @@ from . import __version__
 
 MAX_FRAME = 256_000
 REPO_AGENT_PROTOCOL = 2
+_PASSIVE_OPERATIONS = frozenset({
+    "health",
+    "inbox-heartbeat",
+    "inbox-status",
+    "inbox-claim",
+    "feishu-status",
+    "relay-status",
+    "notify-status",
+})
 
 
 def endpoint(home: Path) -> Path:
@@ -241,6 +250,8 @@ class AgentServer(_BaseAgentServer):
         self.home = home.expanduser().resolve()
         self.idle_seconds = idle_seconds
         self.last_used = time.monotonic()
+        self.last_work_used = self.last_used
+        self.last_dream_check = 0.0
         self.last_inbox_poll = 0.0
         self.stopping = threading.Event()
         self.wake = threading.Event()
@@ -350,36 +361,59 @@ class AgentServer(_BaseAgentServer):
                             tick(store, row["id"])
                             from .notifier import maybe_notify_mission
                             maybe_notify_mission(store, row["id"])
-                        self.last_used = time.monotonic()
+                        now_mono = time.monotonic()
+                        self.last_used = now_mono
+                        self.last_work_used = now_mono
                         wait_sec = 0.05
-                    elif time.monotonic() - self.last_used > self.idle_seconds:
-                        with self.active_lock:
-                            if self.active_requests > 0:
-                                wait_sec = 0.5
-                                continue
-                        self.working.set()
-                        with self.mission_lock:
-                            from .dream import run_idle_dreams
-                            run_idle_dreams(store)
-                        self.working.clear()
-                        if inbox_enabled or feishu_enabled:
-                            self.last_used = time.monotonic()
-                            wait_sec = min(2.0, float(poll_every))
-                            continue
-                        with self.active_lock:
-                            if self.active_requests > 0 or time.monotonic() - self.last_used <= self.idle_seconds:
-                                wait_sec = 0.5
-                                continue
-                        self.stopping.set()
-                        self.shutdown()
-                        return
                     else:
-                        remaining_idle = max(0.05, self.idle_seconds - (time.monotonic() - self.last_used))
-                        if inbox_enabled:
-                            poll_rem = max(0.2, poll_every - (time.monotonic() - self.last_inbox_poll))
-                            wait_sec = min(2.0, poll_rem, remaining_idle)
+                        now_mono = time.monotonic()
+                        work_idle = (now_mono - self.last_work_used) > self.idle_seconds
+                        fully_idle = (now_mono - self.last_used) > self.idle_seconds
+                        dream_cooldown = max(min(self.idle_seconds, 60.0), 0.1)
+                        dream_due = work_idle and (
+                            self.last_dream_check == 0.0
+                            or (now_mono - self.last_dream_check) >= dream_cooldown
+                        )
+                        if fully_idle or dream_due:
+                            with self.active_lock:
+                                if self.active_requests > 0:
+                                    wait_sec = 0.5
+                                    continue
+                            if dream_due:
+                                self.working.set()
+                                try:
+                                    with self.mission_lock:
+                                        from .dream import run_idle_dreams
+                                        run_idle_dreams(store)
+                                finally:
+                                    self.last_dream_check = time.monotonic()
+                                    self.working.clear()
+                            if fully_idle:
+                                if inbox_enabled or feishu_enabled:
+                                    self.last_used = time.monotonic()
+                                    wait_sec = min(2.0, float(poll_every))
+                                    continue
+                                with self.active_lock:
+                                    if self.active_requests > 0 or (time.monotonic() - self.last_used) <= self.idle_seconds:
+                                        wait_sec = 0.5
+                                        continue
+                                self.stopping.set()
+                                self.shutdown()
+                                return
+                            wait_sec = min(5.0, dream_cooldown)
                         else:
-                            wait_sec = min(5.0, remaining_idle)
+                            remaining_dream = (
+                                max(0.05, dream_cooldown - (now_mono - self.last_dream_check))
+                                if work_idle
+                                else max(0.05, self.idle_seconds - (now_mono - self.last_work_used))
+                            )
+                            remaining_shutdown = max(0.05, self.idle_seconds - (now_mono - self.last_used))
+                            remaining_idle = min(remaining_dream, remaining_shutdown)
+                            if inbox_enabled:
+                                poll_rem = max(0.2, poll_every - (now_mono - self.last_inbox_poll))
+                                wait_sec = min(2.0, poll_rem, remaining_idle)
+                            else:
+                                wait_sec = min(5.0, remaining_idle)
                 except (RuntimeErrorBase, OSError, ValueError, sqlite3.Error) as exc:
                     # Only the exception type is logged; private content is kept in task records.
                     print("Learning worker blocked: " + type(exc).__name__, file=sys.stderr, flush=True)
@@ -437,7 +471,8 @@ class AgentHandler(socketserver.StreamRequestHandler):
                 provided = request.get("auth_token")
                 require(isinstance(provided, str) and hmac.compare_digest(provided, server.auth_token),
                         "Unauthorized IPC request")
-            server.last_used = time.monotonic()
+            now_mono = time.monotonic()
+            server.last_used = now_mono
             if request.get("method") == "health":
                 result = {"status": "READY", "pid": os.getpid(), "state_home": str(server.home),
                           "version": __version__, "mission_active": server.working.is_set(),
@@ -452,6 +487,8 @@ class AgentHandler(socketserver.StreamRequestHandler):
                 shutdown_after_response = True
             else:
                 operation = _operation(request["method"], request.get("payload", {}))
+                if operation not in _PASSIVE_OPERATIONS:
+                    server.last_work_used = now_mono
                 if operation in ("mission-tick", "repo-claim", "repo-submit", "local_repo_claim", "local_repo_submit"):
                     with server.mission_lock:
                         result = dispatch_request(server.home, request)

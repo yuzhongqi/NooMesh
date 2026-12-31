@@ -3,7 +3,9 @@
 import copy
 import json
 import os
+import sqlite3
 import subprocess
+import sys
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -561,36 +563,40 @@ def run_idle_dreams(store: Store) -> List[Dict[str, Any]]:
         last_ts = parsed(last_row["value"]) if last_row else None
         if last_ts and clock and (clock - last_ts).total_seconds() < interval:
             continue
-        report = dream_pass(store, workspace, apply=True, approve=True)
-        # Only idle Dream consults explicit, per-workspace local teaching consent.
-        # A dry run or an ordinary source refresh never initiates inference.
-        from .teaching import idle_teaching
-        from .growth import idle_host
-        host_job = idle_host(store, workspace)
-        teaching = (idle_teaching(store, workspace) if host_job == "DISABLED"
-                    else {"status": "HOST_SELECTED", "attempts": 0})
-        ts = now()
-        receipt_body = {
-            "state_home": str(store.home),
-            "workspace": workspace,
-            "event": "autoDreamPass",
-            "host_pid": os.getpid(),
-            "task_history": report["task_history"],
-            "reanchored": len(report["reanchored"]),
-            "theme_repairs": len(report["theme_repairs"]),
-            "broken_anchors": len(report["broken_anchors"]),
-            "collector_runs": len(report.get("collector_runs", [])),
-            "teaching": teaching,
-            "host_job": host_job,
-            "model_calls": (1 if teaching["status"] == "GENERATED" else
-                            None if teaching["attempts"] else 0),
-        }
-        receipt_id = digest(canonical(["host-idle", workspace, ts, receipt_body]).encode())
-        with store.transaction():
-            store.db.execute("INSERT INTO state VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                             (state_key, ts))
-            store.db.execute("INSERT OR IGNORE INTO client_receipts VALUES (?,?,?,?,?,?,?)",
-                             (receipt_id, "host-idle", "host-idle", "autoDreamPass",
-                              workspace, canonical(receipt_body), ts))
-        completed.append(receipt_body)
+        try:
+            report = dream_pass(store, workspace, apply=True, approve=True)
+            # Only idle Dream consults explicit, per-workspace local teaching consent.
+            # A dry run or an ordinary source refresh never initiates inference.
+            from .teaching import idle_teaching
+            from .growth import idle_host
+            host_job = idle_host(store, workspace)
+            teaching = (idle_teaching(store, workspace) if host_job == "DISABLED"
+                        else {"status": "HOST_SELECTED", "attempts": 0})
+            ts = now()
+            receipt_body = {
+                "state_home": str(store.home),
+                "workspace": workspace,
+                "event": "autoDreamPass",
+                "host_pid": os.getpid(),
+                "task_history": report["task_history"],
+                "reanchored": len(report["reanchored"]),
+                "theme_repairs": len(report["theme_repairs"]),
+                "broken_anchors": len(report["broken_anchors"]),
+                "collector_runs": len(report.get("collector_runs", [])),
+                "teaching": teaching,
+                "host_job": host_job,
+                "model_calls": (1 if teaching["status"] == "GENERATED" else
+                                None if teaching["attempts"] else 0),
+            }
+            receipt_id = digest(canonical(["host-idle", workspace, ts, receipt_body]).encode())
+            with store.transaction():
+                store.db.execute("INSERT INTO state VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                                 (state_key, ts))
+                store.db.execute("INSERT OR IGNORE INTO client_receipts VALUES (?,?,?,?,?,?,?)",
+                                 (receipt_id, "host-idle", "host-idle", "autoDreamPass",
+                                  workspace, canonical(receipt_body), ts))
+            completed.append(receipt_body)
+        except (RuntimeErrorBase, OSError, ValueError, sqlite3.Error) as exc:
+            print(f"Idle dream skipped workspace {workspace}: {type(exc).__name__}",
+                  file=sys.stderr, flush=True)
     return completed
