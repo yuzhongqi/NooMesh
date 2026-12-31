@@ -644,6 +644,13 @@ def _autonomous_learning_snapshot(store: Store, clock: datetime) -> Tuple[Dict[s
 
     indexed_files_total = int(store.db.execute("SELECT count(*) FROM repo_files").fetchone()[0])
     module_priors_total = int(store.db.execute("SELECT count(*) FROM repo_module_priors").fetchone()[0])
+    atlas_slots_total = int(store.db.execute("SELECT count(*) FROM repo_knowledge_slots").fetchone()[0])
+    atlas_slots_filled = int(store.db.execute(
+        "SELECT count(*) FROM repo_knowledge_slots WHERE maturity IN ('EXPLORED','PR_CORROBORATED','RUNTIME_VERIFIED')"
+    ).fetchone()[0])
+    atlas_slots_drifted = int(store.db.execute(
+        "SELECT count(*) FROM repo_knowledge_slots WHERE maturity='DRIFTED'"
+    ).fetchone()[0])
     recent_pairs_24h = int(store.db.execute(
         "SELECT count(*) FROM repo_preference_pairs WHERE lifecycle='active' AND created_at>=?",
         (one_day_ago,),
@@ -689,6 +696,9 @@ def _autonomous_learning_snapshot(store: Store, clock: datetime) -> Tuple[Dict[s
         "enabled_collectors_count": enabled_collectors_count,
         "indexed_files_total": indexed_files_total,
         "module_priors_total": module_priors_total,
+        "atlas_slots_total": atlas_slots_total,
+        "atlas_slots_filled": atlas_slots_filled,
+        "atlas_slots_drifted": atlas_slots_drifted,
         "recent_pairs_24h": recent_pairs_24h,
         "recent_pairs_preview": recent_pairs_preview,
     }

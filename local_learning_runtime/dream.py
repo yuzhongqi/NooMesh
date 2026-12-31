@@ -493,6 +493,32 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
         "newly_proposed_candidates": rp_promo["proposed_count"],
     }
 
+    # Refresh the workspace's Periodic Table ('Repo Atlas') slots when materialized or already initialized.
+    repo_atlas_summary: Dict[str, Any] = {"status": "SKIPPED"}
+    from .repo_atlas import show_repo_atlas, sync_repo_atlas
+    has_slots = store.db.execute(
+        "SELECT 1 FROM repo_knowledge_slots WHERE workspace=? LIMIT 1", (workspace,),
+    ).fetchone() is not None
+    if has_materialized_graph(store, workspace) or has_slots:
+        if apply:
+            atlas_res = sync_repo_atlas(store, workspace)
+            repo_atlas_summary = {
+                "status": "SYNCED",
+                "archetype": atlas_res["archetype"],
+                "total_slots": atlas_res["total_slots"],
+                "completeness_pct": atlas_res["completeness_pct"],
+                "drifted": atlas_res["maturity_counts"].get("DRIFTED", 0),
+            }
+        else:
+            atlas_res = show_repo_atlas(store, workspace)
+            repo_atlas_summary = {
+                "status": "DRY_RUN_READY",
+                "archetype": atlas_res["archetype"],
+                "total_slots": atlas_res["total_slots"],
+                "completeness_pct": atlas_res["completeness_pct"],
+                "drifted": atlas_res["maturity_counts"].get("DRIFTED", 0),
+            }
+
     from .episodes import patterns
     groups = patterns(store, workspace)
     result: Dict[str, Any] = {
@@ -516,6 +542,7 @@ def dream_pass(store: Store, workspace: str, apply: bool = False,
         "collector_runs": collector_runs,
         "repo_graph_refresh": repo_graph_refresh,
         "dpo_metabolism": dpo_metabolism_summary,
+        "repo_atlas": repo_atlas_summary,
         "model_calls": 0,
         "notice": "Deterministic offline consolidation only; runtime claims without symbol anchors "
                   "still require approved App revalidation.",

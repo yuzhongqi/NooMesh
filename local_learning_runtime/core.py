@@ -14,7 +14,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 MAX_EVIDENCE_BYTES = 16 * 1024 * 1024
 MAX_PACKET_BYTES = 12_000
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}\Z")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -608,6 +608,21 @@ class Store:
                 PRIMARY KEY(workspace, repository, pr_number));
             CREATE INDEX IF NOT EXISTS self_pr_watchlist_ws
                 ON self_pr_watchlist(workspace, status);
+            CREATE TABLE IF NOT EXISTS repo_knowledge_slots (
+                workspace TEXT NOT NULL,
+                slot_id TEXT NOT NULL,
+                archetype TEXT NOT NULL,
+                title TEXT NOT NULL,
+                maturity TEXT NOT NULL DEFAULT 'EMPTY',
+                confidence REAL NOT NULL DEFAULT 0.0,
+                anchors_json TEXT NOT NULL DEFAULT '[]',
+                body TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                verified_at TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (workspace, slot_id)
+            );
+            CREATE INDEX IF NOT EXISTS repo_knowledge_slots_ws
+                ON repo_knowledge_slots(workspace, maturity, slot_id);
         """)
         with self.transaction():
             trace_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(tool_traces)")}
