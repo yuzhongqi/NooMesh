@@ -182,6 +182,7 @@ struct WorkspaceSummaryItem: Decodable, Identifiable, Equatable {
     let pr_collector_enabled: Bool?
     let pr_collector_provider: String?
     let open_watched_prs: Int?
+    let atlas_auto_learn_enabled: Bool?
 }
 
 struct PendingRulepackCandidateItem: Decodable, Identifiable, Equatable {
@@ -239,6 +240,9 @@ struct AutonomousLearningSnapshot: Decodable, Equatable {
     let atlas_slots_total: Int?
     let atlas_slots_filled: Int?
     let atlas_slots_drifted: Int?
+    let auto_learn_enabled: Bool?
+    let auto_learn_enabled_count: Int?
+    let auto_learn_total_workspaces: Int?
     let recent_pairs_24h: Int?
     let recent_pairs_preview: [RecentPairPreviewItem]?
 }
@@ -473,7 +477,8 @@ struct MenuBarSnapshot: Decodable, Equatable {
                 pending_rulepack_candidates: nil,
                 pr_collector_enabled: nil,
                 pr_collector_provider: nil,
-                open_watched_prs: nil
+                open_watched_prs: nil,
+                atlas_auto_learn_enabled: nil
             )
         }
     }
@@ -1365,6 +1370,34 @@ final class DashboardViewModel: ObservableObject {
                 return backend == "active_session_only"
                     ? "已开启：日常会话中自动逐格精读补课并点亮周期表"
                     : "已开启：空闲后台（\(backend)）+ 日常会话双引擎自动研学"
+            }()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isBusyAction = false
+                self.showTemporaryToast(msg)
+                self.refreshDashboardAndList()
+            }
+        }
+    }
+
+    func toggleAllAtlasAutoLearn(enable: Bool) {
+        guard !isBusyAction else { return }
+        isBusyAction = true
+        toastMessage = enable ? "正在开启全部工作区自动学习…" : "正在关闭自动学习…"
+        let localCLI = cli
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let args = ["repo-atlas", "auto-learn", enable ? "enable" : "disable", "--all", "--approve"]
+            let data = localCLI.executeJSON(args)
+            let msg: String = {
+                guard let data = data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let isOn = obj["enabled"] as? Bool else { return "自动学习切换失败，请重试" }
+                let cnt = obj["enabled_count"] as? Int ?? 0
+                let total = obj["total_workspaces"] as? Int ?? 0
+                if !isOn {
+                    return "已关闭全部工作区自动学习（已学经验保留）"
+                }
+                return "已开启自动学习（\(cnt)/\(total) 仓 · 会话自动补课 + 空闲周期表进化）"
             }()
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -6350,6 +6383,7 @@ struct WorkspaceListView: View {
                     let dpoStale = item.dpo_stale ?? 0
                     let pendCand = item.pending_rulepack_candidates ?? 0
                     let collectorOn = item.pr_collector_enabled ?? false
+                    let autoLearnOn = item.atlas_auto_learn_enabled ?? false
                     let autoDreamOn = vm.snapshot?.host.auto_dream ?? false
                     let collectorPaused = collectorOn && !autoDreamOn
                     HStack(spacing: 6) {
@@ -6368,6 +6402,25 @@ struct WorkspaceListView: View {
                                 .foregroundColor(GlassPalette.tertiaryLabel)
                         }
                         Spacer(minLength: 4)
+                        Button(action: {
+                            vm.toggleAtlasAutoLearn(workspace: item.id, enable: !autoLearnOn)
+                        }) {
+                            HStack(spacing: 3) {
+                                Circle()
+                                    .fill(autoLearnOn ? GlassPalette.onlineDot : GlassPalette.standbyDot)
+                                    .frame(width: 5, height: 5)
+                                Text(autoLearnOn ? "自动学习: 开" : "自动学习: 关")
+                                    .font(.system(size: 9.5, weight: .medium))
+                            }
+                            .foregroundColor(autoLearnOn ? GlassPalette.primaryLabel : GlassPalette.secondaryLabel)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(GlassPalette.microCapsuleFill(colorScheme)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vm.isBusyAction)
+                        .help(autoLearnOn ? "点击关闭该工作区周期表自动学习" : "点击开启该工作区周期表自动学习（会话补课 + 空闲进化）")
+
                         Button(action: {
                             if collectorPaused {
                                 vm.showList(.dream)
@@ -6489,7 +6542,14 @@ struct AutonomousLearningView: View {
                         .foregroundColor(GlassPalette.secondaryLabel)
                         .fixedSize(horizontal: false, vertical: true)
 
+                        let autoLearnOn = auto?.auto_learn_enabled ?? false
                         HStack(spacing: 8) {
+                            LiquidCapsuleButton(
+                                title: autoLearnOn ? "自动学习: 开" : "自动学习: 关",
+                                systemImage: autoLearnOn ? "bolt.circle.fill" : "bolt.circle",
+                                disabled: vm.isBusyAction,
+                                action: { vm.toggleAllAtlasAutoLearn(enable: !autoLearnOn) }
+                            )
                             if !primaryWs.isEmpty {
                                 LiquidCapsuleButton(
                                     title: "体检经验库",
@@ -6499,7 +6559,7 @@ struct AutonomousLearningView: View {
                                 )
                             }
                             LiquidCapsuleButton(
-                                title: "管理工作区采集开关",
+                                title: "管理工作区",
                                 systemImage: "folder.badge.gearshape",
                                 disabled: false,
                                 action: { vm.showList(.workspaces) }
@@ -7048,10 +7108,32 @@ struct DashboardPopoverView: View {
                         .help(host.teamsPillHelp)
                     }
 
+                    let autoLearnOn = vm.snapshot?.autonomous_learning?.auto_learn_enabled ?? false
+                    let autoLearnCount = vm.snapshot?.autonomous_learning?.auto_learn_enabled_count ?? 0
+                    let autoLearnTotal = vm.snapshot?.autonomous_learning?.auto_learn_total_workspaces ?? wsCount
+                    ServiceStatusItem(
+                        symbol: autoLearnOn ? "bolt.circle.fill" : "bolt.circle",
+                        dotColor: autoLearnOn ? GlassPalette.onlineDot : GlassPalette.standbyDot,
+                        label: autoLearnOn ? "自动学习: 开" : "自动学习: 关",
+                        symbolColor: autoLearnOn ? GlassPalette.onlineDot : nil,
+                        symbolGlow: autoLearnOn,
+                        showChevron: false,
+                        action: {
+                            if !vm.isBusyAction {
+                                vm.toggleAllAtlasAutoLearn(enable: !autoLearnOn)
+                            }
+                        }
+                    )
+                    .help(
+                        autoLearnOn
+                            ? "已开启 \(autoLearnCount)/\(autoLearnTotal) 个工作区自动学习（会话补课 + 空闲周期表进化）· 点击一键关闭"
+                            : "自动学习当前已关闭 · 点击一键对全部工作区开启"
+                    )
+
                     ServiceStatusItem(
                         symbol: host.auto_dream ? "moon.fill" : "moon",
                         dotColor: nil,
-                        label: "空闲自动整理",
+                        label: "空闲整理",
                         symbolColor: host.auto_dream ? Color(red: 0.96, green: 0.72, blue: 0.16) : nil,
                         symbolGlow: host.auto_dream,
                         action: { vm.showList(.dream) }
