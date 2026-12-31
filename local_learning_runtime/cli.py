@@ -816,6 +816,10 @@ def parser() -> argparse.ArgumentParser:
     atlas_learn.add_argument("--workspace", required=True)
     atlas_learn.add_argument("--slot")
     atlas_learn.add_argument("--approve", action="store_true")
+    atlas_open = atlas_sub.add_parser("open")
+    atlas_open.add_argument("--workspace", required=True)
+    atlas_open.add_argument("--output", type=Path)
+    atlas_open.add_argument("--no-open", action="store_true")
     return result
 
 
@@ -1346,6 +1350,11 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
             from .repo_atlas_learner import auto_study_next_slot
             return auto_study_next_slot(
                 store, args.workspace, slot_id=args.slot, approve=args.approve,
+            )
+        if args.atlas_action == "open":
+            from .repo_atlas_page import export_repo_atlas_page
+            return export_repo_atlas_page(
+                store, args.workspace, output=args.output, open_browser=not args.no_open,
             )
         spec = read_json(args.file)
         return record_slot_exploration(
