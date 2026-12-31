@@ -304,6 +304,87 @@ class RepoAtlasPeriodicTableTests(unittest.TestCase):
         ).fetchone()[0]
         self.assertEqual(cnt, 0)
 
+    def test_stage_b_curriculum_selection_hook_slot_injection_and_audit_diff_legacy_gate(self):
+        from local_learning_runtime.clients import hook
+        from local_learning_runtime.repo_atlas import pick_next_curriculum_slot
+        from local_learning_runtime.structural_gates import audit_diff
+
+        sync_repo_atlas(self.store, "sample-mobile/android")
+
+        # 1) Curriculum picker returns next high-priority unexplored slot & mission_goal via CLI/MCP.
+        nxt = pick_next_curriculum_slot(self.store, "sample-mobile/android")
+        self.assertEqual(nxt["status"], "READY")
+        self.assertTrue(nxt["slot_id"])
+        self.assertIn("[Atlas Slot:", nxt["mission_goal"])
+
+        mcp_next = respond(self.store, {
+            "method": "tools/call",
+            "params": {
+                "name": "local_repo_atlas",
+                "arguments": {"workspace": "sample-mobile/android", "action": "next", "slot_id": "networking_realtime"},
+            },
+        })
+        self.assertFalse(mcp_next.get("isError", False))
+        self.assertEqual(json.loads(mcp_next["content"][0]["text"])["slot_id"], "networking_realtime")
+
+        # 2) Save anchored exploration marking LegacyHttpClient as legacy_do_not_copy.
+        net_path = self.repo / "net/src/main/kotlin/com/demo/net/TransportClient.kt"
+        record_slot_exploration(
+            self.store,
+            "sample-mobile/android",
+            "networking_realtime",
+            repo_delta="All HTTP calls must use UnifiedTransportClient with shared retry policy.",
+            legacy_do_not_copy=[{"symbol": "LegacyHttpClient", "reason": "Bypasses unified auth headers & telemetry"}],
+            anchors=[{"path": "net/src/main/kotlin/com/demo/net/TransportClient.kt", "sha256": file_digest(net_path), "symbols": ["class UnifiedTransportClient"]}],
+        )
+
+        # 3) postToolUse hook auto-injects atlas_slots & missing_slots_jit on first module touch.
+        h_out = hook(
+            self.store,
+            "copilot",
+            "postToolUse",
+            {
+                "sessionId": "stage-b-hook-sess",
+                "cwd": str(self.repo),
+                "timestamp": 100,
+                "toolName": "view",
+                "toolArgs": {"path": str(net_path)},
+                "toolResult": {"resultType": "success", "textResultForLlm": "TransportClient"},
+            },
+        )
+        self.assertIn("additionalContext", h_out)
+        injected = json.loads(h_out["additionalContext"])
+        pre = injected.get("pre_coding_brief") or {}
+        self.assertTrue(pre.get("atlas_slots"))
+        self.assertTrue(any(s["slot_id"] == "networking_realtime" for s in pre["atlas_slots"]))
+
+        # 4) audit_diff warns when new production code calls a legacy_do_not_copy symbol and includes build hints!
+        bad_diff = (
+            "diff --git a/ui/src/main/kotlin/com/demo/ui/BannerHost.kt b/ui/src/main/kotlin/com/demo/ui/BannerHost.kt\n"
+            "--- a/ui/src/main/kotlin/com/demo/ui/BannerHost.kt\n"
+            "+++ b/ui/src/main/kotlin/com/demo/ui/BannerHost.kt\n"
+            "@@ -5,1 +5,2 @@\n"
+            "+    fun badFetch() = LegacyHttpClient().sendRaw(\"/x\")\n"
+        )
+        audit = audit_diff(self.store, self.repo, diff_text=bad_diff)
+        leg_viols = [v for v in audit["violations"] if v.get("rule") == "atlas_legacy_do_not_copy"]
+        self.assertEqual(len(leg_viols), 1)
+        self.assertEqual(leg_viols[0]["symbol"], "LegacyHttpClient")
+        self.assertEqual(leg_viols[0]["slot_id"], "networking_realtime")
+        self.assertEqual(leg_viols[0]["severity"], "WARN")
+        self.assertTrue(audit["recommended_verification"])
+
+        # Test files are excluded from atlas_legacy_do_not_copy warnings.
+        test_diff = (
+            "diff --git a/ui/src/test/kotlin/com/demo/ui/BannerHostTest.kt b/ui/src/test/kotlin/com/demo/ui/BannerHostTest.kt\n"
+            "--- a/ui/src/test/kotlin/com/demo/ui/BannerHostTest.kt\n"
+            "+++ b/ui/src/test/kotlin/com/demo/ui/BannerHostTest.kt\n"
+            "@@ -1,0 +1,1 @@\n"
+            "+    fun testLegacy() = LegacyHttpClient().sendRaw(\"/x\")\n"
+        )
+        audit_test = audit_diff(self.store, self.repo, diff_text=test_diff)
+        self.assertFalse(any(v.get("rule") == "atlas_legacy_do_not_copy" for v in audit_test["violations"]))
+
 
 if __name__ == "__main__":
     unittest.main()

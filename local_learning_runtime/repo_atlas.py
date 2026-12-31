@@ -1209,24 +1209,35 @@ def build_design_blueprint(
     query_text = " ".join([goal or "", *list(target_files or ())]).strip()
     q_tokens = _tokenize_text(query_text) | set(goal_terms(query_text))
     q_lower = query_text.lower()
+    norm_targets = {str(p).strip().lstrip("/").replace("\\", "/").lower() for p in (target_files or ()) if p}
 
     scored: List[Tuple[float, Dict[str, Any], Dict[str, Any]]] = []
     by_id: Dict[str, Tuple[Dict[str, Any], Dict[str, Any]]] = {}
 
     for r in rows:
         body = json.loads(r["body"]) if r["body"] else {}
+        anchors_list = json.loads(r["anchors_json"]) if r["anchors_json"] else []
         rec = dict(r)
         sid = rec["slot_id"]
         by_id[sid] = (rec, body)
         kws = body.get("keywords") or ()
         sc = _keyword_score(q_tokens, q_lower, kws)
+        # Direct path match against anchored files, explored exemplars/seams, or candidate seams is highest signal.
+        if norm_targets:
+            slot_paths = {str(a.get("path") or "").strip().lstrip("/").lower() for a in anchors_list if isinstance(a, dict)}
+            exp = body.get("explored") if isinstance(body.get("explored"), dict) else {}
+            slot_paths.update(str(p).strip().lstrip("/").lower() for p in (exp.get("canonical_exemplars") or ()))
+            slot_paths.update(str(s.get("path") or "").strip().lstrip("/").lower() for s in (exp.get("authoritative_seams") or ()) if isinstance(s, dict))
+            slot_paths.update(str(s.get("path") or "").strip().lstrip("/").lower() for s in (body.get("candidate_seams") or ()) if isinstance(s, dict))
+            if norm_targets & slot_paths:
+                sc += 8.0
         # Also match against candidate modules, seam symbols, and explored repo_delta text.
         extra_text = " ".join([
             rec["title"],
             " ".join(body.get("candidate_modules") or ()),
             " ".join(str(s.get("symbol") or "") + " " + str(s.get("path") or "") for s in (body.get("candidate_seams") or ())),
             str(((body.get("explored") or {}).get("repo_delta")) or ""),
-        ]).lower()
+        ])
         extra_tokens = _tokenize_text(extra_text)
         overlap = q_tokens & extra_tokens
         sc += min(len(overlap) * 1.2, 6.0)
@@ -1341,3 +1352,85 @@ def build_design_blueprint(
             slot["governing_norms"] = []
             slot["verified_memos"] = slot["verified_memos"][:1]
     return blueprint
+
+
+def pick_next_curriculum_slot(
+    store: Store,
+    workspace: str,
+    *,
+    slot_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Select the next Periodic Table slot for targeted autonomous or Just-in-Time Repo Delta exploration."""
+    identifier(workspace, "Workspace")
+    store.workspace(workspace)
+
+    atlas = show_repo_atlas(store, workspace)
+    if not atlas.get("synced"):
+        atlas = sync_repo_atlas(store, workspace)
+
+    chosen_id = (slot_id or "").strip().lower()
+    if chosen_id == "next" or not chosen_id:
+        next_list = atlas.get("next_priority_slots") or []
+        if not next_list:
+            return {
+                "schema": "llr.repo_atlas_curriculum.v1",
+                "workspace": workspace,
+                "archetype": atlas["archetype"],
+                "status": "ALL_SLOTS_EXPLORED",
+                "completeness_pct": atlas["completeness_pct"],
+                "model_calls": 0,
+            }
+        chosen_id = str(next_list[0]["slot_id"])
+
+    slot_obj = show_repo_slot(store, workspace, chosen_id)
+    detail = slot_obj["detail"]
+    cand_files: List[str] = []
+    seen_f: Set[str] = set()
+    for seam in detail.get("candidate_seams") or ():
+        fp = str(seam.get("path") or "").strip()
+        if fp and fp not in seen_f:
+            seen_f.add(fp)
+            cand_files.append(fp)
+    for norm in detail.get("governing_norms") or ():
+        fp = str(norm.get("source_path") or "").strip()
+        if fp and fp not in seen_f:
+            seen_f.add(fp)
+            cand_files.append(fp)
+    for pair in detail.get("pr_contrasts") or ():
+        fp = str(pair.get("path") or "").strip()
+        if fp and fp not in seen_f:
+            seen_f.add(fp)
+            cand_files.append(fp)
+
+    mission_goal = (
+        f"[Atlas Slot: {chosen_id} — {slot_obj['title']}] "
+        f"{detail.get('question', '')} "
+        "Focus strictly on Repo Delta: how this repository differs from generic conventions, "
+        "which authoritative seams/exemplars to follow, and which legacy APIs to avoid."
+    )
+    return {
+        "schema": "llr.repo_atlas_curriculum.v1",
+        "workspace": workspace,
+        "archetype": slot_obj["archetype"],
+        "status": "READY",
+        "slot_id": chosen_id,
+        "title": slot_obj["title"],
+        "question": str(detail.get("question") or ""),
+        "maturity": slot_obj["maturity"],
+        "maturity_label": slot_obj["maturity_label"],
+        "drift_reasons": list(detail.get("drift_reasons") or ()),
+        "candidate_modules": list(detail.get("candidate_modules") or ())[:6],
+        "candidate_files": cand_files[:8],
+        "candidate_seams": list(detail.get("candidate_seams") or ())[:6],
+        "governing_norms": list(detail.get("governing_norms") or ())[:3],
+        "pr_contrasts": list(detail.get("pr_contrasts") or ())[:4],
+        "existing_legacy_warnings": list(detail.get("legacy_do_not_copy") or ())[:6],
+        "mission_goal": mission_goal,
+        "save_instructions": (
+            f"After reading the candidate files and confirming real symbols, persist findings via "
+            f"local_repo_slot_save(workspace='{workspace}', slot_id='{chosen_id}', repo_delta=..., "
+            f"why_special=..., authoritative_seams=..., canonical_exemplars=..., legacy_do_not_copy=..., anchors=...)."
+        ),
+        "model_calls": 0,
+    }
+
