@@ -1130,6 +1130,25 @@ def hook(store: Store, client: str, event: str, payload: Dict[str, Any],
                 record_tool_trace(store, workspace, task_row["id"], str(tool_name),
                                   str(result_type), payload.get("timestamp"),
                                   detail=failure_detail)
+                if (result_type == "success" and str(tool_name).lower() in ("bash", "shell", "run_in_terminal")
+                        and isinstance(text, str) and text.strip()):
+                    t_args = payload.get("toolArgs") or payload.get("tool_args") or {}
+                    cmd_str = ""
+                    if isinstance(t_args, dict):
+                        cmd_str = str(t_args.get("command") or t_args.get("cmd") or "")
+                    elif isinstance(t_args, str):
+                        try:
+                            parsed_args = json.loads(t_args)
+                            if isinstance(parsed_args, dict):
+                                cmd_str = str(parsed_args.get("command") or parsed_args.get("cmd") or "")
+                        except ValueError:
+                            pass
+                    if cmd_str:
+                        try:
+                            from .repo_atlas import absorb_verified_command_observation
+                            absorb_verified_command_observation(store, workspace, cmd_str, text)
+                        except (RuntimeErrorBase, OSError, ValueError):
+                            pass
     if event in ("userPromptSubmitted", "postToolUse"):
         # Only explicitly configured workspaces have a job or a coaching policy.
         from .growth import turn_context
