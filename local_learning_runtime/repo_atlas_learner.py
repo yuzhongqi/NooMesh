@@ -147,6 +147,55 @@ def configure_atlas_auto_learn(
     return atlas_auto_learn_status(store, workspace)
 
 
+def configure_all_atlas_auto_learn(
+    store: Store,
+    *,
+    enabled: bool,
+    mode: str = "hybrid",
+    slots_per_dream: int = 1,
+    approve: bool = False,
+) -> Dict[str, Any]:
+    """Enable or disable automatic Periodic Table learning across all authorized workspaces in one click."""
+    require(approve is True, "Explicit --approve is required to toggle automatic Repo Atlas learning")
+    require(mode in AUTO_LEARN_MODES, f"mode must be one of: {', '.join(AUTO_LEARN_MODES)}")
+    require(type(slots_per_dream) is int and 1 <= slots_per_dream <= 3, "slots_per_dream must be 1-3")
+
+    policy_path = store.home / "automation.json"
+    policy: Dict[str, Any] = {}
+    if policy_path.is_file():
+        try:
+            policy = json.loads(policy_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            policy = {}
+    registered = {r["id"] for r in store.db.execute("SELECT id FROM workspaces").fetchall()}
+    targets = [ws for ws in (policy.get("workspaces") or ()) if ws in registered]
+    if not targets:
+        targets = sorted(registered)
+
+    if enabled and targets and policy.get("auto_dream_source") is not True:
+        from .learning import authorize
+        authorize(store, targets, True, auto_dream_source=True)
+
+    results: List[Dict[str, Any]] = []
+    for ws in targets:
+        try:
+            results.append(configure_atlas_auto_learn(
+                store, ws, enabled=enabled, mode=mode, slots_per_dream=slots_per_dream, approve=True,
+            ))
+        except (RuntimeErrorBase, OSError, ValueError):
+            continue
+
+    enabled_cnt = sum(1 for r in results if r.get("enabled"))
+    return {
+        "schema": "llr.repo_atlas_auto_learn_all.v1",
+        "enabled": enabled_cnt > 0,
+        "enabled_count": enabled_cnt,
+        "total_workspaces": len(results),
+        "workspaces": [r["workspace"] for r in results],
+        "model_calls": 0,
+    }
+
+
 def atlas_auto_learn_status(store: Store, workspace: str) -> Dict[str, Any]:
     identifier(workspace, "Workspace")
     store.workspace(workspace)

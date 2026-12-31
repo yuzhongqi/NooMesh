@@ -807,7 +807,8 @@ def parser() -> argparse.ArgumentParser:
     atlas_verify.add_argument("--approve", action="store_true")
     atlas_al = atlas_sub.add_parser("auto-learn")
     atlas_al.add_argument("al_action", choices=["enable", "disable", "status"])
-    atlas_al.add_argument("--workspace", required=True)
+    atlas_al.add_argument("--workspace")
+    atlas_al.add_argument("--all", dest="all_workspaces", action="store_true")
     atlas_al.add_argument("--mode", choices=["hybrid", "session_only", "background_only"], default="hybrid")
     atlas_al.add_argument("--slots-per-dream", type=int, default=1)
     atlas_al.add_argument("--approve", action="store_true")
@@ -1307,7 +1308,31 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
                 session=args.session, task=args.task, approve=args.approve,
             )
         if args.atlas_action == "auto-learn":
-            from .repo_atlas_learner import atlas_auto_learn_status, configure_atlas_auto_learn
+            from .repo_atlas_learner import (
+                atlas_auto_learn_status,
+                configure_all_atlas_auto_learn,
+                configure_atlas_auto_learn,
+            )
+            if args.all_workspaces or not args.workspace:
+                require(args.all_workspaces, "Provide --workspace <id> or --all")
+                if args.al_action == "status":
+                    ws_ids = [r["id"] for r in store.db.execute("SELECT id FROM workspaces ORDER BY id").fetchall()]
+                    items = [atlas_auto_learn_status(store, ws) for ws in ws_ids]
+                    return {
+                        "schema": "llr.repo_atlas_auto_learn_all.v1",
+                        "enabled": any(i["enabled"] for i in items),
+                        "enabled_count": sum(1 for i in items if i["enabled"]),
+                        "total_workspaces": len(items),
+                        "items": items,
+                        "model_calls": 0,
+                    }
+                return configure_all_atlas_auto_learn(
+                    store,
+                    enabled=(args.al_action == "enable"),
+                    mode=args.mode,
+                    slots_per_dream=args.slots_per_dream,
+                    approve=args.approve,
+                )
             if args.al_action == "status":
                 return atlas_auto_learn_status(store, args.workspace)
             return configure_atlas_auto_learn(

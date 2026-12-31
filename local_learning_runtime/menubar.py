@@ -530,6 +530,7 @@ def _autonomous_learning_snapshot(store: Store, clock: datetime) -> Tuple[Dict[s
             "pr_collector_enabled": False,
             "pr_collector_provider": "",
             "open_watched_prs": 0,
+            "atlas_auto_learn_enabled": False,
         })
 
     dpo_active_total = 0
@@ -651,6 +652,19 @@ def _autonomous_learning_snapshot(store: Store, clock: datetime) -> Tuple[Dict[s
     atlas_slots_drifted = int(store.db.execute(
         "SELECT count(*) FROM repo_knowledge_slots WHERE maturity='DRIFTED'"
     ).fetchone()[0])
+    registered_ws_ids = {r["id"] for r in store.db.execute("SELECT id FROM workspaces").fetchall()}
+    auto_learn_enabled_count = 0
+    for r in store.db.execute("SELECT key, value FROM state WHERE key LIKE 'atlas_auto_learn:%'"):
+        ws_id = r["key"][len("atlas_auto_learn:"):]
+        if ws_id not in registered_ws_ids:
+            continue
+        try:
+            al_obj = json.loads(r["value"]) if r["value"] else {}
+        except ValueError:
+            al_obj = {}
+        if isinstance(al_obj, dict) and al_obj.get("enabled") is True:
+            ws_bucket(ws_id)["atlas_auto_learn_enabled"] = True
+            auto_learn_enabled_count += 1
     recent_pairs_24h = int(store.db.execute(
         "SELECT count(*) FROM repo_preference_pairs WHERE lifecycle='active' AND created_at>=?",
         (one_day_ago,),
@@ -699,6 +713,9 @@ def _autonomous_learning_snapshot(store: Store, clock: datetime) -> Tuple[Dict[s
         "atlas_slots_total": atlas_slots_total,
         "atlas_slots_filled": atlas_slots_filled,
         "atlas_slots_drifted": atlas_slots_drifted,
+        "auto_learn_enabled": auto_learn_enabled_count > 0,
+        "auto_learn_enabled_count": auto_learn_enabled_count,
+        "auto_learn_total_workspaces": len(registered_ws_ids),
         "recent_pairs_24h": recent_pairs_24h,
         "recent_pairs_preview": recent_pairs_preview,
     }
@@ -1139,6 +1156,7 @@ def menubar_snapshot(store: Store) -> Dict[str, Any]:
             "pr_collector_enabled": bool(auto_ws.get("pr_collector_enabled", False)),
             "pr_collector_provider": str(auto_ws.get("pr_collector_provider", "")),
             "open_watched_prs": int(auto_ws.get("open_watched_prs", 0)),
+            "atlas_auto_learn_enabled": bool(auto_ws.get("atlas_auto_learn_enabled", False)),
         })
     workspaces_out.sort(key=lambda w: (
         0 if w["is_primary"] else 1,

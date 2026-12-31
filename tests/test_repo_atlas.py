@@ -563,7 +563,8 @@ class RepoAtlasPeriodicTableTests(unittest.TestCase):
         pre2 = json.loads(h2["additionalContext"])["pre_coding_brief"]
         self.assertNotIn("atlas_auto_study", pre2)
 
-        # CLI auto-learn disable & forget_workspace cleanup.
+        # CLI auto-learn disable & --all master toggle + menubar snapshot projection.
+        from local_learning_runtime.menubar import menubar_snapshot
         dis = dispatch(
             self.store,
             parser().parse_args([
@@ -573,6 +574,31 @@ class RepoAtlasPeriodicTableTests(unittest.TestCase):
         )
         self.assertFalse(dis["enabled"])
         self.assertFalse(atlas_auto_learn_status(self.store, "sample-mobile/android")["enabled"])
+        self.assertFalse(menubar_snapshot(self.store)["autonomous_learning"]["auto_learn_enabled"])
+
+        en_all = dispatch(
+            self.store,
+            parser().parse_args([
+                "--home", str(self.store.home), "repo-atlas", "auto-learn", "enable", "--all", "--approve",
+            ]),
+        )
+        self.assertTrue(en_all["enabled"])
+        self.assertEqual(en_all["enabled_count"], 1)
+        snap_on = menubar_snapshot(self.store)
+        self.assertTrue(snap_on["autonomous_learning"]["auto_learn_enabled"])
+        self.assertEqual(snap_on["autonomous_learning"]["auto_learn_enabled_count"], 1)
+        ws_item = next(w for w in snap_on["workspaces"] if w["id"] == "sample-mobile/android")
+        self.assertTrue(ws_item["atlas_auto_learn_enabled"])
+
+        dis_all = dispatch(
+            self.store,
+            parser().parse_args([
+                "--home", str(self.store.home), "repo-atlas", "auto-learn", "disable", "--all", "--approve",
+            ]),
+        )
+        self.assertFalse(dis_all["enabled"])
+        self.assertEqual(dis_all["enabled_count"], 0)
+        self.assertFalse(menubar_snapshot(self.store)["autonomous_learning"]["auto_learn_enabled"])
 
 
 if __name__ == "__main__":
