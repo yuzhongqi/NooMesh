@@ -805,6 +805,16 @@ def parser() -> argparse.ArgumentParser:
     atlas_verify.add_argument("--session", default="atlas-verify")
     atlas_verify.add_argument("--task", default="slot-runtime-verify")
     atlas_verify.add_argument("--approve", action="store_true")
+    atlas_al = atlas_sub.add_parser("auto-learn")
+    atlas_al.add_argument("al_action", choices=["enable", "disable", "status"])
+    atlas_al.add_argument("--workspace", required=True)
+    atlas_al.add_argument("--mode", choices=["hybrid", "session_only", "background_only"], default="hybrid")
+    atlas_al.add_argument("--slots-per-dream", type=int, default=1)
+    atlas_al.add_argument("--approve", action="store_true")
+    atlas_learn = atlas_sub.add_parser("learn")
+    atlas_learn.add_argument("--workspace", required=True)
+    atlas_learn.add_argument("--slot")
+    atlas_learn.add_argument("--approve", action="store_true")
     return result
 
 
@@ -1295,6 +1305,22 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
                 store, args.workspace, args.slot,
                 claim_id=args.claim, solution_id=args.solution, runner_name=args.runner,
                 session=args.session, task=args.task, approve=args.approve,
+            )
+        if args.atlas_action == "auto-learn":
+            from .repo_atlas_learner import atlas_auto_learn_status, configure_atlas_auto_learn
+            if args.al_action == "status":
+                return atlas_auto_learn_status(store, args.workspace)
+            return configure_atlas_auto_learn(
+                store, args.workspace,
+                enabled=(args.al_action == "enable"),
+                mode=args.mode,
+                slots_per_dream=args.slots_per_dream,
+                approve=args.approve,
+            )
+        if args.atlas_action == "learn":
+            from .repo_atlas_learner import auto_study_next_slot
+            return auto_study_next_slot(
+                store, args.workspace, slot_id=args.slot, approve=args.approve,
             )
         spec = read_json(args.file)
         return record_slot_exploration(

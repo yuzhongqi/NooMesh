@@ -74,6 +74,11 @@ _CRITICIZED_NEG_RE = re.compile(
     re.I,
 )
 _IDENT_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]{2,48}|[a-z][a-z0-9_]{2,32}(?:\.[A-Za-z_][A-Za-z0-9_]{1,32})+)\b")
+_GENERIC_PATH_TOKENS = frozenset({
+    "src", "main", "test", "tests", "java", "kotlin", "kt", "swift", "py", "ts", "tsx", "js", "jsx",
+    "com", "org", "io", "app", "android", "ios", "sources", "internal", "common", "shared", "impl",
+    "api", "model", "models", "util", "utils", "demo", "sample", "lib", "pkg", "packages", "features",
+})
 _COMMON_NON_LEGACY_TOKENS = frozenset({
     "String", "Boolean", "Int", "Long", "Float", "Double", "Unit", "Any", "Void", "List", "Map", "Set",
     "Array", "Result", "Error", "Exception", "Throwable", "Optional", "Task", "Future", "Promise",
@@ -1123,6 +1128,17 @@ def show_repo_atlas(store: Store, workspace: str) -> Dict[str, Any]:
         "FROM repo_knowledge_slots WHERE workspace=? ORDER BY slot_id",
         (workspace,),
     ).fetchall()
+    from .repo_atlas_learner import _detect_background_backend, _load_config
+    al_cfg = _load_config(store, workspace)
+    al_backend, _ = _detect_background_backend(store, workspace)
+    auto_learn_meta = {
+        "enabled": al_cfg["enabled"],
+        "mode": al_cfg["mode"],
+        "slots_per_dream": al_cfg["slots_per_dream"],
+        "backend": al_backend,
+        "last_run_at": al_cfg["last_run_at"],
+    }
+
     if not rows:
         return {
             "schema": REPO_ATLAS_SCHEMA,
@@ -1134,6 +1150,7 @@ def show_repo_atlas(store: Store, workspace: str) -> Dict[str, Any]:
             "completeness_pct": 0.0,
             "slots": [],
             "next_priority_slots": [],
+            "auto_learn": auto_learn_meta,
             "model_calls": 0,
         }
 
@@ -1202,6 +1219,7 @@ def show_repo_atlas(store: Store, workspace: str) -> Dict[str, Any]:
         "completeness_pct": completeness_pct,
         "slots": slots,
         "next_priority_slots": next_priority,
+        "auto_learn": auto_learn_meta,
         "model_calls": 0,
     }
 
@@ -1288,9 +1306,9 @@ def build_design_blueprint(
             " ".join(str(s.get("symbol") or "") + " " + str(s.get("path") or "") for s in (body.get("candidate_seams") or ())),
             str(((body.get("explored") or {}).get("repo_delta")) or ""),
         ])
-        extra_tokens = _tokenize_text(extra_text)
-        overlap = q_tokens & extra_tokens
-        sc += min(len(overlap) * 1.2, 6.0)
+        extra_tokens = _tokenize_text(extra_text) - _GENERIC_PATH_TOKENS
+        overlap = (q_tokens - _GENERIC_PATH_TOKENS) & extra_tokens
+        sc += min(len(overlap) * 0.8, 3.2)
         if sid == "module_boundaries" and target_files:
             sc = max(sc, 1.5)
         scored.append((sc, rec, body))

@@ -69,7 +69,8 @@ def _revision(store):
         stamps.extend(provider.revision_stamps(store))
     settings = [list(row) for row in store.db.execute(
         "SELECT key,value FROM state WHERE key GLOB 'teaching*:*' OR key GLOB 'episodes:*' "
-        "OR key GLOB 'host_dream:*' OR key GLOB 'tutor:*' OR key GLOB 'local_capture:*' ORDER BY key")]
+        "OR key GLOB 'host_dream:*' OR key GLOB 'tutor:*' OR key GLOB 'local_capture:*' "
+        "OR key GLOB 'atlas_auto_learn:*' ORDER BY key")]
     return digest(canonical([stamps, settings]).encode())[:24]
 
 

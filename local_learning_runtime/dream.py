@@ -596,9 +596,11 @@ def run_idle_dreams(store: Store) -> List[Dict[str, Any]]:
             # A dry run or an ordinary source refresh never initiates inference.
             from .teaching import idle_teaching
             from .growth import idle_host
+            from .repo_atlas_learner import idle_atlas_learn
             host_job = idle_host(store, workspace)
             teaching = (idle_teaching(store, workspace) if host_job == "DISABLED"
                         else {"status": "HOST_SELECTED", "attempts": 0})
+            atlas_learn = idle_atlas_learn(store, workspace)
             ts = now()
             receipt_body = {
                 "state_home": str(store.home),
@@ -611,9 +613,13 @@ def run_idle_dreams(store: Store) -> List[Dict[str, Any]]:
                 "broken_anchors": len(report["broken_anchors"]),
                 "collector_runs": len(report.get("collector_runs", [])),
                 "teaching": teaching,
+                "atlas_learn": atlas_learn,
                 "host_job": host_job,
-                "model_calls": (1 if teaching["status"] == "GENERATED" else
-                                None if teaching["attempts"] else 0),
+                "model_calls": ((1 if teaching["status"] == "GENERATED" else
+                                 None if teaching["attempts"] else 0)
+                                if not atlas_learn.get("attempts")
+                                else (int(atlas_learn.get("attempts", 0))
+                                      + (1 if teaching["status"] == "GENERATED" else 0))),
             }
             receipt_id = digest(canonical(["host-idle", workspace, ts, receipt_body]).encode())
             with store.transaction():

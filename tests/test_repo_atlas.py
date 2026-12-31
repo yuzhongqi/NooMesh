@@ -475,6 +475,105 @@ class RepoAtlasPeriodicTableTests(unittest.TestCase):
         sync_repo_atlas(self.store, "sample-mobile/android", slot_ids=["networking_realtime"])
         self.assertEqual(show_repo_slot(self.store, "sample-mobile/android", "networking_realtime")["maturity"], "DRIFTED")
 
+    def test_automatic_slot_learning_config_background_verification_and_session_directive(self):
+        from local_learning_runtime.clients import hook
+        from local_learning_runtime.repo_atlas_learner import (
+            atlas_auto_learn_status,
+            auto_study_next_slot,
+            configure_atlas_auto_learn,
+            idle_atlas_learn,
+        )
+
+        # 1) Enabling auto-learn requires explicit approval and initializes atlas cleanly.
+        with self.assertRaisesRegex(RuntimeErrorBase, "approve"):
+            configure_atlas_auto_learn(self.store, "sample-mobile/android", enabled=True, approve=False)
+
+        cfg = configure_atlas_auto_learn(
+            self.store, "sample-mobile/android", enabled=True, mode="hybrid", slots_per_dream=1, approve=True,
+        )
+        self.assertTrue(cfg["enabled"])
+        self.assertEqual(cfg["backend"], "active_session_only")
+        self.assertEqual(cfg["total_slots"], 12)
+        self.assertTrue(show_repo_atlas(self.store, "sample-mobile/android")["auto_learn"]["enabled"])
+
+        # 2) Without Ollama or background host_dream, manual learn cleanly defers to active sessions (0 model calls).
+        deferred = auto_study_next_slot(self.store, "sample-mobile/android", slot_id="feature_flags", approve=True)
+        self.assertEqual(deferred["status"], "DEFERRED_TO_ACTIVE_SESSION")
+        self.assertEqual(deferred["model_calls"], 0)
+        self.assertTrue(deferred["candidate_files"])
+        self.assertEqual(idle_atlas_learn(self.store, "sample-mobile/android")["status"], "ACTIVE_SESSION_MODE")
+
+        # 3) With a model runner, hallucinated anchors are stripped/verified against real disk files before saving!
+        def fake_model_runner(packet):
+            return json.dumps({
+                "repo_delta": "Feature flags must go through FeatureGateRegistry instead of direct preferences.",
+                "why_special": "Centralizes rollout sync and guarantees deterministic flag-off rollback.",
+                "authoritative_seams": [
+                    {"symbol": "FeatureGateRegistry", "path": "core/src/main/kotlin/com/demo/core/FeatureGateRegistry.kt", "role": "Central flag lookup"},
+                    {"symbol": "HallucinatedApi", "path": "does/not/exist.kt", "role": "Fake path"},
+                ],
+                "canonical_exemplars": ["ui/src/main/kotlin/com/demo/ui/BannerHost.kt", "fake/exemplar.kt"],
+                "legacy_do_not_copy": [{"symbol": "OldPrefsFlags", "reason": "Bypasses rollout"}],
+                "anchors": [
+                    {"path": "hallucinated/File.kt", "symbols": ["class Fake"]},
+                    {
+                        "path": "core/src/main/kotlin/com/demo/core/FeatureGateRegistry.kt",
+                        "symbols": ["class FeatureGateRegistry", "class NonExistentSymbol"],
+                    },
+                ],
+            })
+
+        learned = auto_study_next_slot(
+            self.store, "sample-mobile/android", slot_id="feature_flags", approve=True, runner=fake_model_runner,
+        )
+        self.assertEqual(learned["status"], "LEARNED")
+        self.assertEqual(learned["maturity"], "EXPLORED")
+        self.assertEqual(learned["anchors_verified"], 1)
+        slot_after = show_repo_slot(self.store, "sample-mobile/android", "feature_flags")
+        # Hallucinated path & hallucinated symbol were both mechanically rejected!
+        self.assertEqual(len(slot_after["anchors"]), 1)
+        self.assertEqual(slot_after["anchors"][0]["symbols"], ["class FeatureGateRegistry"])
+        self.assertEqual(slot_after["detail"]["explored"]["canonical_exemplars"],
+                         ["ui/src/main/kotlin/com/demo/ui/BannerHost.kt"])
+
+        # 4) Active-session hook emits at most ONE atlas_auto_study directive per session epoch!
+        net_path = self.repo / "net/src/main/kotlin/com/demo/net/TransportClient.kt"
+        h1 = hook(self.store, "copilot", "postToolUse", {
+            "sessionId": "auto-learn-sess",
+            "cwd": str(self.repo),
+            "timestamp": 10,
+            "toolName": "view",
+            "toolArgs": {"path": str(net_path)},
+            "toolResult": {"resultType": "success", "textResultForLlm": "TransportClient"},
+        })
+        pre1 = json.loads(h1["additionalContext"])["pre_coding_brief"]
+        self.assertIn("atlas_auto_study", pre1)
+        self.assertEqual(pre1["atlas_auto_study"]["slot_id"], "networking_realtime")
+
+        # Touching a second module in the same session epoch must NOT emit a second auto-study directive (zero spam!).
+        ui_path = self.repo / "ui/src/main/kotlin/com/demo/ui/BannerHost.kt"
+        h2 = hook(self.store, "copilot", "postToolUse", {
+            "sessionId": "auto-learn-sess",
+            "cwd": str(self.repo),
+            "timestamp": 11,
+            "toolName": "view",
+            "toolArgs": {"path": str(ui_path)},
+            "toolResult": {"resultType": "success", "textResultForLlm": "BannerHost"},
+        })
+        pre2 = json.loads(h2["additionalContext"])["pre_coding_brief"]
+        self.assertNotIn("atlas_auto_study", pre2)
+
+        # CLI auto-learn disable & forget_workspace cleanup.
+        dis = dispatch(
+            self.store,
+            parser().parse_args([
+                "--home", str(self.store.home), "repo-atlas", "auto-learn", "disable",
+                "--workspace", "sample-mobile/android", "--approve",
+            ]),
+        )
+        self.assertFalse(dis["enabled"])
+        self.assertFalse(atlas_auto_learn_status(self.store, "sample-mobile/android")["enabled"])
+
 
 if __name__ == "__main__":
     unittest.main()
