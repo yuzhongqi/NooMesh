@@ -1066,6 +1066,69 @@ def build_pre_coding_brief(
             )
         return out_dirs[:8]
 
+    # Fuse semantic exploration findings (`repo_findings`), runtime claims (`claims`), and Periodic Table slots (`repo_knowledge_slots`).
+    matched_findings: List[Dict[str, Any]] = []
+    for frow in store.db.execute(
+        "SELECT id, kind, subject, body FROM repo_findings WHERE workspace=? ORDER BY created_at DESC LIMIT 32",
+        (workspace,),
+    ).fetchall():
+        try:
+            fb = json.loads(frow["body"]) if frow["body"] else {}
+        except ValueError:
+            fb = {}
+        ftext = f"{frow['subject'] or ''} {fb.get('summary') or fb.get('inference') or fb.get('repo_summary') or ''}"
+        fterms = set(terms(ftext))
+        if not q_terms or (q_terms & fterms):
+            overlap = len(q_terms & fterms)
+            matched_findings.append((overlap, {
+                "id": frow["id"],
+                "kind": frow["kind"],
+                "subject": (frow["subject"] or "")[:120],
+                "summary": _clean_text(str(fb.get("summary") or fb.get("inference") or fb.get("repo_summary") or ""), 200),
+            }))
+    matched_findings.sort(key=lambda it: (-it[0], it[1]["id"]))
+    semantic_findings = [item for _, item in matched_findings[:2]]
+
+    matched_claims: List[Dict[str, Any]] = []
+    for crow in store.db.execute(
+        "SELECT id, body FROM claims WHERE json_extract(body, '$.spec.workspace')=? "
+        "AND json_extract(body, '$.lifecycle')='active' ORDER BY version DESC LIMIT 32",
+        (workspace,),
+    ).fetchall():
+        try:
+            cb = json.loads(crow["body"]) if crow["body"] else {}
+        except ValueError:
+            cb = {}
+        spec = cb.get("spec") or {}
+        prov = spec.get("provenance") or {}
+        ctext = f"{prov.get('title', '')} {spec.get('statement', '')} {spec.get('task_type', '')}"
+        cterms = set(terms(ctext))
+        overlap = len(q_terms & cterms)
+        if overlap >= 1:
+            matched_claims.append((overlap, {
+                "id": crow["id"],
+                "title": _clean_text(str(prov.get("title") or crow["id"]), 100),
+                "statement": _clean_text(str(spec.get("statement") or ""), 180),
+            }))
+    matched_claims.sort(key=lambda it: (-it[0], it[1]["id"]))
+    runtime_claims_out = [item for _, item in matched_claims[:2]]
+
+    atlas_slots_out: List[Dict[str, Any]] = []
+    if store.db.execute(
+        "SELECT 1 FROM repo_knowledge_slots WHERE workspace=? LIMIT 1", (workspace,),
+    ).fetchone() is not None:
+        from .repo_atlas import build_design_blueprint
+        bp = build_design_blueprint(store, workspace, goal=goal, target_files=target_files, max_slots=3)
+        for s in bp.get("matched_slots") or ():
+            if s.get("repo_delta") or s.get("legacy_do_not_copy") or s.get("authoritative_seams"):
+                atlas_slots_out.append({
+                    "slot_id": s["slot_id"],
+                    "title": s["title"],
+                    "maturity": s["maturity"],
+                    "repo_delta": s.get("repo_delta", "")[:240],
+                    "legacy_do_not_copy": s.get("legacy_do_not_copy", [])[:3],
+                })
+
     brief = {
         "schema": PRE_CODING_BRIEF_SCHEMA,
         "workspace": workspace,
@@ -1077,6 +1140,9 @@ def build_pre_coding_brief(
         "module_priors": selected_priors,
         "in_context_dpo_pairs": dpo_pairs,
         "verified_memos": matched_memos,
+        "semantic_findings": semantic_findings,
+        "runtime_claims": runtime_claims_out,
+        "atlas_slots": atlas_slots_out,
         "design_directives": _build_directives(selected_priors, dpo_pairs),
         "model_calls": 0,
     }
@@ -1130,6 +1196,12 @@ def build_pre_coding_brief(
             pair["author_reply"] = ""
 
     # Step 4: Final hard-cap fallback (only after secondary module & redundant bloat are gone).
+    while _size_bytes() > MAX_PACKET_BYTES and brief.get("semantic_findings"):
+        brief["semantic_findings"].pop()
+    while _size_bytes() > MAX_PACKET_BYTES and brief.get("runtime_claims"):
+        brief["runtime_claims"].pop()
+    while _size_bytes() > MAX_PACKET_BYTES and brief.get("atlas_slots"):
+        brief["atlas_slots"].pop()
     while _size_bytes() > MAX_PACKET_BYTES and len(brief["in_context_dpo_pairs"]) > 1:
         brief["in_context_dpo_pairs"].pop()
     while _size_bytes() > MAX_PACKET_BYTES and brief["verified_memos"]:
@@ -1318,6 +1390,9 @@ def repo_learning_digest(
             "updated_at": row["updated_at"] or "",
         })
 
+    from .repo_atlas import show_repo_atlas
+    atlas_overview = show_repo_atlas(store, workspace)
+
     return {
         "schema": "llr.repo_learning_digest.v1",
         "workspace": workspace,
@@ -1340,6 +1415,7 @@ def repo_learning_digest(
             "pending_gates_count": pending_gates_count,
             "active_rulepacks_count": active_rulepacks_count,
         },
+        "atlas": atlas_overview,
         "recent_pairs": recent_pairs,
         "recent_priors": recent_priors,
         "model_calls": 0,

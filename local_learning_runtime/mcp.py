@@ -136,6 +136,37 @@ TOOLS = [
          "max_pairs": {"type": "integer", "minimum": 1, "maximum": 12},
          "max_modules": {"type": "integer", "minimum": 1, "maximum": 4}},
          "required": ["workspace"], "additionalProperties": False}},
+    {"name": "local_repo_atlas",
+     "description": "Inspect or sync the workspace's Repository Knowledge Periodic Table ('Repo Atlas') or "
+                    "generate a Pre-Design Blueprint mapping a task goal onto relevant engineering slots "
+                    "(with Repo Deltas, authoritative seams, legacy warnings, PR contrasts, and missing JIT slots).",
+     "inputSchema": {"type": "object", "properties": {
+         "workspace": _TEXT,
+         "action": {"type": "string", "enum": ["show", "sync", "slot", "blueprint"]},
+         "slot_id": {"type": "string", "minLength": 1, "maxLength": 64},
+         "goal": {"type": "string", "maxLength": 2000},
+         "target_files": {"type": "array", "items": {"type": "string", "maxLength": 400}, "maxItems": 40},
+         "max_slots": {"type": "integer", "minimum": 1, "maximum": 10}},
+         "required": ["workspace"], "additionalProperties": False}},
+    {"name": "local_repo_slot_save",
+     "description": "Save source-anchored Repo Delta exploration findings into a Periodic Table slot "
+                    "(standard archetype slot or custom:<slug>) so future PRs automatically inherit how "
+                    "this repository differs from generic conventions and which legacy patterns to avoid.",
+     "inputSchema": {"type": "object", "properties": {
+         "workspace": _TEXT,
+         "slot_id": {"type": "string", "minLength": 1, "maxLength": 64},
+         "repo_delta": {"type": "string", "minLength": 12, "maxLength": 1500},
+         "why_special": {"type": "string", "maxLength": 800},
+         "authoritative_seams": {"type": "array", "items": {"type": "object"}, "maxItems": 8},
+         "canonical_exemplars": {"type": "array", "items": {"type": "string", "maxLength": 240}, "maxItems": 8},
+         "legacy_do_not_copy": {"type": "array", "items": {"type": "object"}, "maxItems": 8},
+         "anchors": {"type": "array", "items": {"type": "object"}, "minItems": 1, "maxItems": 12},
+         "build_test_commands": {"type": "array", "items": {"type": "string", "maxLength": 200}, "maxItems": 6},
+         "title": {"type": "string", "maxLength": 100},
+         "question": {"type": "string", "maxLength": 240},
+         "keywords": {"type": "array", "items": {"type": "string", "maxLength": 40}, "maxItems": 16},
+         "custom": {"type": "boolean"}},
+         "required": ["workspace", "slot_id", "repo_delta", "anchors"], "additionalProperties": False}},
     {"name": "local_repo_graph",
      "description": "Find current lessons explicitly shared in this workspace for PR planning or review. "
                     "Use goal for related callers, dependencies, precedents and tests, subject for one symbol, "
@@ -442,6 +473,48 @@ def respond(store: Store, message: Dict[str, Any]) -> Dict[str, Any]:
                 target_files=args.get("target_files") or (),
                 max_pairs=args.get("max_pairs", 4),
                 max_modules=args.get("max_modules", 2),
+            )
+        elif params["name"] == "local_repo_atlas":
+            from .repo_atlas import build_design_blueprint, show_repo_atlas, show_repo_slot, sync_repo_atlas
+            object_fields(args, {"workspace"}, {"action", "slot_id", "goal", "target_files", "max_slots"})
+            action = args.get("action") or ("blueprint" if args.get("goal") or args.get("target_files") else ("slot" if args.get("slot_id") else "show"))
+            if action == "sync":
+                result = sync_repo_atlas(store, args["workspace"])
+            elif action == "slot":
+                require(bool(args.get("slot_id")), "slot_id is required when action='slot'")
+                result = show_repo_slot(store, args["workspace"], args["slot_id"])
+            elif action == "blueprint":
+                result = build_design_blueprint(
+                    store, args["workspace"],
+                    goal=args.get("goal", ""),
+                    target_files=args.get("target_files") or (),
+                    max_slots=args.get("max_slots", 5),
+                )
+            else:
+                result = show_repo_atlas(store, args["workspace"])
+        elif params["name"] == "local_repo_slot_save":
+            from .repo_atlas import record_slot_exploration
+            object_fields(
+                args,
+                {"workspace", "slot_id", "repo_delta", "anchors"},
+                {"why_special", "authoritative_seams", "canonical_exemplars", "legacy_do_not_copy",
+                 "build_test_commands", "title", "question", "keywords", "custom"},
+            )
+            result = record_slot_exploration(
+                store,
+                args["workspace"],
+                args["slot_id"],
+                repo_delta=args["repo_delta"],
+                why_special=args.get("why_special", ""),
+                authoritative_seams=args.get("authoritative_seams") or (),
+                canonical_exemplars=args.get("canonical_exemplars") or (),
+                legacy_do_not_copy=args.get("legacy_do_not_copy") or (),
+                anchors=args["anchors"],
+                build_test_commands=args.get("build_test_commands") or (),
+                title=args.get("title"),
+                question=args.get("question"),
+                keywords=args.get("keywords") or (),
+                custom=bool(args.get("custom", False)),
             )
         elif params["name"] == "local_repo_graph":
             object_fields(args, {"workspace"}, {"goal", "subject", "limit", "scope", "module"})

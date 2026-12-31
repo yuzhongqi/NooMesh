@@ -1,0 +1,309 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from local_learning_runtime.cli import dispatch, parser
+from local_learning_runtime.core import RuntimeErrorBase, Store, file_digest
+from local_learning_runtime.dream import dream_pass
+from local_learning_runtime.learning import authorize, forget_workspace
+from local_learning_runtime.mcp import respond
+from local_learning_runtime.repo_atlas import (
+    build_design_blueprint,
+    detect_repo_archetype,
+    record_slot_exploration,
+    show_repo_atlas,
+    show_repo_slot,
+    sync_repo_atlas,
+)
+from local_learning_runtime.repo_full_graph import sync_repo
+from local_learning_runtime.repo_post_training import (
+    build_pre_coding_brief,
+    extract_dpo_pair_from_hunks,
+    ingest_preference_pairs,
+)
+
+
+class RepoAtlasPeriodicTableTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / "sample-mobile"
+        self.repo.mkdir()
+        (self.repo / "gradlew").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        (self.repo / "settings.gradle.kts").write_text(
+            'include(":core", ":ui", ":net")\n', encoding="utf-8",
+        )
+        self._write(
+            "net/src/main/kotlin/com/demo/net/TransportClient.kt",
+            "package com.demo.net\n"
+            "interface TransportClient { fun send(url: String): String }\n"
+            "class UnifiedTransportClient : TransportClient {\n"
+            "    override fun send(url: String): String = url\n"
+            "}\n"
+            "class LegacyHttpClient {\n"
+            "    fun sendRaw(url: String): String = url\n"
+            "}\n",
+        )
+        self._write(
+            "core/src/main/kotlin/com/demo/core/FeatureGateRegistry.kt",
+            "package com.demo.core\n"
+            "class FeatureGateRegistry {\n"
+            "    fun isBannerEnabled(): Boolean = false\n"
+            "}\n",
+        )
+        self._write(
+            "ui/src/main/kotlin/com/demo/ui/BannerHost.kt",
+            "package com.demo.ui\n"
+            "import com.demo.core.FeatureGateRegistry\n"
+            "import com.demo.net.UnifiedTransportClient\n"
+            "class BannerHost(private val gates: FeatureGateRegistry, private val net: UnifiedTransportClient) {\n"
+            "    fun render(): String = if (gates.isBannerEnabled()) net.send(\"/banner\") else \"\"\n"
+            "}\n",
+        )
+        self._write(
+            "AGENTS.md",
+            "# Networking Guidelines\n"
+            "Always route HTTP requests through UnifiedTransportClient instead of LegacyHttpClient.\n"
+            "# Feature Flags\n"
+            "Read feature flags from FeatureGateRegistry.\n",
+        )
+
+        self.store = Store(self.root / "state")
+        self.store.register("sample-mobile/android", self.repo, "android")
+        authorize(self.store, ["sample-mobile/android"], True)
+        sync_repo(self.store, "sample-mobile/android")
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _write(self, rel: str, content: str) -> Path:
+        p = self.repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        return p
+
+    def test_archetype_detection_across_mobile_web_backend_and_runtime_repos(self):
+        self.assertEqual(detect_repo_archetype(self.store, "sample-mobile/android"), "mobile_app_sdk")
+
+        web_dir = self.root / "web-app"
+        web_dir.mkdir()
+        (web_dir / "package.json").write_text('{"dependencies":{"react":"19.0.0"}}', encoding="utf-8")
+        self.store.register("demo-web/generic", web_dir, "generic")
+        self.assertEqual(detect_repo_archetype(self.store, "demo-web/generic"), "web_frontend")
+
+        be_dir = self.root / "go-svc"
+        (be_dir / "cmd").mkdir(parents=True)
+        (be_dir / "go.mod").write_text("module example.com/svc\n", encoding="utf-8")
+        self.store.register("demo-be/generic", be_dir, "generic")
+        self.assertEqual(detect_repo_archetype(self.store, "demo-be/generic"), "backend_service")
+
+        rt_dir = self.root / "py-cli"
+        rt_dir.mkdir()
+        (rt_dir / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+        self.store.register("demo-rt/generic", rt_dir, "generic")
+        self.assertEqual(detect_repo_archetype(self.store, "demo-rt/generic"), "runtime_cli_library")
+
+    def test_sync_falsifies_criticized_legacy_api_preserves_exploration_and_detects_drift(self):
+        # Ingest 2 distinct PRs criticizing LegacyHttpClient in networking layer.
+        pairs = [
+            extract_dpo_pair_from_hunks(
+                f"gh-pr-{i}",
+                "net/src/main/kotlin/com/demo/net/TransportClient.kt",
+                f"Do not use LegacyHttpClient for network transport (PR {i}); use UnifiedTransportClient instead.",
+                line=6,
+                rejected_snippet=f"val resp = LegacyHttpClient().sendRaw(url{i})",
+                chosen_snippet=f"val resp = UnifiedTransportClient().send(url{i})",
+                completed_at=f"2026-12-2{i}T00:00:00Z",
+            )
+            for i in (1, 2)
+        ]
+        ingest_preference_pairs(
+            self.store,
+            "sample-mobile/android",
+            {"schema": "llr.preference_pair_batch.v1", "pairs": pairs},
+            approve=True,
+        )
+
+        atlas = sync_repo_atlas(self.store, "sample-mobile/android")
+        self.assertEqual(atlas["archetype"], "mobile_app_sdk")
+        self.assertEqual(atlas["total_slots"], 12)
+        self.assertGreater(atlas["completeness_pct"], 0.0)
+
+        net_slot = show_repo_slot(self.store, "sample-mobile/android", "networking_realtime")
+        # Before explicit Repo Delta exploration, slot stays honestly STATIC_MAPPED (with PR clues & falsified legacy)!
+        self.assertEqual(net_slot["maturity"], "STATIC_MAPPED")
+        self.assertEqual(net_slot["confidence"], 0.45)
+        legacy_syms = [w["symbol"] for w in net_slot["detail"]["legacy_do_not_copy"]]
+        self.assertIn("LegacyHttpClient", legacy_syms)
+        seam_syms = [s["symbol"] for s in net_slot["detail"]["candidate_seams"]]
+        self.assertNotIn("LegacyHttpClient", seam_syms)
+
+        # Once Repo Delta is explored & anchored, existing PR contrasts elevate networking_realtime -> PR_CORROBORATED!
+        net_path = self.repo / "net/src/main/kotlin/com/demo/net/TransportClient.kt"
+        net_explored = record_slot_exploration(
+            self.store,
+            "sample-mobile/android",
+            "networking_realtime",
+            repo_delta="All HTTP calls must use UnifiedTransportClient instead of LegacyHttpClient.",
+            anchors=[{"path": "net/src/main/kotlin/com/demo/net/TransportClient.kt", "sha256": file_digest(net_path), "symbols": ["class UnifiedTransportClient"]}],
+        )
+        self.assertEqual(net_explored["maturity"], "PR_CORROBORATED")
+
+        build_slot = show_repo_slot(self.store, "sample-mobile/android", "build_test_verify")
+        self.assertTrue(any("gradlew" in h["command"] for h in build_slot["detail"]["build_test_hints"]))
+
+        # Save anchored Repo Delta exploration into feature_flags + one custom slot.
+        fg_path = self.repo / "core/src/main/kotlin/com/demo/core/FeatureGateRegistry.kt"
+        saved = record_slot_exploration(
+            self.store,
+            "sample-mobile/android",
+            "feature_flags",
+            repo_delta="All feature flags must be read through FeatureGateRegistry instead of raw SharedPreferences.",
+            why_special="Ensures atomic rollout sync and deterministic flag-off rollback.",
+            authoritative_seams=[{"symbol": "FeatureGateRegistry", "path": "core/src/main/kotlin/com/demo/core/FeatureGateRegistry.kt", "role": "Single flag entrypoint"}],
+            canonical_exemplars=["ui/src/main/kotlin/com/demo/ui/BannerHost.kt"],
+            legacy_do_not_copy=[{"symbol": "LegacyPrefsFlags", "reason": "Bypasses rollout exposure tracking"}],
+            anchors=[{
+                "path": "core/src/main/kotlin/com/demo/core/FeatureGateRegistry.kt",
+                "sha256": file_digest(fg_path),
+                "symbols": ["class FeatureGateRegistry"],
+            }],
+        )
+        self.assertEqual(saved["maturity"], "EXPLORED")
+        self.assertTrue(saved["detail"]["has_explored_delta"])
+
+        # Re-syncing must preserve explored delta and add custom slot support.
+        custom_saved = record_slot_exploration(
+            self.store,
+            "sample-mobile/android",
+            "custom:host-sdk-contract",
+            title="宿主与共享 SDK 契约",
+            repo_delta="Host wrapper only adapts auth/icons; reusable UI lives inside shared core/ui modules.",
+            anchors=[{
+                "path": "ui/src/main/kotlin/com/demo/ui/BannerHost.kt",
+                "sha256": file_digest(self.repo / "ui/src/main/kotlin/com/demo/ui/BannerHost.kt"),
+                "symbols": ["class BannerHost"],
+            }],
+            custom=True,
+        )
+        self.assertEqual(custom_saved["slot_id"], "custom:host-sdk-contract")
+        atlas2 = sync_repo_atlas(self.store, "sample-mobile/android")
+        self.assertEqual(atlas2["total_slots"], 13)
+        fg_after_resync = show_repo_slot(self.store, "sample-mobile/android", "feature_flags")
+        self.assertEqual(fg_after_resync["maturity"], "EXPLORED")
+        self.assertIn("FeatureGateRegistry", fg_after_resync["detail"]["explored"]["repo_delta"])
+
+        # Removing the anchored symbol triggers DRIFTED on the next sync!
+        fg_path.write_text("package com.demo.core\nclass RenamedFlags {}\n", encoding="utf-8")
+        sync_repo_atlas(self.store, "sample-mobile/android", slot_ids=["feature_flags"])
+        drifted = show_repo_slot(self.store, "sample-mobile/android", "feature_flags")
+        self.assertEqual(drifted["maturity"], "DRIFTED")
+        self.assertTrue(drifted["detail"]["drift_reasons"])
+
+        # Fail closed when saving an invalid/missing anchor.
+        with self.assertRaises(RuntimeErrorBase):
+            record_slot_exploration(
+                self.store,
+                "sample-mobile/android",
+                "di_wiring",
+                repo_delta="Use central DI module for all singletons.",
+                anchors=[{"path": "does/not/exist.kt"}],
+            )
+
+    def test_blueprint_pre_coding_fusion_cli_mcp_dream_and_forget(self):
+        # Insert a semantic repo_finding + active runtime claim to verify fusion into build_pre_coding_brief.
+        with self.store.transaction():
+            self.store.db.execute(
+                "INSERT INTO repo_findings (id, workspace, kind, subject, body, created_at) VALUES (?,?,?,?,?,?)",
+                ("f-net-flow", "sample-mobile/android", "lesson", "BannerHost network flow",
+                 json.dumps({"summary": "BannerHost delegates HTTP requests to UnifiedTransportClient under FeatureGateRegistry"}),
+                 "2026-12-30T00:00:00+00:00"),
+            )
+            self.store.db.execute(
+                "INSERT INTO claims (id, version, body, updated_at) VALUES (?,?,?,?)",
+                ("c-runtime-net", 1, json.dumps({
+                    "version": 1, "lifecycle": "active",
+                    "spec": {
+                        "id": "c-runtime-net",
+                        "workspace": "sample-mobile/android",
+                        "task_type": "networking",
+                        "statement": "UnifiedTransportClient verified on local emulator for banner endpoint",
+                        "provenance": {"kind": "runtime_observation", "title": "Emulator banner network check"},
+                    },
+                }), "2026-12-30T00:00:00+00:00"),
+            )
+
+        # Explore networking_realtime so high-confidence runtime claim elevates it -> RUNTIME_VERIFIED!
+        net_path = self.repo / "net/src/main/kotlin/com/demo/net/TransportClient.kt"
+        record_slot_exploration(
+            self.store,
+            "sample-mobile/android",
+            "networking_realtime",
+            repo_delta="Route all HTTP/realtime requests through UnifiedTransportClient with unified auth headers.",
+            anchors=[{"path": "net/src/main/kotlin/com/demo/net/TransportClient.kt", "sha256": file_digest(net_path), "symbols": ["class UnifiedTransportClient"]}],
+        )
+        net_slot = show_repo_slot(self.store, "sample-mobile/android", "networking_realtime")
+        self.assertEqual(net_slot["maturity"], "RUNTIME_VERIFIED")
+
+        # Blueprint maps task goal -> relevant slots + missing JIT exploration slots + verification commands.
+        bp = build_design_blueprint(
+            self.store,
+            "sample-mobile/android",
+            goal="Add a new banner with feature flag and unified network client",
+            target_files=["ui/src/main/kotlin/com/demo/ui/BannerHost.kt"],
+            max_slots=4,
+        )
+        matched_ids = [s["slot_id"] for s in bp["matched_slots"]]
+        self.assertTrue(any(sid in matched_ids for sid in ("networking_realtime", "feature_flags", "ui_design_system")))
+        self.assertTrue(bp["missing_slots"])
+        self.assertTrue(bp["verification_commands"])
+
+        # build_pre_coding_brief now fuses semantic_findings, runtime_claims, and atlas_slots!
+        brief = build_pre_coding_brief(
+            self.store,
+            "sample-mobile/android",
+            goal="BannerHost network transport check",
+            target_files=["ui/src/main/kotlin/com/demo/ui/BannerHost.kt"],
+        )
+        self.assertTrue(brief["semantic_findings"])
+        self.assertTrue(brief["runtime_claims"])
+        self.assertTrue(brief["atlas_slots"])
+
+        # CLI & MCP roundtrip + dream-pass integration.
+        cli_show = dispatch(
+            self.store,
+            parser().parse_args(["--home", str(self.store.home), "repo-atlas", "show", "--workspace", "sample-mobile/android"]),
+        )
+        self.assertEqual(cli_show["total_slots"], 12)
+
+        mcp_bp = respond(self.store, {
+            "method": "tools/call",
+            "params": {
+                "name": "local_repo_atlas",
+                "arguments": {
+                    "workspace": "sample-mobile/android",
+                    "action": "blueprint",
+                    "goal": "feature flag banner",
+                },
+            },
+        })
+        self.assertFalse(mcp_bp.get("isError", False))
+        mcp_bp_data = json.loads(mcp_bp["content"][0]["text"])
+        self.assertEqual(mcp_bp_data["schema"], "llr.design_blueprint.v1")
+
+        dream_res = dream_pass(self.store, "sample-mobile/android", apply=True, approve=True)
+        self.assertEqual(dream_res["repo_atlas"]["status"], "SYNCED")
+        self.assertEqual(dream_res["repo_atlas"]["total_slots"], 12)
+
+        # forget_workspace cleans up repo_knowledge_slots.
+        forget_workspace(self.store, "sample-mobile/android", True)
+        cnt = self.store.db.execute(
+            "SELECT count(*) FROM repo_knowledge_slots WHERE workspace='sample-mobile/android'"
+        ).fetchone()[0]
+        self.assertEqual(cnt, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

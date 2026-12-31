@@ -772,6 +772,26 @@ def parser() -> argparse.ArgumentParser:
     prr_r.add_argument("--path-prefix")
     prr_r.add_argument("--after-sha")
     prr_r.add_argument("--dry-run", action="store_true")
+    atlas = commands.add_parser("repo-atlas", help="Repository Knowledge Periodic Table (slots, Repo Deltas & design blueprints)")
+    atlas_sub = atlas.add_subparsers(dest="atlas_action", required=True)
+    atlas_sync = atlas_sub.add_parser("sync")
+    atlas_sync.add_argument("--workspace", required=True)
+    atlas_sync.add_argument("--archetype", choices=["mobile_app_sdk", "backend_service", "web_frontend", "runtime_cli_library"])
+    atlas_show = atlas_sub.add_parser("show")
+    atlas_show.add_argument("--workspace", required=True)
+    atlas_slot = atlas_sub.add_parser("slot")
+    atlas_slot.add_argument("--workspace", required=True)
+    atlas_slot.add_argument("--slot", required=True)
+    atlas_bp = atlas_sub.add_parser("blueprint")
+    atlas_bp.add_argument("--workspace", required=True)
+    atlas_bp.add_argument("--goal", default="")
+    atlas_bp.add_argument("--file", dest="files", action="append", default=[])
+    atlas_bp.add_argument("--max-slots", type=int, default=5)
+    atlas_save = atlas_sub.add_parser("save")
+    atlas_save.add_argument("--workspace", required=True)
+    atlas_save.add_argument("--slot", required=True)
+    atlas_save.add_argument("--file", required=True, type=Path)
+    atlas_save.add_argument("--custom", action="store_true")
     return result
 
 
@@ -1228,6 +1248,41 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
                 after_sha=args.after_sha, dry_run=args.dry_run,
             )
         return sweep_self_pr_watchlist(store, args.workspace, dry_run=args.dry_run)
+    if args.command == "repo-atlas":
+        from .repo_atlas import (
+            build_design_blueprint,
+            record_slot_exploration,
+            show_repo_atlas,
+            show_repo_slot,
+            sync_repo_atlas,
+        )
+        if args.atlas_action == "sync":
+            return sync_repo_atlas(store, args.workspace, archetype=args.archetype)
+        if args.atlas_action == "show":
+            return show_repo_atlas(store, args.workspace)
+        if args.atlas_action == "slot":
+            return show_repo_slot(store, args.workspace, args.slot)
+        if args.atlas_action == "blueprint":
+            return build_design_blueprint(
+                store, args.workspace, goal=args.goal, target_files=args.files, max_slots=args.max_slots,
+            )
+        spec = read_json(args.file)
+        return record_slot_exploration(
+            store,
+            args.workspace,
+            args.slot,
+            repo_delta=str(spec.get("repo_delta") or ""),
+            why_special=str(spec.get("why_special") or ""),
+            authoritative_seams=spec.get("authoritative_seams") or (),
+            canonical_exemplars=spec.get("canonical_exemplars") or (),
+            legacy_do_not_copy=spec.get("legacy_do_not_copy") or (),
+            anchors=spec.get("anchors") or (),
+            build_test_commands=spec.get("build_test_commands") or (),
+            title=spec.get("title"),
+            question=spec.get("question"),
+            keywords=spec.get("keywords") or (),
+            custom=bool(args.custom or spec.get("custom")),
+        )
     if args.command == "accept":
         revision = None if args.expected_revision == "none" else args.expected_revision
         return store.accept(args.candidate, args.expected_version, revision, args.approve)
@@ -1509,7 +1564,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif args.command in growth.COMMANDS or args.command in ("workspace-candidates", "teams-network",
                               "menubar-snapshot", "menubar-hits", "menubar-list", "menubar-item", "menubar-status",
                               "learning-digest", "memo-feedback", "lesson-draft", "learning-home",
-                              "repo-graph", "repo-sync", "repo-norms", "repo-prior", "repo-feedback",
+                              "repo-graph", "repo-sync", "repo-norms", "repo-prior", "repo-feedback", "repo-atlas",
                               "review-ingest", "review-distill", "review-eval", "review-audit", "review-promote",
                               "review-checklist", "review-verify",
                               "learning-open", "learning-explore", "learning-generate", "learning-model", "learning-save",

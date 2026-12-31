@@ -236,6 +236,9 @@ struct AutonomousLearningSnapshot: Decodable, Equatable {
     let enabled_collectors_count: Int
     let indexed_files_total: Int?
     let module_priors_total: Int?
+    let atlas_slots_total: Int?
+    let atlas_slots_filled: Int?
+    let atlas_slots_drifted: Int?
     let recent_pairs_24h: Int?
     let recent_pairs_preview: [RecentPairPreviewItem]?
 }
@@ -390,8 +393,22 @@ struct LearningHome: Decodable {
         let module_key, layer, updated_at: String
         let file_count, symbol_count, norms_count, style_pairs_count: Int
     }
+    struct RepoAtlasSlot: Decodable, Identifiable {
+        var id: String { slot_id }
+        let slot_id, title, question, maturity, maturity_label, repo_delta_preview: String
+        let confidence: Double
+        let has_explored_delta: Bool
+    }
+    struct RepoAtlasOverview: Decodable {
+        let archetype: String
+        let synced: Bool
+        let total_slots: Int
+        let completeness_pct: Double
+        let slots: [RepoAtlasSlot]
+    }
     struct RepoLearning: Decodable {
         let pillars: RepoPillars
+        let atlas: RepoAtlasOverview?
         let recent_pairs: [RepoContrastPair]
         let recent_priors: [RepoPriorUpdate]
     }
@@ -1292,6 +1309,29 @@ final class DashboardViewModel: ObservableObject {
                 let st = meta["stale"] as? Int ?? 0
                 let pend = promo["pending_total"] as? Int ?? 0
                 return "体检完成：有效 \(act) · 已过期 \(st) · 待审门禁 \(pend)"
+            }()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isBusyAction = false
+                self.showTemporaryToast(msg)
+                self.refreshDashboardAndList()
+            }
+        }
+    }
+
+    func syncRepoAtlasNow(workspace: String) {
+        guard !isBusyAction, !workspace.isEmpty else { return }
+        isBusyAction = true
+        toastMessage = "正在同步 \(workspace) 仓库知识周期表…"
+        let localCLI = cli
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let data = localCLI.executeJSON(["repo-atlas", "sync", "--workspace", workspace])
+            let msg: String = {
+                guard let data = data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let total = obj["total_slots"] as? Int else { return "周期表同步失败" }
+                let pct = obj["completeness_pct"] as? Double ?? 0.0
+                return "周期表已更新：\(total) 格 · 认知完整度 \(String(format: "%.0f", pct))%"
             }()
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -4471,6 +4511,9 @@ struct LearningHomeView: View {
                     if let pillars = repo?.pillars, topic.isEmpty {
                         repoPillarsCard(pillars)
                     }
+                    if let atlas = repo?.atlas, topic.isEmpty {
+                        repoAtlasCard(atlas, workspace: report.workspace)
+                    }
                     if let status = report.dream_status, topic.isEmpty {
                         VStack(alignment: .leading, spacing: 5) {
                             Text(status.detail).font(.caption.weight(.semibold))
@@ -4594,6 +4637,78 @@ struct LearningHomeView: View {
         }
         .padding(10)
         .liquidDroplet(cornerRadius: 13, emphasized: p.recent_pairs_count > 0, interactiveHover: false)
+    }
+
+    private func repoAtlasCard(_ atlas: LearningHome.RepoAtlasOverview, workspace: String) -> some View {
+        let cols = [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)]
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Image(systemName: "square.grid.3x3.topleft.filled")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.accentColor)
+                Text(
+                    atlas.synced
+                        ? "工程知识周期表 · \(atlas.total_slots) 格（认知度 \(String(format: "%.0f", atlas.completeness_pct))%）"
+                        : "工程知识周期表 · 尚未初始化"
+                )
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(GlassPalette.primaryLabel)
+                Spacer()
+                Button(atlas.synced ? "刷新" : "立即建表") {
+                    vm.syncRepoAtlasNow(workspace: workspace)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(.accentColor)
+                .disabled(vm.isBusyAction)
+            }
+            if atlas.synced && !atlas.slots.isEmpty {
+                LazyVGrid(columns: cols, spacing: 6) {
+                    ForEach(atlas.slots) { slot in
+                        let tint = atlasMaturityColor(slot.maturity)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 3) {
+                                Circle().fill(tint).frame(width: 5.5, height: 5.5)
+                                Text(slot.maturity_label)
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .foregroundColor(tint)
+                                    .lineLimit(1)
+                            }
+                            Text(slot.title)
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundColor(GlassPalette.primaryLabel)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(tint.opacity(colorScheme == .dark ? 0.14 : 0.08))
+                        )
+                        .help(slot.repo_delta_preview.isEmpty ? slot.question : slot.repo_delta_preview)
+                    }
+                }
+            } else {
+                Text("点击「立即建表」，自动将源码图谱、规范文档、PR 评审对照与运行实证映射到本仓工程能力周期表，直观暴露知识盲区。")
+                    .font(.system(size: 10))
+                    .foregroundColor(GlassPalette.secondaryLabel)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(10)
+        .liquidDroplet(cornerRadius: 13, interactiveHover: false)
+    }
+
+    private func atlasMaturityColor(_ maturity: String) -> Color {
+        switch maturity {
+        case "RUNTIME_VERIFIED": return GlassPalette.onlineDot
+        case "PR_CORROBORATED": return Color.accentColor
+        case "EXPLORED": return Color.teal
+        case "STATIC_MAPPED": return Color.secondary
+        case "DRIFTED": return Color.orange
+        default: return Color.gray.opacity(0.6)
+        }
     }
 
     private func pillarTile(icon: String, title: String, primary: String, sub: String) -> some View {
