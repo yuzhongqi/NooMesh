@@ -385,6 +385,96 @@ class RepoAtlasPeriodicTableTests(unittest.TestCase):
         audit_test = audit_diff(self.store, self.repo, diff_text=test_diff)
         self.assertFalse(any(v.get("rule") == "atlas_legacy_do_not_copy" for v in audit_test["violations"]))
 
+    def test_stage_c_module_verification_discovery_passive_absorption_and_formal_runtime_promotion(self):
+        from local_learning_runtime.clients import hook
+        from local_learning_runtime.repo_atlas import absorb_verified_command_observation, verify_atlas_slot_runtime
+
+        sync_repo_atlas(self.store, "sample-mobile/android")
+        build_slot = show_repo_slot(self.store, "sample-mobile/android", "build_test_verify")
+        cmds = [h["command"] for h in build_slot["detail"]["build_test_hints"]]
+        self.assertTrue(any(":net:testDebugUnitTest" in c for c in cmds))
+
+        # 1) Unsafe chained or secret-bearing commands are strictly rejected by passive absorption.
+        self.assertIsNone(absorb_verified_command_observation(
+            self.store, "sample-mobile/android", "./gradlew test && rm -rf /tmp/x", "BUILD SUCCESSFUL",
+        ))
+        self.assertIsNone(absorb_verified_command_observation(
+            self.store, "sample-mobile/android", "API_KEY=abc123456 ./gradlew test", "BUILD SUCCESSFUL",
+        ))
+        self.assertIsNone(absorb_verified_command_observation(
+            self.store, "sample-mobile/android", "./gradlew :net:testDebugUnitTest", "nothing ran",
+        ))
+
+        # 2) Clean passing command via postToolUse bash hook is absorbed into observed_commands
+        #    without falsely promoting build_test_verify to RUNTIME_VERIFIED!
+        hook(self.store, "copilot", "userPromptSubmitted", {
+            "sessionId": "stage-c-sess", "cwd": str(self.repo), "prompt": "Run net module tests", "timestamp": 1,
+        })
+        for ts in (2, 3):
+            hook(self.store, "copilot", "postToolUse", {
+                "sessionId": "stage-c-sess",
+                "cwd": str(self.repo),
+                "timestamp": ts,
+                "toolName": "bash",
+                "toolArgs": {"command": "./gradlew :net:testDebugUnitTest"},
+                "toolResult": {"resultType": "success", "textResultForLlm": "BUILD SUCCESSFUL in 4s"},
+            })
+        b_after = show_repo_slot(self.store, "sample-mobile/android", "build_test_verify")
+        self.assertEqual(b_after["maturity"], "STATIC_MAPPED")
+        obs = b_after["detail"]["observed_commands"]
+        self.assertEqual(len(obs), 1)
+        self.assertEqual(obs[0]["command"], "./gradlew :net:testDebugUnitTest")
+        self.assertEqual(obs[0]["module_key"], ":net")
+        self.assertEqual(obs[0]["pass_count"], 2)
+        self.assertEqual(obs[0]["trust_level"], "observed_in_session")
+
+        # 3) Running a preauthorized runner via verify_atlas_slot_runtime fails closed without approve=True.
+        with self.assertRaisesRegex(RuntimeErrorBase, "approve"):
+            verify_atlas_slot_runtime(
+                self.store, "sample-mobile/android", "networking_realtime",
+                runner_name="some-runner", approve=False,
+            )
+
+        # 4) Formal runtime verification binding an active verified Claim promotes slot -> RUNTIME_VERIFIED!
+        net_path = self.repo / "net/src/main/kotlin/com/demo/net/TransportClient.kt"
+        record_slot_exploration(
+            self.store,
+            "sample-mobile/android",
+            "networking_realtime",
+            repo_delta="All HTTP calls use UnifiedTransportClient.",
+            anchors=[{"path": "net/src/main/kotlin/com/demo/net/TransportClient.kt", "sha256": file_digest(net_path), "symbols": ["class UnifiedTransportClient"]}],
+        )
+        conds = {"artifact_sha256": file_digest(net_path)}
+        ev = self.store.observe(
+            "ev-net-pass-1", "sample-mobile/android", conds,
+            json.dumps({"verdict": "PASS"}).encode("utf-8"), "application/json",
+        )
+        cand = self.store.propose({
+            "id": "claim-net-verified",
+            "workspace": "sample-mobile/android",
+            "task_type": "networking",
+            "statement": "UnifiedTransportClient verified with local check",
+            "conditions": conds,
+            "anchors": [{"path": "net/src/main/kotlin/com/demo/net/TransportClient.kt", "sha256": file_digest(net_path)}],
+            "checks": [{"kind": "json_equals", "evidence_id": ev["evidence_id"], "pointer": "/verdict", "expected": "PASS"}],
+            "dependencies": [],
+            "provenance": {"kind": "runtime_observation", "title": "Local transport runtime check"},
+        })
+        self.store.accept(cand["candidate_id"], 0, None, True)
+
+        promoted = verify_atlas_slot_runtime(
+            self.store, "sample-mobile/android", "networking_realtime", claim_id="claim-net-verified",
+        )
+        self.assertEqual(promoted["maturity"], "RUNTIME_VERIFIED")
+        self.assertEqual(promoted["detail"]["verified_runtime_refs"][0]["claim_id"], "claim-net-verified")
+
+        # Subsequent sync preserves RUNTIME_VERIFIED while anchor holds, and drops to DRIFTED if symbol breaks!
+        sync_repo_atlas(self.store, "sample-mobile/android", slot_ids=["networking_realtime"])
+        self.assertEqual(show_repo_slot(self.store, "sample-mobile/android", "networking_realtime")["maturity"], "RUNTIME_VERIFIED")
+        net_path.write_text("package com.demo.net\nclass CompletelyRenamed {}\n", encoding="utf-8")
+        sync_repo_atlas(self.store, "sample-mobile/android", slot_ids=["networking_realtime"])
+        self.assertEqual(show_repo_slot(self.store, "sample-mobile/android", "networking_realtime")["maturity"], "DRIFTED")
+
 
 if __name__ == "__main__":
     unittest.main()

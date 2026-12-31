@@ -770,6 +770,13 @@ def audit_diff(
             except ValueError:
                 continue
             if srow["slot_id"] == "build_test_verify":
+                for oc in (sbody.get("observed_commands") or ())[:2]:
+                    if isinstance(oc, dict) and oc.get("command"):
+                        recommended_verification.append({
+                            "kind": str(oc.get("kind") or "observed_pass"),
+                            "command": str(oc["command"]),
+                            "source": f"observed_in_session(x{int(oc.get('pass_count', 1))})",
+                        })
                 for c in ((sbody.get("explored") or {}).get("build_test_commands") or ())[:3]:
                     recommended_verification.append({"kind": "explored", "command": str(c), "source": "repo_atlas"})
                 for h in (sbody.get("build_test_hints") or ())[:3]:

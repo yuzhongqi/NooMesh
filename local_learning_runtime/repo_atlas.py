@@ -284,28 +284,56 @@ def detect_repo_archetype(store: Store, workspace: str) -> str:
     return "runtime_cli_library"
 
 
-def _discover_build_test_hints(root: Path, archetype: str) -> List[Dict[str, str]]:
-    """Read-only inspection of common manifest/workflow files to suggest candidate verification entrypoints."""
+def _discover_build_test_hints(
+    root: Path,
+    archetype: str,
+    *,
+    store: Optional[Store] = None,
+    workspace: Optional[str] = None,
+) -> List[Dict[str, str]]:
+    """Read-only inspection of manifests, declared modules, and preauthorized runners to surface verification commands."""
     if not root.is_dir():
         return []
     hints: List[Dict[str, str]] = []
     seen_cmds: Set[str] = set()
 
-    def _add(kind: str, command: str, source: str) -> None:
-        if command not in seen_cmds and len(hints) < 8:
+    def _add(kind: str, command: str, source: str, module_key: str = "") -> None:
+        if command not in seen_cmds and len(hints) < 12:
             seen_cmds.add(command)
-            hints.append({"kind": kind, "command": command, "source": source})
+            entry = {"kind": kind, "command": command, "source": source}
+            if module_key:
+                entry["module_key"] = module_key
+            hints.append(entry)
 
-    # Search root and immediate git parent for build wrappers (e.g. monorepo Android subdir).
+    # 1. Surface any preauthorized workspace runners from runners.json (zero execution, strictly read-only).
+    if store is not None and workspace:
+        runners_path = store.home / "runners.json"
+        if runners_path.is_file():
+            try:
+                runners_map = json.loads(runners_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                runners_map = {}
+            prefix = workspace + ":"
+            for rkey, rspec in sorted((runners_map or {}).items()):
+                if not isinstance(rkey, str) or not rkey.startswith(prefix) or not isinstance(rspec, dict):
+                    continue
+                if rspec.get("workspace") != workspace:
+                    continue
+                rname = rkey[len(prefix):]
+                _add("preauthorized_runner", f"llr run-validator {workspace} {rname}", "runners.json")
+
+    # 2. Search workspace root and immediate git parent for build/test manifests.
     search_dirs = [root]
     for parent in list(root.parents)[:3]:
         if (parent / ".git").exists():
             search_dirs.append(parent)
             break
 
+    has_gradlew = False
     for base in search_dirs:
         rel_note = base.name if base != root else "."
         if (base / "gradlew").is_file():
+            has_gradlew = True
             _add("unit_test", "./gradlew testDebugUnitTest", f"{rel_note}/gradlew")
             _add("lint_or_check", "./gradlew detekt", f"{rel_note}/gradlew")
         if (base / "Package.swift").is_file():
@@ -332,8 +360,19 @@ def _discover_build_test_hints(root: Path, archetype: str) -> List[Dict[str, str
                         _add(kind, f"npm run {sk}", f"{rel_note}/package.json")
             except (OSError, ValueError):
                 pass
-        if hints:
+        if has_gradlew or any(h["source"] != "runners.json" for h in hints):
             break
+
+    # 3. Synthesize module-scoped Gradle test commands for top declared modules when gradlew is present.
+    if has_gradlew and store is not None and workspace:
+        mod_rows = store.db.execute(
+            "SELECT name FROM repo_modules WHERE workspace=? ORDER BY name LIMIT 4",
+            (workspace,),
+        ).fetchall()
+        for mr in mod_rows:
+            mkey = str(mr["name"] or "").strip()
+            if mkey.startswith(":") and re.match(r"^:[A-Za-z0-9_:-]+$", mkey):
+                _add("module_unit_test", f"./gradlew {mkey}:testDebugUnitTest", "repo_modules", module_key=mkey)
 
     return hints
 
@@ -660,7 +699,7 @@ def sync_repo_atlas(
             "_raw": f"{r['id']} {goal} {json.dumps(sb.get('steps') or [], ensure_ascii=False)[:240]}".lower(),
         })
 
-    build_hints = _discover_build_test_hints(root, resolved_arch)
+    build_hints = _discover_build_test_hints(root, resolved_arch, store=store, workspace=workspace)
     stamp = now()
     slot_summaries: List[Dict[str, Any]] = []
 
@@ -675,9 +714,17 @@ def sync_repo_atlas(
             prev_body = dict(prev["body"]) if prev else {}
             prev_anchors = list(prev["anchors"]) if prev else []
 
-            # Preserve explicit deep exploration fields (`repo_delta`, `why_special`, etc.) across static syncs!
+            # Preserve explicit deep exploration, attested runtime verification refs, and observed build/test commands!
             explored = prev_body.get("explored") if isinstance(prev_body.get("explored"), dict) else None
             has_explored = bool(explored and str(explored.get("repo_delta") or "").strip())
+            verified_runtime_refs = [
+                r for r in (prev_body.get("verified_runtime_refs") or ())
+                if isinstance(r, dict) and (r.get("claim_id") or r.get("solution_id") or r.get("event_id"))
+            ]
+            observed_commands = [
+                c for c in (prev_body.get("observed_commands") or ())
+                if isinstance(c, dict) and c.get("command")
+            ][:10]
 
             # Match PR pairs & rulepacks FIRST so criticized anti-patterns are excluded from candidate seams!
             matched_pairs: List[Tuple[float, Dict[str, Any]]] = []
@@ -834,11 +881,11 @@ def sync_repo_atlas(
                 if _keyword_score(_tokenize_text(c["_raw"]), c["_raw"], kws) >= 4.0
                 or (sid == "build_test_verify" and c["provenance_kind"] == "runtime_observation")
             ]
-            has_runtime = bool(high_conf_runtime_claims or slot_solutions)
+            has_runtime = bool(high_conf_runtime_claims or slot_solutions or verified_runtime_refs)
 
             if prev_anchors and not anchors_ok:
                 maturity = "DRIFTED"
-            elif has_runtime and (has_explored or sid == "build_test_verify"):
+            elif has_runtime and (has_explored or bool(verified_runtime_refs) or sid == "build_test_verify"):
                 maturity = "RUNTIME_VERIFIED"
             elif has_explored and has_pr:
                 maturity = "PR_CORROBORATED"
@@ -893,6 +940,8 @@ def sync_repo_atlas(
                 "verified_memos": slot_memos,
                 "runtime_claims": slot_claims,
                 "verified_solutions": slot_solutions,
+                "verified_runtime_refs": verified_runtime_refs[:6],
+                "observed_commands": observed_commands if sid == "build_test_verify" else [],
                 "build_test_hints": slot_build_hints,
                 "counts": {
                     "seams": len(dedup_seams),
@@ -901,8 +950,9 @@ def sync_repo_atlas(
                     "pr_contrasts": len(slot_pairs),
                     "legacy_warnings": len(merged_legacy),
                     "memos": len(slot_memos),
-                    "runtime_claims": len(slot_claims),
+                    "runtime_claims": len(slot_claims) + len(verified_runtime_refs),
                     "solutions": len(slot_solutions),
+                    "observed_commands": len(observed_commands) if sid == "build_test_verify" else 0,
                 },
             }
             verified_at = stamp if maturity == "RUNTIME_VERIFIED" else (prev["verified_at"] if prev else "")
@@ -1314,6 +1364,13 @@ def build_design_blueprint(
     verification_commands: List[Dict[str, str]] = []
     if "build_test_verify" in by_id:
         _, bbody = by_id["build_test_verify"]
+        for oc in (bbody.get("observed_commands") or ())[:3]:
+            if isinstance(oc, dict) and oc.get("command"):
+                verification_commands.append({
+                    "kind": str(oc.get("kind") or "observed_pass"),
+                    "command": str(oc["command"]),
+                    "source": f"observed_in_session(x{int(oc.get('pass_count', 1))})",
+                })
         exp_cmds = list(((bbody.get("explored") or {}).get("build_test_commands")) or ())
         for c in exp_cmds[:4]:
             verification_commands.append({"kind": "explored", "command": c, "source": "slot_exploration"})
@@ -1433,4 +1490,208 @@ def pick_next_curriculum_slot(
         ),
         "model_calls": 0,
     }
+
+
+_SAFE_VERIFY_CMD_PREFIXES: Tuple[Tuple[re.Pattern, str], ...] = (
+    (re.compile(r"^(?:\./)?gradlew?(?:\.bat)?\s+", re.I), "gradle_build_or_test"),
+    (re.compile(r"^swift\s+(?:test|build)\b"), "swift_build_or_test"),
+    (re.compile(r"^xcodebuild\s+"), "xcode_build_or_test"),
+    (re.compile(r"^swiftlint\s+lint\b"), "lint"),
+    (re.compile(r"^(?:python3?|pytest)\s+.*(?:unittest|pytest)\b"), "python_test"),
+    (re.compile(r"^cargo\s+(?:test|check|clippy)\b"), "cargo_build_or_test"),
+    (re.compile(r"^go\s+(?:test|vet|build)\b"), "go_build_or_test"),
+    (re.compile(r"^(?:npm|pnpm|yarn)\s+(?:test|run\s+(?:test|lint|build|typecheck))\b"), "js_build_or_test"),
+    (re.compile(r"^adb\s+(?:install|shell\s+am\s+start)\b"), "android_device_run"),
+    (re.compile(r"^xcrun\s+simctl\s+(?:install|launch)\b"), "ios_simulator_run"),
+)
+_UNSAFE_CMD_METACHARS_RE = re.compile(r"[;&|`$<>]|\n|\r|https?://|\b(?:TOKEN|SECRET|PASSWORD|API_KEY|AUTH)=", re.I)
+_PASS_EVIDENCE_RE = re.compile(
+    r"BUILD SUCCESSFUL|\bRan\s+\d+\s+tests?\b.*\bOK\b|\d+\s+passed\b|"
+    r"Test Suite .* passed|test result:\s*ok|\bSuccess\b|Done linting! Found 0",
+    re.I | re.S,
+)
+_GRADLE_MOD_TASK_RE = re.compile(r"\s(:[A-Za-z0-9_:-]+):[A-Za-z0-9_-]+")
+
+
+def absorb_verified_command_observation(
+    store: Store,
+    workspace: str,
+    command: str,
+    output_text: str,
+) -> Optional[Dict[str, Any]]:
+    """Passively record safe, passing build/test/device-run commands into `build_test_verify` (never fakes formal proof)."""
+    if not command or not isinstance(command, str) or len(command.strip()) > 220:
+        return None
+    raw_cmd = " ".join(command.strip().split())
+    if _UNSAFE_CMD_METACHARS_RE.search(raw_cmd):
+        return None
+    cmd_kind = ""
+    for pat, kind in _SAFE_VERIFY_CMD_PREFIXES:
+        if pat.match(raw_cmd):
+            cmd_kind = kind
+            break
+    if not cmd_kind:
+        return None
+    if not isinstance(output_text, str) or not _PASS_EVIDENCE_RE.search(output_text[:32_000]):
+        return None
+
+    # Normalize workspace root path & reject commands that contain any redactable secret/token.
+    ws_rec = store.workspace(workspace)
+    ws_root_str = str(Path(ws_rec["root"]).expanduser().resolve())
+    norm_cmd = raw_cmd.replace(ws_root_str + "/", "").replace(ws_root_str, ".")
+    sanitized_cmd, redacted = sanitize(norm_cmd, privacy_key(store))
+    if redacted:
+        return None
+    clean_cmd = str(sanitized_cmd).strip()[:200]
+    m_mod = _GRADLE_MOD_TASK_RE.search(" " + clean_cmd)
+    mod_key = m_mod.group(1) if m_mod else ""
+
+    row = store.db.execute(
+        "SELECT body FROM repo_knowledge_slots WHERE workspace=? AND slot_id='build_test_verify'",
+        (workspace,),
+    ).fetchone()
+    if row is None:
+        sync_repo_atlas(store, workspace)
+        row = store.db.execute(
+            "SELECT body FROM repo_knowledge_slots WHERE workspace=? AND slot_id='build_test_verify'",
+            (workspace,),
+        ).fetchone()
+    if row is None:
+        return None
+
+    body = json.loads(row["body"]) if row["body"] else {}
+    observed = [c for c in (body.get("observed_commands") or ()) if isinstance(c, dict) and c.get("command")]
+    stamp = now()
+    updated_entry = None
+    for entry in observed:
+        if entry["command"] == clean_cmd:
+            entry["pass_count"] = int(entry.get("pass_count", 1)) + 1
+            entry["last_passed_at"] = stamp
+            if mod_key and not entry.get("module_key"):
+                entry["module_key"] = mod_key
+            updated_entry = entry
+            break
+    if updated_entry is None:
+        updated_entry = {
+            "command": clean_cmd,
+            "kind": cmd_kind,
+            "module_key": mod_key,
+            "pass_count": 1,
+            "last_passed_at": stamp,
+            "trust_level": "observed_in_session",
+        }
+        observed.insert(0, updated_entry)
+    observed.sort(key=lambda e: (-int(e.get("pass_count", 1)), str(e.get("last_passed_at", ""))), reverse=False)
+    observed = observed[:10]
+    body["observed_commands"] = observed
+    counts = dict(body.get("counts") or {})
+    counts["observed_commands"] = len(observed)
+    body["counts"] = counts
+    with store.transaction():
+        store.db.execute(
+            "UPDATE repo_knowledge_slots SET body=?, updated_at=? WHERE workspace=? AND slot_id='build_test_verify'",
+            (canonical(body), stamp, workspace),
+        )
+    return updated_entry
+
+
+def verify_atlas_slot_runtime(
+    store: Store,
+    workspace: str,
+    slot_id: str,
+    *,
+    claim_id: Optional[str] = None,
+    solution_id: Optional[str] = None,
+    runner_name: Optional[str] = None,
+    session: str = "atlas-verify",
+    task: str = "slot-runtime-verify",
+    approve: bool = False,
+) -> Dict[str, Any]:
+    """Promote a Periodic Table slot to RUNTIME_VERIFIED using formal attested claims, solutions, or preauthorized runners."""
+    identifier(workspace, "Workspace")
+    load_policy(store, workspace)
+    clean_slot = (slot_id or "").strip().lower()
+    provided = sum(1 for x in (claim_id, solution_id, runner_name) if x)
+    require(provided == 1, "Provide exactly one of claim_id, solution_id, or runner_name")
+
+    row = store.db.execute(
+        "SELECT * FROM repo_knowledge_slots WHERE workspace=? AND slot_id=?",
+        (workspace, clean_slot),
+    ).fetchone()
+    if row is None:
+        sync_repo_atlas(store, workspace)
+        row = store.db.execute(
+            "SELECT * FROM repo_knowledge_slots WHERE workspace=? AND slot_id=?",
+            (workspace, clean_slot),
+        ).fetchone()
+    require(row is not None, f"Unknown slot_id '{clean_slot}' for workspace '{workspace}'")
+
+    stamp = now()
+    new_ref: Dict[str, Any] = {}
+    if claim_id:
+        crow = store.db.execute(
+            "SELECT id, version, body FROM claims WHERE id=? ORDER BY version DESC LIMIT 1",
+            (claim_id,),
+        ).fetchone()
+        require(crow is not None, f"Claim '{claim_id}' not found")
+        cbody = json.loads(crow["body"])
+        spec = cbody.get("spec") or {}
+        require(cbody.get("lifecycle") == "active" and spec.get("workspace") == workspace,
+                "Claim must be active and belong to this workspace")
+        ver = store.verify(spec, require_exact_anchors=False)
+        require(ver["verdict"] == "PASS", "Claim failed local evidence verification")
+        new_ref = {
+            "kind": "claim",
+            "claim_id": claim_id,
+            "version": int(crow["version"]),
+            "verified_at": stamp,
+        }
+    elif solution_id:
+        srow = store.db.execute(
+            "SELECT id, version, lifecycle FROM solutions WHERE workspace=? AND id=?",
+            (workspace, solution_id),
+        ).fetchone()
+        require(srow is not None and srow["lifecycle"] == "active",
+                f"Active solution '{solution_id}' not found in workspace '{workspace}'")
+        run_ok = store.db.execute(
+            "SELECT id FROM solution_runs WHERE workspace=? AND solution=? AND state='VERIFIED' LIMIT 1",
+            (workspace, solution_id),
+        ).fetchone()
+        require(run_ok is not None, "Solution requires at least one passing VERIFIED run before binding")
+        new_ref = {
+            "kind": "solution",
+            "solution_id": solution_id,
+            "version": int(srow["version"]),
+            "verified_at": stamp,
+        }
+    else:
+        require(approve, "Running a preauthorized runtime validator requires explicit --approve")
+        from .learning import run_registered
+        receipt = run_registered(
+            store, workspace, str(runner_name), session, task,
+            f"atlas-{clean_slot}-{digest(stamp.encode())[:8]}",
+        )
+        require(receipt.get("verdict") == "PASS" or receipt.get("outcome") == "PASS",
+                f"Preauthorized runner '{runner_name}' did not pass runtime verification")
+        new_ref = {
+            "kind": "runner",
+            "runner": str(runner_name),
+            "event_id": str(receipt.get("event_id") or ""),
+            "claim_id": str(receipt.get("claim_id") or ""),
+            "verified_at": stamp,
+        }
+
+    body = json.loads(row["body"]) if row["body"] else {}
+    refs = [r for r in (body.get("verified_runtime_refs") or ()) if isinstance(r, dict)]
+    refs = [r for r in refs if r.get("claim_id") != new_ref.get("claim_id") or not new_ref.get("claim_id")]
+    refs.insert(0, new_ref)
+    body["verified_runtime_refs"] = refs[:6]
+    with store.transaction():
+        store.db.execute(
+            "UPDATE repo_knowledge_slots SET body=?, verified_at=?, updated_at=? WHERE workspace=? AND slot_id=?",
+            (canonical(body), stamp, stamp, workspace, clean_slot),
+        )
+    sync_repo_atlas(store, workspace, slot_ids=[clean_slot])
+    return show_repo_slot(store, workspace, clean_slot)
+
 

@@ -796,6 +796,15 @@ def parser() -> argparse.ArgumentParser:
     atlas_save.add_argument("--slot", required=True)
     atlas_save.add_argument("--file", required=True, type=Path)
     atlas_save.add_argument("--custom", action="store_true")
+    atlas_verify = atlas_sub.add_parser("verify")
+    atlas_verify.add_argument("--workspace", required=True)
+    atlas_verify.add_argument("--slot", required=True)
+    atlas_verify.add_argument("--claim")
+    atlas_verify.add_argument("--solution")
+    atlas_verify.add_argument("--runner")
+    atlas_verify.add_argument("--session", default="atlas-verify")
+    atlas_verify.add_argument("--task", default="slot-runtime-verify")
+    atlas_verify.add_argument("--approve", action="store_true")
     return result
 
 
@@ -1267,6 +1276,7 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
             show_repo_atlas,
             show_repo_slot,
             sync_repo_atlas,
+            verify_atlas_slot_runtime,
         )
         if args.atlas_action == "sync":
             return sync_repo_atlas(store, args.workspace, archetype=args.archetype)
@@ -1279,6 +1289,12 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
         if args.atlas_action == "blueprint":
             return build_design_blueprint(
                 store, args.workspace, goal=args.goal, target_files=args.files, max_slots=args.max_slots,
+            )
+        if args.atlas_action == "verify":
+            return verify_atlas_slot_runtime(
+                store, args.workspace, args.slot,
+                claim_id=args.claim, solution_id=args.solution, runner_name=args.runner,
+                session=args.session, task=args.task, approve=args.approve,
             )
         spec = read_json(args.file)
         return record_slot_exploration(
