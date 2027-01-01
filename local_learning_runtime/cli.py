@@ -707,6 +707,11 @@ def parser() -> argparse.ArgumentParser:
     adiff.add_argument("--session", default="audit")
     adiff.add_argument("--base-ref")
     adiff.add_argument("--platform", choices=["android", "ios", "generic"])
+    iaudit = commands.add_parser("impact-audit", help="V2 change-propagation audit (git co-change companions, interface decorators, temporal state hazards)")
+    iaudit.add_argument("--cwd", type=Path, default=Path.cwd())
+    iaudit.add_argument("--base-ref")
+    iaudit.add_argument("--platform", choices=["android", "ios", "generic"])
+    iaudit.add_argument("--refresh-companions", action="store_true")
     rp_set = commands.add_parser("rulepack-set")
     rp_set.add_argument("spec")
     rp_set.add_argument("--expected-version", type=int)
@@ -1244,6 +1249,25 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
     if args.command == "audit-diff":
         return audit_diff(store, args.cwd, session=args.session,
                           base_ref=args.base_ref, platform=args.platform)
+    if args.command == "impact-audit":
+        from .change_impact import audit_change_impact
+        from .discovery import _git_toplevel, federated_workspaces
+        from .structural_gates import _collect_git_diff, _parse_unified_diff
+        resolved_cwd = args.cwd.expanduser().resolve()
+        found = discover(store, resolved_cwd, "impact-audit", args.platform)
+        ws = found["workspace"] if found.get("status") == "DISCOVERED" else None
+        scope_ws = list(federated_workspaces(store, ws)) if ws else []
+        ws_roots = [Path(store.workspace(w)["root"]).expanduser().resolve() for w in scope_ws] or [resolved_cwd]
+        git_root = _git_toplevel(resolved_cwd)
+        diff_text, used_ref = _collect_git_diff(git_root or resolved_cwd, args.base_ref)
+        added_by_file = _parse_unified_diff(diff_text or "")
+        out = audit_change_impact(
+            store, scope_ws, added_by_file, git_root, ws_roots,
+            refresh_companions=bool(args.refresh_companions),
+        )
+        out["base_ref"] = used_ref
+        out["changed_files"] = len(added_by_file)
+        return out
     if args.command == "rulepack-set":
         return set_rulepack(store, read_json(args.spec), args.approve,
                             expected_version=args.expected_version)

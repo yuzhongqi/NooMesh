@@ -827,6 +827,26 @@ def audit_diff(
                                 ),
                             })
 
+    # Built-in V2 change-propagation & temporal/encapsulation impact audit (zero-model, advisory WARN).
+    change_impact_summary: Dict[str, Any] = {
+        "git_companions_checked": 0,
+        "decorators_scanned": 0,
+        "findings": 0,
+    }
+    if added_by_file:
+        from .change_impact import audit_change_impact
+        scope_ws = list(federated_workspaces(store, workspace)) if workspace else []
+        impact = audit_change_impact(
+            store, scope_ws, added_by_file, git_root, ws_roots,
+        )
+        impact_viols = impact.get("violations") or []
+        violations.extend(impact_viols)
+        change_impact_summary = {
+            "git_companions_checked": int(impact.get("git_companions_checked", 0)),
+            "decorators_scanned": int(impact.get("decorators_scanned", 0)),
+            "findings": len(impact_viols),
+        }
+
     # Built-in diff scope baseline (always active, thresholds configurable via diff_limits).
     max_prod = int(diff_limits["max_prod_files"])
     max_total = int(diff_limits["max_total_files"])
@@ -857,6 +877,7 @@ def audit_diff(
         "error_count": error_count,
         "warn_count": warn_count,
         "violations": violations,
+        "change_impact": change_impact_summary,
         "recommended_verification": recommended_verification[:4],
         "model_calls": 0,
     }

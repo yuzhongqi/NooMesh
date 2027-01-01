@@ -1429,6 +1429,54 @@ def build_design_blueprint(
                     "source": str(h.get("source") or "manifest"),
                 })
 
+    # Surface federated sibling workspace readiness & top matched slots for cross-repo (Host <-> SDK) tasks.
+    federated_siblings: List[Dict[str, Any]] = []
+    try:
+        from .discovery import federated_workspaces
+        sib_ids = [w for w in federated_workspaces(store, workspace) if w != workspace]
+    except Exception:
+        sib_ids = []
+    for sib in sib_ids[:2]:
+        sib_rows = store.db.execute(
+            "SELECT slot_id, title, maturity, confidence, body FROM repo_knowledge_slots WHERE workspace=?",
+            (sib,),
+        ).fetchall()
+        if not sib_rows:
+            continue
+        sib_scored: List[Tuple[float, Dict[str, Any]]] = []
+        for sr in sib_rows:
+            sb = json.loads(sr["body"]) if sr["body"] else {}
+            sc = _keyword_score(q_tokens, q_lower, sb.get("keywords") or ())
+            if sc > 0.0:
+                sexp = sb.get("explored") if isinstance(sb.get("explored"), dict) else {}
+                sib_scored.append((sc, {
+                    "slot_id": sr["slot_id"],
+                    "title": sr["title"],
+                    "maturity": sr["maturity"],
+                    "repo_delta": str(sexp.get("repo_delta") or "")[:180],
+                    "seams": [
+                        str(x.get("symbol"))
+                        for x in (sexp.get("authoritative_seams") or sb.get("candidate_seams") or ())[:3]
+                        if isinstance(x, dict) and x.get("symbol")
+                    ],
+                }))
+        sib_scored.sort(key=lambda it: (-it[0], it[1]["slot_id"]))
+        sib_conv_row = store.db.execute("SELECT value FROM state WHERE key=?", (_convergence_meta_key(sib),)).fetchone()
+        sib_verdict = "UNKNOWN"
+        if sib_conv_row and sib_conv_row["value"]:
+            try:
+                sib_verdict = str(json.loads(sib_conv_row["value"]).get("verdict") or "UNKNOWN")
+            except ValueError:
+                pass
+        else:
+            sib_explored = sum(1 for sr in sib_rows if sr["maturity"] in ("EXPLORED", "PR_CORROBORATED", "RUNTIME_VERIFIED"))
+            sib_verdict = "CONVERGING" if sib_explored >= len(sib_rows) // 2 else "EXPLORING"
+        federated_siblings.append({
+            "workspace": sib,
+            "convergence_verdict": sib_verdict,
+            "matched_slots": [item for _, item in sib_scored[:2]],
+        })
+
     blueprint: Dict[str, Any] = {
         "schema": DESIGN_BLUEPRINT_SCHEMA,
         "workspace": workspace,
@@ -1440,6 +1488,7 @@ def build_design_blueprint(
         ),
         "matched_slots": matched_slots,
         "missing_slots": missing_slots,
+        "federated_siblings": federated_siblings,
         "verification_commands": verification_commands[:6],
         "model_calls": 0,
     }
@@ -1463,6 +1512,15 @@ def build_design_blueprint(
     if _size() > MAX_PACKET_BYTES:
         for slot in blueprint["matched_slots"]:
             slot["pr_contrasts"] = []
+            slot["verified_memos"] = []
+            slot["runtime_claims"] = []
+            slot["why_special"] = ""
+    if _size() > MAX_PACKET_BYTES:
+        for slot in blueprint["matched_slots"]:
+            slot["repo_delta"] = str(slot.get("repo_delta") or "")[:240]
+            slot["authoritative_seams"] = list(slot.get("authoritative_seams") or ())[:3]
+            slot["canonical_exemplars"] = list(slot.get("canonical_exemplars") or ())[:2]
+            slot["legacy_do_not_copy"] = list(slot.get("legacy_do_not_copy") or ())[:3]
     while _size() > MAX_PACKET_BYTES and len(blueprint["matched_slots"]) > 1:
         blueprint["matched_slots"].pop()
     return blueprint
