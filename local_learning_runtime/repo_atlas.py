@@ -92,6 +92,10 @@ _CRITICIZED_NEG_RE = re.compile(
     r"\b(?:do\s+not\s+use|don't\s+use|avoid|never\s+(?:call|use)|instead\s+of|deprecated|legacy|prefer\s+\w+\s+over)\b",
     re.I,
 )
+_NEGATED_SYM_RE = re.compile(
+    r"\b(?:do\s+not\s+(?:use|call)|don't\s+(?:use|call)|avoid(?:\s+using|\s+calling)?|never\s+(?:call|use)|deprecated|replace|migrate\s+away\s+from)\s+`?([A-Z][A-Za-z0-9_]{3,48})`?",
+    re.I,
+)
 _IDENT_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]{2,48}|[a-z][a-z0-9_]{2,32}(?:\.[A-Za-z_][A-Za-z0-9_]{1,32})+)\b")
 _GENERIC_PATH_TOKENS = frozenset({
     "src", "main", "test", "tests", "java", "kotlin", "kt", "swift", "py", "ts", "tsx", "js", "jsx",
@@ -2031,9 +2035,9 @@ def run_pr_backtest_convergence(store: Store, workspace: str) -> Dict[str, Any]:
             if mkey.lower() in known_prior_modules:
                 mod_covered += 1
 
-        # Contradiction check: did a newer merged PR explicitly reject a symbol we declared as an authoritative seam?
+        # Contradiction check: did a merged PR explicitly negate a symbol we declared as an authoritative seam?
         if _CRITICIZED_NEG_RE.search(crit):
-            for m_sym in _CODE_SYMBOL_RE.finditer(crit):
+            for m_sym in _NEGATED_SYM_RE.finditer(crit):
                 cand_sym = m_sym.group(1)
                 if cand_sym.lower() in seam_index:
                     for hit in seam_index[cand_sym.lower()]:

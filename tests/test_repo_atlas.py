@@ -738,6 +738,43 @@ class RepoAtlasPeriodicTableTests(unittest.TestCase):
         self.assertGreaterEqual(bt["axis_3_app_runtime"]["tier2_app_runtime_probes"], 1)
         self.assertEqual(bt["verdict"], "EXPLORING")
         self.assertTrue(bt["blocking_reasons"])
+        self.assertEqual(bt["axis_2_pr_verification"]["contradiction_count"], 0)
+
+        # Explicitly negating a declared authoritative seam in a PR review must be flagged as a contradiction,
+        # while praising it via "instead of <GoodClass>" must NOT false-positive!
+        with self.store.transaction():
+            self.store.db.execute(
+                "INSERT INTO repo_preference_pairs "
+                "(workspace, pair_id, source_review_id, module_key, path, category, evidence_strength, completed_at, body, created_at, lifecycle, origin) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "sample-mobile/android", "pair-praise-1", "ado-pr-99998", ":ui",
+                    "ui/src/main/kotlin/com/demo/ui/BannerHost.kt", "architecture", "high",
+                    "2026-12-29T00:00:00+00:00",
+                    json.dumps({"critique": "This test exercises the fallback instead of BannerHost.render()."}),
+                    "2026-12-29T00:00:00+00:00", "active", "team_pr",
+                ),
+            )
+        bt_praise = run_pr_backtest_convergence(self.store, "sample-mobile/android")
+        self.assertEqual(bt_praise["axis_2_pr_verification"]["contradiction_count"], 0)
+
+        with self.store.transaction():
+            self.store.db.execute(
+                "INSERT INTO repo_preference_pairs "
+                "(workspace, pair_id, source_review_id, module_key, path, category, evidence_strength, completed_at, body, created_at, lifecycle, origin) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "sample-mobile/android", "pair-contradict-1", "ado-pr-99999", ":ui",
+                    "ui/src/main/kotlin/com/demo/ui/BannerHost.kt", "architecture", "high",
+                    "2026-12-30T00:00:00+00:00",
+                    json.dumps({"critique": "Please avoid BannerHost here; use NewBannerGateway."}),
+                    "2026-12-30T00:00:00+00:00", "active", "team_pr",
+                ),
+            )
+        bt_contra = run_pr_backtest_convergence(self.store, "sample-mobile/android")
+        self.assertEqual(bt_contra["axis_2_pr_verification"]["contradiction_count"], 2)
+        self.assertEqual({c["slot_id"] for c in bt_contra["axis_2_pr_verification"]["contradictions"]},
+                         {"di_wiring", "custom:sub_banner_subsystem"})
 
         # Exported HTML atlas embeds the 3-axis convergence payload cleanly.
         out_html = self.root / "sample-conv-atlas.html"
