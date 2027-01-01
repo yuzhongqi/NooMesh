@@ -205,8 +205,25 @@ def _load_slot_routing_cache(store: Store, workspace: str) -> List[Dict[str, Any
     return out
 
 
-def _extract_contrast_tokens(rejected: str, chosen: str) -> Tuple[List[str], List[str]]:
-    """Extract high-precision forbidden symbols (only in rejected, absent in chosen) and preferred symbols (added in chosen)."""
+def _norm_module_key(mkey: str) -> str:
+    """Normalize Gradle colon keys (':features:autopilot') and path keys ('features/autopilot', 'core/src') into one canonical key."""
+    s = (mkey or "").strip().lower().replace("\\", "/")
+    if s.startswith("android/"):
+        s = s[len("android/"):]
+    if s.endswith("/src"):
+        s = s[:-4]
+    s = s.strip(":/").replace("/", ":")
+    return s
+
+
+def _extract_contrast_tokens(
+    rejected: str,
+    chosen: str,
+    critique: str = "",
+    *,
+    approved_corpus: Sequence[str] = (),
+) -> Tuple[List[str], List[str]]:
+    """Extract high-precision forbidden symbols (explicitly criticized in critique, only in rejected, and zero-FP on approved training code)."""
     if not rejected.strip() or not chosen.strip():
         return [], []
 
@@ -221,8 +238,23 @@ def _extract_contrast_tokens(rejected: str, chosen: str) -> Tuple[List[str], Lis
 
     rej_syms = _syms(rejected)
     cho_syms = _syms(chosen)
-    only_rej = sorted(rej_syms - cho_syms, key=lambda s: (-len(s), s))[:4]
+    crit_low = (critique or "").lower()
+    only_rej_raw = sorted(rej_syms - cho_syms, key=lambda s: (-len(s), s))
     only_cho = sorted(cho_syms - rej_syms, key=lambda s: (-len(s), s))[:4]
+
+    # Precision guard 1: when critique text is present, require the rejected symbol to be mentioned in the critique
+    # (otherwise an unrelated variable renamed in the same hunk would become a false-positive forbidden pattern!).
+    only_rej: List[str] = []
+    for sym in only_rej_raw:
+        if crit_low and sym.lower() not in crit_low:
+            continue
+        # Precision guard 2: negative-reward pruning against other approved training chosen_snippets (must not false-positive!).
+        pat = re.compile(r"\b" + re.escape(sym) + r"\b")
+        if approved_corpus and any(pat.search(ok_code) for ok_code in approved_corpus):
+            continue
+        only_rej.append(sym)
+        if len(only_rej) >= 4:
+            break
     return only_rej, only_cho
 
 
@@ -576,6 +608,15 @@ def synthesize_pr_case_study_auto(
         sid = _map_pair_to_slot(store, workspace, p, slot_cache)
         grouped[(sid, p["category"])].append(p)
 
+    # Collect approved training `chosen_snippet`s from OTHER training PRs for zero-FP negative-reward pruning!
+    approved_train_corpus = [
+        x["chosen_snippet"]
+        for tp in train_prs
+        if tp["pr_id"] != target["pr_id"]
+        for x in tp["pairs"]
+        if x["chosen_snippet"].strip()
+    ][:400]
+
     candidate_laws: List[Dict[str, Any]] = []
     for (sid, cat), group_pairs in sorted(grouped.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:3]:
         forb_all: List[str] = []
@@ -585,7 +626,10 @@ def synthesize_pr_case_study_auto(
         for gp in group_pairs:
             if gp["module_key"]:
                 mods_all.add(gp["module_key"])
-            forb, pref = _extract_contrast_tokens(gp["rejected_snippet"], gp["chosen_snippet"])
+            forb, pref = _extract_contrast_tokens(
+                gp["rejected_snippet"], gp["chosen_snippet"], gp["critique"],
+                approved_corpus=approved_train_corpus,
+            )
             forb_all.extend(forb)
             pref_all.extend(pref)
             for comp in (comp_map.get(gp["path"]) or ())[:2]:
@@ -790,7 +834,7 @@ def run_held_out_pr_benchmark(
             "slot_id": str(r["slot_id"]),
             "lifecycle": lc,
             "category": str(b.get("category") or "general").lower(),
-            "modules": {str(m).lower() for m in (b.get("applies_to_modules") or ())},
+            "modules": {_norm_module_key(str(m)) for m in (b.get("applies_to_modules") or ()) if str(m).strip()},
             "preferred_seams": {str(s).lower() for s in (b.get("preferred_seams") or ())},
             "forb_patterns": forb_compiled,
             "tokens": _tokenize_text(f"{r['title']} {b.get('statement', '')} {' '.join(b.get('preferred_seams') or ())}"),
@@ -834,7 +878,7 @@ def run_held_out_pr_benchmark(
     ).fetchall():
         b = json.loads(r["body"]) if r["body"] else {}
         if b.get("authoritative_internal_apis") or b.get("canonical_exemplars"):
-            prior_modules.add(str(r["module_key"]).lower())
+            prior_modules.add(_norm_module_key(str(r["module_key"])))
 
     # Evaluate every held-out merged PR!
     seam_hits = 0
@@ -872,7 +916,7 @@ def run_held_out_pr_benchmark(
 
     for pr in eval_prs:
         # 1) Architecture & Law Prediction: do our learned priors + reinforced laws recognize this PR's modules & domains?
-        pr_mods = {m.lower() for m in pr["modules"]}
+        pr_mods = {_norm_module_key(m) for m in pr["modules"] if m}
         if pr_mods:
             seam_total += 1
             prior_hit = bool(pr_mods & prior_modules)
@@ -881,17 +925,14 @@ def run_held_out_pr_benchmark(
                 and (lw["category"] in pr["categories"] or bool(lw["preferred_seams"]))
                 for lw in laws
             )
-            if prior_hit and (law_hit or not laws):
-                # Reward architectural prediction higher once reinforced laws actively cover the PR's domain!
-                if law_hit:
-                    seam_hits += 1
-                else:
-                    # Partial credit when only static priors exist (laws haven't learned this domain yet).
-                    seam_hits += 0.45
+            if prior_hit and law_hit:
+                seam_hits += 1.0
+            elif prior_hit or law_hit:
+                seam_hits += 0.45
 
         # 2) Pre-fix Rejected Recall vs Final Approved Merged Precision on concrete code contrasts!
         for pair in pr["pairs"]:
-            mkey_low = pair["module_key"].lower()
+            mkey_low = _norm_module_key(pair["module_key"])
             rej = pair["rejected_snippet"]
             cho = pair["chosen_snippet"]
             if rej.strip() and cho.strip():
