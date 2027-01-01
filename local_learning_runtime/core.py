@@ -14,7 +14,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 MAX_EVIDENCE_BYTES = 16 * 1024 * 1024
 MAX_PACKET_BYTES = 12_000
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}\Z")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -623,6 +623,51 @@ class Store:
             );
             CREATE INDEX IF NOT EXISTS repo_knowledge_slots_ws
                 ON repo_knowledge_slots(workspace, maturity, slot_id);
+            CREATE TABLE IF NOT EXISTS repo_pr_studies (
+                workspace TEXT NOT NULL,
+                pr_id TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                completed_at TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'STUDIED',
+                body TEXT NOT NULL,
+                studied_at TEXT NOT NULL,
+                PRIMARY KEY (workspace, pr_id)
+            );
+            CREATE INDEX IF NOT EXISTS repo_pr_studies_ws
+                ON repo_pr_studies(workspace, studied_at);
+            CREATE TABLE IF NOT EXISTS repo_laws (
+                workspace TEXT NOT NULL,
+                law_id TEXT NOT NULL,
+                slot_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                lifecycle TEXT NOT NULL DEFAULT 'HYPOTHESIS',
+                version INTEGER NOT NULL DEFAULT 1,
+                support_count INTEGER NOT NULL DEFAULT 1,
+                refute_count INTEGER NOT NULL DEFAULT 0,
+                confidence REAL NOT NULL DEFAULT 0.45,
+                body TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                verified_at TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (workspace, law_id)
+            );
+            CREATE INDEX IF NOT EXISTS repo_laws_ws
+                ON repo_laws(workspace, lifecycle, slot_id);
+            CREATE TABLE IF NOT EXISTS repo_benchmark_runs (
+                id TEXT PRIMARY KEY,
+                workspace TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                studies_count INTEGER NOT NULL DEFAULT 0,
+                laws_count INTEGER NOT NULL DEFAULT 0,
+                runtime_laws_count INTEGER NOT NULL DEFAULT 0,
+                eval_pr_count INTEGER NOT NULL DEFAULT 0,
+                seam_hit_pct REAL NOT NULL DEFAULT 0.0,
+                rejected_catch_pct REAL NOT NULL DEFAULT 0.0,
+                merged_clean_pct REAL NOT NULL DEFAULT 100.0,
+                convergence_score REAL NOT NULL DEFAULT 0.0,
+                body TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS repo_benchmark_runs_ws
+                ON repo_benchmark_runs(workspace, created_at);
         """)
         with self.transaction():
             trace_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(tool_traces)")}

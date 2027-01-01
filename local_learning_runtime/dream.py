@@ -597,10 +597,19 @@ def run_idle_dreams(store: Store) -> List[Dict[str, Any]]:
             from .teaching import idle_teaching
             from .growth import idle_host
             from .repo_atlas_learner import idle_atlas_learn
+            from .repo_reinforce import run_autonomous_reinforcement_tick
             host_job = idle_host(store, workspace)
             teaching = (idle_teaching(store, workspace) if host_job == "DISABLED"
                         else {"status": "HOST_SELECTED", "attempts": 0})
             atlas_learn = idle_atlas_learn(store, workspace)
+            reinforce_tick: Dict[str, Any] = {"status": "DISABLED", "studies_completed": 0}
+            if atlas_learn.get("status") != "DISABLED":
+                try:
+                    reinforce_tick = run_autonomous_reinforcement_tick(
+                        store, workspace, max_studies=2, run_benchmark=True,
+                    )
+                except (RuntimeErrorBase, ValueError, OSError):
+                    reinforce_tick = {"status": "SKIPPED_ERROR", "studies_completed": 0}
             ts = now()
             receipt_body = {
                 "state_home": str(store.home),
@@ -614,6 +623,11 @@ def run_idle_dreams(store: Store) -> List[Dict[str, Any]]:
                 "collector_runs": len(report.get("collector_runs", [])),
                 "teaching": teaching,
                 "atlas_learn": atlas_learn,
+                "reinforce_loop": {
+                    "status": reinforce_tick.get("status", "SKIPPED"),
+                    "studies_completed": int(reinforce_tick.get("studies_completed", 0)),
+                    "convergence_score": ((reinforce_tick.get("benchmark") or {}).get("convergence_score")),
+                },
                 "host_job": host_job,
                 "model_calls": ((1 if teaching["status"] == "GENERATED" else
                                  None if teaching["attempts"] else 0)

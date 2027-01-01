@@ -845,6 +845,38 @@ def parser() -> argparse.ArgumentParser:
     atlas_open.add_argument("--workspace", required=True)
     atlas_open.add_argument("--output", type=Path)
     atlas_open.add_argument("--no-open", action="store_true")
+    rloop = commands.add_parser("repo-loop", help="V3 autonomous progressive PR reinforcement loop & held-out merged-PR convergence benchmark")
+    rloop_sub = rloop.add_subparsers(dest="loop_action", required=True)
+    rl_st = rloop_sub.add_parser("status")
+    rl_st.add_argument("--workspace", required=True)
+    rl_tk = rloop_sub.add_parser("tick")
+    rl_tk.add_argument("--workspace", required=True)
+    rl_tk.add_argument("--max-studies", type=int, default=3)
+    rl_tk.add_argument("--no-benchmark", action="store_true")
+    rl_ss = rloop_sub.add_parser("study-save")
+    rl_ss.add_argument("--workspace", required=True)
+    rl_ss.add_argument("--pr", required=True)
+    rl_ss.add_argument("--file", required=True, type=Path)
+    rl_vl = rloop_sub.add_parser("verify-law")
+    rl_vl.add_argument("--workspace", required=True)
+    rl_vl.add_argument("--law", required=True)
+    rl_vl.add_argument("--kind", choices=[
+        "gradle_unit_test", "robolectric_test", "android_app_runtime",
+        "adb_probe", "cli_test", "ios_simulator_probe", "audit_diff_gate",
+    ], required=True)
+    rl_vl.add_argument("--command", dest="probe_command", required=True)
+    rl_vl.add_argument("--summary", required=True)
+    rl_vl.add_argument("--passed", type=int, default=0)
+    rl_vl.add_argument("--env", default="")
+    rl_vl.add_argument("--git-head", default="")
+    rl_vl.add_argument("--excerpt", default="")
+    rl_vl.add_argument("--approve", action="store_true")
+    rl_lw = rloop_sub.add_parser("laws")
+    rl_lw.add_argument("--workspace", required=True)
+    rl_lw.add_argument("--limit", type=int, default=50)
+    rl_bm = rloop_sub.add_parser("benchmark")
+    rl_bm.add_argument("--workspace", required=True)
+    rl_bm.add_argument("--no-record", action="store_true")
     return result
 
 
@@ -1435,6 +1467,49 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
             question=spec.get("question"),
             keywords=spec.get("keywords") or (),
             custom=bool(args.custom or spec.get("custom")),
+        )
+    if args.command == "repo-loop":
+        from .repo_reinforce import (
+            get_reinforcement_status,
+            list_repo_laws,
+            record_pr_case_study,
+            run_autonomous_reinforcement_tick,
+            run_held_out_pr_benchmark,
+            verify_law_runtime,
+        )
+        if args.loop_action == "status":
+            return get_reinforcement_status(store, args.workspace)
+        if args.loop_action == "tick":
+            return run_autonomous_reinforcement_tick(
+                store, args.workspace,
+                max_studies=args.max_studies,
+                run_benchmark=not args.no_benchmark,
+            )
+        if args.loop_action == "laws":
+            return list_repo_laws(store, args.workspace, limit=args.limit)
+        if args.loop_action == "benchmark":
+            return run_held_out_pr_benchmark(
+                store, args.workspace, record_checkpoint=not args.no_record,
+            )
+        if args.loop_action == "verify-law":
+            return verify_law_runtime(
+                store, args.workspace, args.law,
+                kind=args.kind, command=args.probe_command, summary=args.summary,
+                passed_count=args.passed, environment=args.env, git_head=args.git_head,
+                excerpt=args.excerpt, approve=args.approve,
+            )
+        spec = read_json(args.file)
+        return record_pr_case_study(
+            store, args.workspace, args.pr,
+            what=str(spec.get("what") or ""),
+            why_architecture=str(spec.get("why_architecture") or ""),
+            valuable_comments=spec.get("valuable_comments") or (),
+            candidate_laws=spec.get("candidate_laws") or (),
+            title=str(spec.get("title") or ""),
+            completed_at=str(spec.get("completed_at") or ""),
+            touched_modules=spec.get("touched_modules") or (),
+            touched_files=spec.get("touched_files") or (),
+            source=str(spec.get("source") or "deep_study"),
         )
     if args.command == "accept":
         revision = None if args.expected_revision == "none" else args.expected_revision
