@@ -754,6 +754,7 @@ def parser() -> argparse.ArgumentParser:
     prc_run.add_argument("--provider", choices=["github", "ado"])
     prc_run.add_argument("--path-prefix")
     prc_run.add_argument("--max-prs", type=int, default=15)
+    prc_run.add_argument("--max-seconds", type=int, default=65)
     prc_run.add_argument("--dry-run", action="store_true")
     prr = commands.add_parser("pr-retrospect", help="Self-PR rework watchlist & automatic retrospective loop")
     prr_sub = prr.add_subparsers(dest="prr_action", required=True)
@@ -805,6 +806,25 @@ def parser() -> argparse.ArgumentParser:
     atlas_verify.add_argument("--session", default="atlas-verify")
     atlas_verify.add_argument("--task", default="slot-runtime-verify")
     atlas_verify.add_argument("--approve", action="store_true")
+    atlas_attest = atlas_sub.add_parser("attest-runtime")
+    atlas_attest.add_argument("--workspace", required=True)
+    atlas_attest.add_argument("--slot", required=True)
+    atlas_attest.add_argument("--kind", choices=[
+        "gradle_unit_test", "robolectric_test", "android_app_runtime",
+        "adb_probe", "cli_test", "ios_simulator_probe",
+    ])
+    atlas_attest.add_argument("--command", dest="probe_command")
+    atlas_attest.add_argument("--summary")
+    atlas_attest.add_argument("--exit-code", type=int, default=0)
+    atlas_attest.add_argument("--passed", type=int, default=0)
+    atlas_attest.add_argument("--duration-s", type=float, default=0.0)
+    atlas_attest.add_argument("--git-head", default="")
+    atlas_attest.add_argument("--env", default="")
+    atlas_attest.add_argument("--excerpt", default="")
+    atlas_attest.add_argument("--file", type=Path)
+    atlas_attest.add_argument("--approve", action="store_true")
+    atlas_bt = atlas_sub.add_parser("backtest")
+    atlas_bt.add_argument("--workspace", required=True)
     atlas_al = atlas_sub.add_parser("auto-learn")
     atlas_al.add_argument("al_action", choices=["enable", "disable", "status"])
     atlas_al.add_argument("--workspace")
@@ -1261,7 +1281,7 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
             return pr_collector_status(store, args.workspace)
         return run_pr_collector(
             store, args.workspace, provider=args.provider, path_prefix=args.path_prefix,
-            max_prs=args.max_prs, dry_run=args.dry_run,
+            max_prs=args.max_prs, max_seconds=args.max_seconds, dry_run=args.dry_run,
         )
     if args.command == "pr-retrospect":
         from .pr_distill_collector import detect_pr_provider
@@ -1288,6 +1308,8 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
             build_design_blueprint,
             pick_next_curriculum_slot,
             record_slot_exploration,
+            record_slot_runtime_probe,
+            run_pr_backtest_convergence,
             show_repo_atlas,
             show_repo_slot,
             sync_repo_atlas,
@@ -1311,6 +1333,23 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
                 claim_id=args.claim, solution_id=args.solution, runner_name=args.runner,
                 session=args.session, task=args.task, approve=args.approve,
             )
+        if args.atlas_action == "attest-runtime":
+            spec = read_json(args.file) if args.file else {}
+            return record_slot_runtime_probe(
+                store, args.workspace, args.slot,
+                kind=str(args.kind or spec.get("kind") or ""),
+                command=str(args.probe_command or spec.get("command") or ""),
+                summary=str(args.summary or spec.get("summary") or ""),
+                exit_code=int(spec.get("exit_code", args.exit_code)),
+                passed_count=int(args.passed or spec.get("passed_count") or 0),
+                duration_s=float(args.duration_s or spec.get("duration_s") or 0.0),
+                git_head=str(args.git_head or spec.get("git_head") or ""),
+                environment=str(args.env or spec.get("environment") or ""),
+                evidence_excerpt=str(args.excerpt or spec.get("evidence_excerpt") or ""),
+                approve=args.approve,
+            )
+        if args.atlas_action == "backtest":
+            return run_pr_backtest_convergence(store, args.workspace)
         if args.atlas_action == "auto-learn":
             from .repo_atlas_learner import (
                 atlas_auto_learn_status,

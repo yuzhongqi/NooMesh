@@ -41,6 +41,7 @@ from .repo_index import goal_terms
 REPO_ATLAS_SCHEMA = "llr.repo_atlas.v1"
 REPO_SLOT_SCHEMA = "llr.repo_slot.v1"
 DESIGN_BLUEPRINT_SCHEMA = "llr.design_blueprint.v1"
+CONVERGENCE_SCHEMA = "llr.repo_atlas_convergence.v1"
 
 MATURITY_STATES = (
     "EMPTY",
@@ -68,6 +69,24 @@ MATURITY_WEIGHTS = {
 }
 
 ARCHETYPES = ("mobile_app_sdk", "backend_service", "web_frontend", "runtime_cli_library")
+_EXECUTION_PROVENANCE_KINDS = frozenset({
+    "runtime_observation",
+    "validator_run",
+    "gradle_test",
+    "app_runtime_probe",
+    "execution",
+    "command_run",
+})
+_RUNTIME_PROBE_KINDS = (
+    "gradle_unit_test",
+    "robolectric_test",
+    "android_app_runtime",
+    "adb_probe",
+    "cli_test",
+    "ios_simulator_probe",
+)
+_TIER1_TEST_KINDS = frozenset({"gradle_unit_test", "robolectric_test", "cli_test", "runner", "claim"})
+_TIER2_APP_RUNTIME_KINDS = frozenset({"android_app_runtime", "adb_probe", "ios_simulator_probe"})
 _CUSTOM_SLOT_RE = re.compile(r"^custom:[a-z0-9][a-z0-9_-]{1,48}$")
 _CRITICIZED_NEG_RE = re.compile(
     r"\b(?:do\s+not\s+use|don't\s+use|avoid|never\s+(?:call|use)|instead\s+of|deprecated|legacy|prefer\s+\w+\s+over)\b",
@@ -679,13 +698,17 @@ def sync_repo_atlas(
             cb = {}
         spec = cb.get("spec") or {}
         prov = spec.get("provenance") or {}
+        prov_kind = str(prov.get("kind") or "").strip().lower()
+        # Only genuine execution-attested claims may count as runtime evidence (never static rule-audit docs!).
+        if prov_kind not in _EXECUTION_PROVENANCE_KINDS:
+            continue
         title = str(prov.get("title") or spec.get("statement") or r["id"])[:120]
         runtime_claims.append({
             "id": r["id"],
             "title": title,
             "statement": str(spec.get("statement") or "")[:200],
             "task_type": str(spec.get("task_type") or ""),
-            "provenance_kind": str(prov.get("kind") or ""),
+            "provenance_kind": prov_kind,
             "_raw": f"{title} {spec.get('statement', '')} {spec.get('task_type', '')}",
         })
 
@@ -724,7 +747,9 @@ def sync_repo_atlas(
             has_explored = bool(explored and str(explored.get("repo_delta") or "").strip())
             verified_runtime_refs = [
                 r for r in (prev_body.get("verified_runtime_refs") or ())
-                if isinstance(r, dict) and (r.get("claim_id") or r.get("solution_id") or r.get("event_id"))
+                if isinstance(r, dict) and (
+                    r.get("claim_id") or r.get("solution_id") or r.get("event_id") or r.get("probe_id")
+                )
             ]
             observed_commands = [
                 c for c in (prev_body.get("observed_commands") or ())
@@ -945,7 +970,7 @@ def sync_repo_atlas(
                 "verified_memos": slot_memos,
                 "runtime_claims": slot_claims,
                 "verified_solutions": slot_solutions,
-                "verified_runtime_refs": verified_runtime_refs[:6],
+                "verified_runtime_refs": verified_runtime_refs[:12],
                 "observed_commands": observed_commands if sid == "build_test_verify" else [],
                 "build_test_hints": slot_build_hints,
                 "counts": {
@@ -1713,7 +1738,7 @@ def verify_atlas_slot_runtime(
     refs = [r for r in (body.get("verified_runtime_refs") or ()) if isinstance(r, dict)]
     refs = [r for r in refs if r.get("claim_id") != new_ref.get("claim_id") or not new_ref.get("claim_id")]
     refs.insert(0, new_ref)
-    body["verified_runtime_refs"] = refs[:6]
+    body["verified_runtime_refs"] = refs[:12]
     with store.transaction():
         store.db.execute(
             "UPDATE repo_knowledge_slots SET body=?, verified_at=?, updated_at=? WHERE workspace=? AND slot_id=?",
@@ -1721,5 +1746,470 @@ def verify_atlas_slot_runtime(
         )
     sync_repo_atlas(store, workspace, slot_ids=[clean_slot])
     return show_repo_slot(store, workspace, clean_slot)
+
+
+def record_slot_runtime_probe(
+    store: Store,
+    workspace: str,
+    slot_id: str,
+    *,
+    kind: str,
+    command: str,
+    summary: str,
+    exit_code: int = 0,
+    passed_count: int = 0,
+    duration_s: float = 0.0,
+    git_head: str = "",
+    environment: str = "",
+    evidence_excerpt: str = "",
+    approve: bool = False,
+) -> Dict[str, Any]:
+    """Attest a real executed Tier-R1 (Gradle/unit/CLI test) or Tier-R2 (live Emulator/ADB App Runtime) probe onto a slot."""
+    identifier(workspace, "Workspace")
+    load_policy(store, workspace)
+    require(approve, "Explicit --approve is required to attest runtime verification evidence")
+    clean_slot = (slot_id or "").strip().lower()
+    clean_kind = (kind or "").strip().lower()
+    require(clean_kind in _RUNTIME_PROBE_KINDS,
+            f"Unsupported runtime probe kind '{clean_kind}'. Allowed: {', '.join(_RUNTIME_PROBE_KINDS)}")
+    require(int(exit_code) == 0, "Only passing runtime executions (exit_code == 0) may promote a slot to RUNTIME_VERIFIED")
+    require(isinstance(command, str) and 3 <= len(command.strip()) <= 320,
+            "command must be 3-320 characters describing the exact executed command or probe")
+    require(isinstance(summary, str) and 8 <= len(summary.strip()) <= 600,
+            "summary must be 8-600 characters summarizing what was empirically verified at runtime")
+
+    row = store.db.execute(
+        "SELECT * FROM repo_knowledge_slots WHERE workspace=? AND slot_id=?",
+        (workspace, clean_slot),
+    ).fetchone()
+    if row is None:
+        sync_repo_atlas(store, workspace)
+        row = store.db.execute(
+            "SELECT * FROM repo_knowledge_slots WHERE workspace=? AND slot_id=?",
+            (workspace, clean_slot),
+        ).fetchone()
+    require(row is not None, f"Unknown slot_id '{clean_slot}' for workspace '{workspace}'")
+
+    key = privacy_key(store)
+    clean_cmd = str(sanitize(" ".join(command.strip().split()), key)[0])[:280]
+    clean_summary = str(sanitize(summary.strip(), key)[0])[:520]
+    clean_env = str(sanitize((environment or "").strip(), key)[0])[:160]
+    clean_excerpt = str(sanitize((evidence_excerpt or "").strip(), key)[0])[:600]
+    clean_head = (git_head or "").strip()[:40]
+    stamp = now()
+    tier = "tier2_app_runtime" if clean_kind in _TIER2_APP_RUNTIME_KINDS else "tier1_unit_test"
+    probe_id = "rt-" + digest(f"{workspace}|{clean_slot}|{clean_kind}|{clean_cmd}".encode("utf-8"))[:12]
+
+    new_ref: Dict[str, Any] = {
+        "probe_id": probe_id,
+        "kind": clean_kind,
+        "tier": tier,
+        "command": clean_cmd,
+        "exit_code": 0,
+        "passed_count": max(0, int(passed_count or 0)),
+        "duration_s": round(max(0.0, float(duration_s or 0.0)), 2),
+        "git_head": clean_head,
+        "environment": clean_env,
+        "summary": clean_summary,
+        "evidence_excerpt": clean_excerpt,
+        "verified_at": stamp,
+    }
+
+    body = json.loads(row["body"]) if row["body"] else {}
+    refs = [r for r in (body.get("verified_runtime_refs") or ()) if isinstance(r, dict)]
+    refs = [r for r in refs if r.get("probe_id") != probe_id]
+    refs.insert(0, new_ref)
+    body["verified_runtime_refs"] = refs[:12]
+    with store.transaction():
+        store.db.execute(
+            "UPDATE repo_knowledge_slots SET body=?, verified_at=?, updated_at=? WHERE workspace=? AND slot_id=?",
+            (canonical(body), stamp, stamp, workspace, clean_slot),
+        )
+    sync_repo_atlas(store, workspace, slot_ids=[clean_slot])
+    return show_repo_slot(store, workspace, clean_slot)
+
+
+def _convergence_meta_key(workspace: str) -> str:
+    return f"atlas_convergence:{workspace}"
+
+
+def run_pr_backtest_convergence(store: Store, workspace: str) -> Dict[str, Any]:
+    """Deterministically evaluate 3-axis convergence: Whole-Repo Architecture Graph, Large-Scale PR Backtest, and Real App Runtime."""
+    identifier(workspace, "Workspace")
+    store.workspace(workspace)
+
+    atlas = show_repo_atlas(store, workspace)
+    if not atlas.get("synced"):
+        atlas = sync_repo_atlas(store, workspace)
+
+    archetype = str(atlas.get("archetype") or detect_repo_archetype(store, workspace))
+    slot_rows = store.db.execute(
+        "SELECT slot_id, title, maturity, confidence, body, verified_at "
+        "FROM repo_knowledge_slots WHERE workspace=? ORDER BY slot_id",
+        (workspace,),
+    ).fetchall()
+
+    horizontal_slots: List[Dict[str, Any]] = []
+    subsystem_slots: List[Dict[str, Any]] = []
+    explored_profiles: List[Dict[str, Any]] = []
+    seam_index: Dict[str, List[Dict[str, str]]] = {}
+    probe_ledger: List[Dict[str, Any]] = []
+    tier1_probes = 0
+    tier2_probes = 0
+    runtime_verified_slots = 0
+
+    for r in slot_rows:
+        sid = str(r["slot_id"])
+        mat = str(r["maturity"])
+        body = json.loads(r["body"]) if r["body"] else {}
+        explored = body.get("explored") if isinstance(body.get("explored"), dict) else None
+        has_explored = bool(body.get("has_explored_delta") and explored)
+        is_custom = sid.startswith("custom:")
+        entry = {
+            "slot_id": sid,
+            "title": str(r["title"]),
+            "maturity": mat,
+            "has_explored": has_explored,
+        }
+        if is_custom:
+            subsystem_slots.append(entry)
+        else:
+            horizontal_slots.append(entry)
+
+        if mat == "RUNTIME_VERIFIED":
+            runtime_verified_slots += 1
+
+        # Collect genuine Tier R1 / Tier R2 attested runtime proofs.
+        for ref in (body.get("verified_runtime_refs") or ()):
+            if not isinstance(ref, dict):
+                continue
+            rkind = str(ref.get("kind") or "")
+            if rkind in _TIER2_APP_RUNTIME_KINDS:
+                tier2_probes += 1
+            elif rkind in _TIER1_TEST_KINDS:
+                tier1_probes += 1
+            probe_ledger.append({
+                "slot_id": sid,
+                "slot_title": str(r["title"]),
+                "probe_id": str(ref.get("probe_id") or ref.get("claim_id") or ref.get("event_id") or ""),
+                "kind": rkind,
+                "tier": str(ref.get("tier") or ("tier2_app_runtime" if rkind in _TIER2_APP_RUNTIME_KINDS else "tier1_unit_test")),
+                "command": str(ref.get("command") or ref.get("runner") or ref.get("claim_id") or "")[:200],
+                "passed_count": int(ref.get("passed_count") or 0),
+                "duration_s": float(ref.get("duration_s") or 0.0),
+                "git_head": str(ref.get("git_head") or ""),
+                "environment": str(ref.get("environment") or ""),
+                "summary": str(ref.get("summary") or "")[:280],
+                "verified_at": str(ref.get("verified_at") or r["verified_at"] or ""),
+            })
+
+        if has_explored and explored:
+            seams = [s for s in (explored.get("authoritative_seams") or ()) if isinstance(s, dict)]
+            legacy = [x for x in (explored.get("legacy_do_not_copy") or ()) if isinstance(x, dict)]
+            exemplars = [str(x) for x in (explored.get("canonical_exemplars") or ()) if isinstance(x, str)]
+            cand_mods = [str(m) for m in (body.get("candidate_modules") or ()) if isinstance(m, str)]
+            kws = [str(k).lower() for k in (body.get("keywords") or ()) if isinstance(k, str)]
+            profile_text = " ".join([
+                sid, str(r["title"]),
+                str(explored.get("repo_delta") or ""),
+                str(explored.get("why_special") or ""),
+                " ".join(str(s.get("symbol") or "") + " " + str(s.get("path") or "") for s in seams),
+                " ".join(str(x.get("symbol") or "") + " " + str(x.get("reason") or "") for x in legacy),
+                " ".join(exemplars),
+                " ".join(cand_mods),
+                " ".join(kws),
+            ])
+            explored_profiles.append({
+                "slot_id": sid,
+                "title": str(r["title"]),
+                "tokens": _tokenize_text(profile_text),
+                "raw": profile_text.lower(),
+                "keywords": tuple(kws),
+                "modules": {m.lower() for m in cand_mods},
+                "exemplar_dirs": {str(Path(p).parent).lower() for p in exemplars if "/" in p},
+                "categories": set(next((t["categories"] for t in SLOT_TEMPLATES.get(archetype, ()) if t["slot_id"] == sid), ())),
+            })
+            for s in seams:
+                sym = str(s.get("symbol") or "").strip()
+                if len(sym) >= 5:
+                    seam_index.setdefault(sym.lower(), []).append({
+                        "slot_id": sid,
+                        "symbol": sym,
+                        "path": str(s.get("path") or ""),
+                    })
+
+    # Active rulepack regex patterns also count as encoded architectural knowledge.
+    rulepack_patterns: List[re.Pattern] = []
+    for r in store.db.execute(
+        "SELECT id, body FROM rulepacks WHERE workspace=? AND lifecycle='active'", (workspace,),
+    ).fetchall():
+        try:
+            sp = json.loads(r["body"]) if r["body"] else {}
+        except ValueError:
+            sp = {}
+        for rule in sp.get("rules") or ():
+            pat = str(rule.get("forbidden_regex") or "").strip()
+            if pat:
+                try:
+                    rulepack_patterns.append(re.compile(pat))
+                except re.error:
+                    pass
+
+    # Axis 1: Whole-Repo Architecture Graph coverage.
+    indexed_files = int(store.db.execute(
+        "SELECT COUNT(*) FROM repo_files WHERE workspace=?", (workspace,),
+    ).fetchone()[0])
+    modules_count = int(store.db.execute(
+        "SELECT COUNT(*) FROM repo_modules WHERE workspace=?", (workspace,),
+    ).fetchone()[0])
+    module_deps_count = int(store.db.execute(
+        "SELECT COUNT(*) FROM repo_module_deps WHERE workspace=?", (workspace,),
+    ).fetchone()[0])
+    priors_populated = 0
+    known_prior_modules: Set[str] = set()
+    for r in store.db.execute(
+        "SELECT module_key, body FROM repo_module_priors WHERE workspace=?", (workspace,),
+    ).fetchall():
+        try:
+            pb = json.loads(r["body"]) if r["body"] else {}
+        except ValueError:
+            pb = {}
+        if pb.get("authoritative_internal_apis") or pb.get("canonical_exemplars"):
+            priors_populated += 1
+            known_prior_modules.add(str(r["module_key"]).lower())
+
+    horiz_total = len(horizontal_slots)
+    horiz_explored = sum(1 for s in horizontal_slots if s["has_explored"])
+    sub_explored = sum(1 for s in subsystem_slots if s["has_explored"])
+    priors_pct = round((priors_populated / float(modules_count)) * 100.0, 1) if modules_count else 100.0
+    horiz_pct = round((horiz_explored / float(horiz_total)) * 100.0, 1) if horiz_total else 0.0
+    sub_bonus = 100.0 if (modules_count < 15 or sub_explored >= 4) else round((sub_explored / 4.0) * 100.0, 1)
+    axis1_score = round(horiz_pct * 0.5 + priors_pct * 0.3 + sub_bonus * 0.2, 1)
+    axis1_passed = (horiz_total > 0 and horiz_explored == horiz_total and priors_pct >= 75.0 and (modules_count < 15 or sub_explored >= 4))
+
+    # Axis 2: Large-Scale PR Backtest & Blind-Spot Convergence.
+    pair_rows = store.db.execute(
+        "SELECT pair_id, source_review_id, module_key, path, category, completed_at, body "
+        "FROM repo_preference_pairs WHERE workspace=? AND lifecycle='active' "
+        "ORDER BY completed_at ASC, created_at ASC",
+        (workspace,),
+    ).fetchall()
+    feedback_prs = {
+        str(r["review_id"]) for r in store.db.execute(
+            "SELECT DISTINCT review_id FROM review_feedback_items WHERE workspace=?", (workspace,),
+        ).fetchall() if r["review_id"]
+    }
+    pair_prs = {str(r["source_review_id"]) for r in pair_rows if r["source_review_id"]}
+    distinct_prs = len(feedback_prs | pair_prs)
+    total_feedback_items = int(store.db.execute(
+        "SELECT COUNT(*) FROM review_feedback_items WHERE workspace=?", (workspace,),
+    ).fetchone()[0])
+
+    covered_flags: List[bool] = []
+    mod_touched = 0
+    mod_covered = 0
+    blind_clusters: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    contradictions: List[Dict[str, Any]] = []
+    seen_contradictions: Set[Tuple[str, str]] = set()
+
+    for pr_row in pair_rows:
+        try:
+            pb = json.loads(pr_row["body"]) if pr_row["body"] else {}
+        except ValueError:
+            pb = {}
+        mkey = str(pr_row["module_key"] or "").strip()
+        rel_path = str(pr_row["path"] or "").strip()
+        cat = str(pr_row["category"] or "general").strip().lower()
+        crit = str(pb.get("critique") or pb.get("principle") or "")
+        rej = str(pb.get("rejected_snippet") or "")
+        cho = str(pb.get("chosen_snippet") or "")
+        raw_pair = f"{mkey} {rel_path} {cat} {crit} {rej[:180]} {cho[:180]}".lower()
+        ptoks = _tokenize_text(raw_pair)
+
+        if mkey:
+            mod_touched += 1
+            if mkey.lower() in known_prior_modules:
+                mod_covered += 1
+
+        # Contradiction check: did a newer merged PR explicitly reject a symbol we declared as an authoritative seam?
+        if _CRITICIZED_NEG_RE.search(crit):
+            for m_sym in _CODE_SYMBOL_RE.finditer(crit):
+                cand_sym = m_sym.group(1)
+                if cand_sym.lower() in seam_index:
+                    for hit in seam_index[cand_sym.lower()]:
+                        ckey = (hit["slot_id"], hit["symbol"])
+                        if ckey not in seen_contradictions:
+                            seen_contradictions.add(ckey)
+                            contradictions.append({
+                                "slot_id": hit["slot_id"],
+                                "symbol": hit["symbol"],
+                                "pr_id": str(pr_row["source_review_id"] or ""),
+                                "path": rel_path,
+                                "critique": crit[:200],
+                            })
+
+        # Alignment check: is this PR review critique covered by an explored slot or active rulepack?
+        is_covered = any(rx.search(rej) for rx in rulepack_patterns) if rej else False
+        if not is_covered:
+            for prof in explored_profiles:
+                score = 0.0
+                if cat and cat in prof["categories"]:
+                    score += 2.0
+                if mkey and mkey.lower() in prof["modules"]:
+                    score += 2.0
+                if rel_path:
+                    rdir = str(Path(rel_path).parent).lower()
+                    if any(rdir.startswith(ed) or ed.startswith(rdir) for ed in prof["exemplar_dirs"]):
+                        score += 1.5
+                overlap = len(ptoks & prof["tokens"])
+                if overlap >= 3:
+                    score += min(overlap * 0.6, 3.0)
+                if prof["keywords"]:
+                    score += min(_keyword_score(ptoks, raw_pair, prof["keywords"]) * 0.5, 2.5)
+                if score >= 3.0:
+                    is_covered = True
+                    break
+
+        covered_flags.append(is_covered)
+        if not is_covered:
+            bkey = (mkey or "(unscoped)", cat or "general")
+            cl = blind_clusters.setdefault(bkey, {
+                "module_key": bkey[0],
+                "category": bkey[1],
+                "count": 0,
+                "pr_ids": [],
+                "sample_paths": [],
+                "sample_critique": crit[:180],
+            })
+            cl["count"] += 1
+            pid = str(pr_row["source_review_id"] or "")
+            if pid and pid not in cl["pr_ids"] and len(cl["pr_ids"]) < 5:
+                cl["pr_ids"].append(pid)
+            if rel_path and rel_path not in cl["sample_paths"] and len(cl["sample_paths"]) < 3:
+                cl["sample_paths"].append(rel_path)
+
+    total_pairs = len(covered_flags)
+    covered_count = sum(1 for x in covered_flags if x)
+    alignment_pct = round((covered_count / float(total_pairs)) * 100.0, 1) if total_pairs else 0.0
+    mod_cov_pct = round((mod_covered / float(mod_touched)) * 100.0, 1) if mod_touched else 100.0
+    mid = total_pairs // 2
+    earliest_pct = round((sum(1 for x in covered_flags[:mid] if x) / float(mid)) * 100.0, 1) if mid else alignment_pct
+    latest_pct = round((sum(1 for x in covered_flags[mid:] if x) / float(total_pairs - mid)) * 100.0, 1) if (total_pairs - mid) else alignment_pct
+    top_blind_spots = sorted(blind_clusters.values(), key=lambda c: (-c["count"], c["module_key"]))[:8]
+    axis2_passed = (distinct_prs >= 100 and alignment_pct >= 75.0 and len(contradictions) == 0)
+
+    # Axis 3: Real Executed App Runtime Verification (Tier R1 unit/build + Tier R2 live App Runtime).
+    total_slots = len(slot_rows)
+    rt_pct = round((runtime_verified_slots / float(total_slots)) * 100.0, 1) if total_slots else 0.0
+    needs_tier2 = archetype == "mobile_app_sdk"
+    axis3_passed = (
+        total_slots > 0
+        and rt_pct >= 80.0
+        and tier1_probes >= 1
+        and (tier2_probes >= 1 if needs_tier2 else True)
+    )
+    probe_ledger.sort(key=lambda x: str(x.get("verified_at") or ""), reverse=True)
+
+    blocking_reasons: List[str] = []
+    if not axis1_passed:
+        if horiz_explored < horiz_total:
+            blocking_reasons.append(f"周期表尚有 {horiz_total - horiz_explored} 格未完成源码精读")
+        if priors_pct < 75.0:
+            blocking_reasons.append(f"模块架构先验覆盖率 {priors_pct}% < 75%")
+        if modules_count >= 15 and sub_explored < 4:
+            blocking_reasons.append(f"大仓垂直子系统深度图谱仅 {sub_explored}/4+")
+    if not axis2_passed:
+        if distinct_prs < 100:
+            blocking_reasons.append(f"已验证真实 PR 数 {distinct_prs} < 100（需继续大批量回采）")
+        if alignment_pct < 75.0:
+            blocking_reasons.append(f"PR Review 回测覆盖率 {alignment_pct}% < 75%（存在未收敛盲区）")
+        if contradictions:
+            blocking_reasons.append(f"发现 {len(contradictions)} 条权威入口与新合并 PR 存在矛盾")
+    if not axis3_passed:
+        if rt_pct < 80.0:
+            blocking_reasons.append(f"真实运行实证槽位 {runtime_verified_slots}/{total_slots} ({rt_pct}%) < 80%")
+        if tier1_probes < 1:
+            blocking_reasons.append("缺少 Tier R1 真实构建/单测运行实证")
+        if needs_tier2 and tier2_probes < 1:
+            blocking_reasons.append("缺少 Tier R2 真机/模拟器 App Runtime 运行探针实证")
+
+    if axis1_passed and axis2_passed and axis3_passed:
+        verdict = "CONVERGED"
+    elif axis1_passed and axis2_passed:
+        verdict = "RUNTIME_VERIFYING"
+    elif axis1_passed:
+        verdict = "PR_CONVERGING"
+    else:
+        verdict = "EXPLORING"
+
+    report: Dict[str, Any] = {
+        "schema": CONVERGENCE_SCHEMA,
+        "workspace": workspace,
+        "archetype": archetype,
+        "evaluated_at": now(),
+        "verdict": verdict,
+        "blocking_reasons": blocking_reasons,
+        "axis_1_architecture": {
+            "horizontal_explored": horiz_explored,
+            "horizontal_total": horiz_total,
+            "subsystem_explored": sub_explored,
+            "subsystem_total": len(subsystem_slots),
+            "indexed_files": indexed_files,
+            "modules_count": modules_count,
+            "module_deps_count": module_deps_count,
+            "priors_populated": priors_populated,
+            "priors_coverage_pct": priors_pct,
+            "score_pct": axis1_score,
+            "passed": axis1_passed,
+        },
+        "axis_2_pr_verification": {
+            "distinct_prs": distinct_prs,
+            "total_active_pairs": total_pairs,
+            "total_feedback_items": total_feedback_items,
+            "module_coverage_pct": mod_cov_pct,
+            "critique_alignment_pct": alignment_pct,
+            "earliest_window_pct": earliest_pct,
+            "latest_window_pct": latest_pct,
+            "contradiction_count": len(contradictions),
+            "contradictions": contradictions[:10],
+            "blind_spot_clusters": top_blind_spots,
+            "passed": axis2_passed,
+        },
+        "axis_3_app_runtime": {
+            "runtime_verified_slots": runtime_verified_slots,
+            "total_slots": total_slots,
+            "runtime_verified_pct": rt_pct,
+            "tier1_test_probes": tier1_probes,
+            "tier2_app_runtime_probes": tier2_probes,
+            "requires_tier2": needs_tier2,
+            "probe_ledger": probe_ledger[:30],
+            "passed": axis3_passed,
+        },
+        "model_calls": 0,
+    }
+
+    with store.transaction():
+        store.db.execute(
+            "INSERT INTO state (key, value) VALUES (?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_convergence_meta_key(workspace), canonical(report)),
+        )
+    return report
+
+
+def load_atlas_convergence(store: Store, workspace: str) -> Dict[str, Any]:
+    """Load persisted 3-axis convergence scorecard or compute it fresh when absent."""
+    row = store.db.execute(
+        "SELECT value FROM state WHERE key=?", (_convergence_meta_key(workspace),),
+    ).fetchone()
+    if row and row["value"]:
+        try:
+            data = json.loads(row["value"])
+            if isinstance(data, dict) and data.get("schema") == CONVERGENCE_SCHEMA:
+                return data
+        except ValueError:
+            pass
+    return run_pr_backtest_convergence(store, workspace)
+
 
 

@@ -638,6 +638,121 @@ class RepoAtlasPeriodicTableTests(unittest.TestCase):
         )
         self.assertIn("feature_flags", [s["slot_id"] for s in bp_cg["matched_slots"]])
 
+    def test_honest_runtime_promotion_tier_probes_and_3axis_pr_backtest_convergence(self):
+        from local_learning_runtime.repo_atlas import (
+            record_slot_runtime_probe,
+            run_pr_backtest_convergence,
+        )
+
+        # 1) Static manual audit claims (non-execution provenance) must NEVER inflate a slot to RUNTIME_VERIFIED!
+        with self.store.transaction():
+            self.store.db.execute(
+                "INSERT INTO claims (id, version, body, updated_at) VALUES (?,?,?,?)",
+                (
+                    "static-audit-di-rule",
+                    1,
+                    json.dumps({
+                        "lifecycle": "active",
+                        "spec": {
+                            "workspace": "sample-mobile/android",
+                            "task_type": "architecture-audit",
+                            "statement": "Dependency injection wiring hilt dagger module boundary factory guideline",
+                            "provenance": {"kind": "manual_audit", "title": "Static DI wiring audit"},
+                        },
+                    }),
+                    "2026-12-01T00:00:00+00:00",
+                ),
+            )
+        record_slot_exploration(
+            self.store,
+            "sample-mobile/android",
+            "di_wiring",
+            repo_delta="Modules are wired via custom BannerHost factory rather than app-wide Hilt.",
+            authoritative_seams=[{"symbol": "BannerHost", "path": "ui/src/main/kotlin/com/demo/ui/BannerHost.kt", "role": "Host"}],
+            anchors=[{"path": "ui/src/main/kotlin/com/demo/ui/BannerHost.kt", "symbols": ["class BannerHost"]}],
+        )
+        di_slot = show_repo_slot(self.store, "sample-mobile/android", "di_wiring")
+        self.assertNotEqual(di_slot["maturity"], "RUNTIME_VERIFIED")
+        self.assertEqual(di_slot["detail"]["runtime_claims"], [])
+
+        # 2) Attesting a real Tier R1 Gradle test & Tier R2 Android App Runtime probe requires approve + exit_code==0.
+        with self.assertRaises(RuntimeErrorBase):
+            record_slot_runtime_probe(
+                self.store, "sample-mobile/android", "di_wiring",
+                kind="gradle_unit_test", command="./gradlew :feature-banner:testDebugUnitTest",
+                summary="Banner DI test failed", exit_code=1, approve=True,
+            )
+        with self.assertRaises(RuntimeErrorBase):
+            record_slot_runtime_probe(
+                self.store, "sample-mobile/android", "di_wiring",
+                kind="gradle_unit_test", command="./gradlew :feature-banner:testDebugUnitTest",
+                summary="Banner DI test passed", exit_code=0, approve=False,
+            )
+        r1 = record_slot_runtime_probe(
+            self.store, "sample-mobile/android", "di_wiring",
+            kind="gradle_unit_test",
+            command="./gradlew :feature-banner:testDebugUnitTest",
+            summary="Verified BannerController DI factory wiring via Robolectric unit test.",
+            exit_code=0, passed_count=12, duration_s=8.4, git_head="abc12345",
+            environment="JDK17-Robolectric", approve=True,
+        )
+        self.assertEqual(r1["maturity"], "RUNTIME_VERIFIED")
+        r2 = dispatch(
+            self.store,
+            parser().parse_args([
+                "--home", str(self.store.home), "repo-atlas", "attest-runtime",
+                "--workspace", "sample-mobile/android",
+                "--slot", "di_wiring",
+                "--kind", "android_app_runtime",
+                "--command", "adb shell am start -W com.sample/.MainActivity",
+                "--summary", "Verified cold-boot activity launch and module wiring live on API 35 emulator.",
+                "--passed", "1", "--duration-s", "2.1", "--env", "API35-Emulator", "--approve",
+            ]),
+        )
+        self.assertEqual(r2["maturity"], "RUNTIME_VERIFIED")
+        self.assertEqual(len(r2["detail"]["verified_runtime_refs"]), 2)
+
+        # 3) Custom vertical subsystem slot + PR backtest convergence engine.
+        record_slot_exploration(
+            self.store,
+            "sample-mobile/android",
+            "custom:sub_banner_subsystem",
+            title="Banner 垂直子系统",
+            question="Banner 子系统的核心入口与约束是什么？",
+            keywords=["banner", "host", "ui"],
+            repo_delta="Banner subsystem routes through BannerHost instead of legacy GlobalBannerSingleton.",
+            authoritative_seams=[{"symbol": "BannerHost", "path": "ui/src/main/kotlin/com/demo/ui/BannerHost.kt", "role": "Entry"}],
+            anchors=[{"path": "ui/src/main/kotlin/com/demo/ui/BannerHost.kt", "symbols": ["class BannerHost"]}],
+            custom=True,
+        )
+        bt = dispatch(
+            self.store,
+            parser().parse_args([
+                "--home", str(self.store.home), "repo-atlas", "backtest",
+                "--workspace", "sample-mobile/android",
+            ]),
+        )
+        self.assertEqual(bt["schema"], "llr.repo_atlas_convergence.v1")
+        self.assertEqual(bt["axis_1_architecture"]["subsystem_explored"], 1)
+        self.assertGreaterEqual(bt["axis_3_app_runtime"]["tier1_test_probes"], 1)
+        self.assertGreaterEqual(bt["axis_3_app_runtime"]["tier2_app_runtime_probes"], 1)
+        self.assertEqual(bt["verdict"], "EXPLORING")
+        self.assertTrue(bt["blocking_reasons"])
+
+        # Exported HTML atlas embeds the 3-axis convergence payload cleanly.
+        out_html = self.root / "sample-conv-atlas.html"
+        dispatch(
+            self.store,
+            parser().parse_args([
+                "--home", str(self.store.home), "repo-atlas", "open",
+                "--workspace", "sample-mobile/android",
+                "--output", str(out_html), "--no-open",
+            ]),
+        )
+        html = out_html.read_text(encoding="utf-8")
+        self.assertIn("诚实三轴收敛验收", html)
+        self.assertIn("Tier R2 · App Runtime", html)
+
 
 if __name__ == "__main__":
     unittest.main()

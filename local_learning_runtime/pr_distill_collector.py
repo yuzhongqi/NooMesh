@@ -41,7 +41,7 @@ from .repo_reviews import normalize_ado_pr, normalize_github_pr
 SUPPORTED_PROVIDERS = ("github", "ado")
 DEFAULT_MAX_PRS = 15
 DEFAULT_MAX_SECONDS = 65
-MAX_PROCESSED_RING = 500
+MAX_PROCESSED_RING = 1000
 _ADO_RESOURCE_ID = "499b84ac-1321-427f-aa17-267ca6975798"
 
 _GH_REMOTE_RE = re.compile(r"(?:github\.com[:/])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", re.I)
@@ -607,51 +607,70 @@ def _fetch_ado_merged_prs(
             if isinstance(data, dict):
                 raw_prs.append(data)
     else:
-        # Fast path for monorepos: query commits scoped strictly to `path_prefix` and batch-resolve PRs.
+        # Fast path for monorepos: query commits scoped strictly to `path_prefix` with $skip pagination and batch-resolve PRs.
         if clean_prefix and token and not (deadline and time.monotonic() >= deadline):
-            commit_limit = min(max(max_prs * 3, 30), 100)
-            q = urllib.parse.urlencode({
-                "searchCriteria.itemPath": "/" + clean_prefix,
-                "$top": str(commit_limit),
-                "api-version": "7.1",
-            })
-            commits_resp, c_err, c_msg = _ado_api_json(
-                f"{repo_api}/commits?{q}",
-                token=token, cwd=git_root, timeout=_req_timeout(20),
-            )
-            if c_err in ("SKIPPED_AUTH_REQUIRED", "SKIPPED_OFFLINE"):
-                return [], c_err, c_msg
-            commits = list(commits_resp.get("value") or ()) if (not c_err and isinstance(commits_resp, dict)) else []
-            shas = [str(c.get("commitId") or "") for c in commits if isinstance(c, dict) and c.get("commitId")]
+            commit_cap = min(max(max_prs * 3, 30), 600)
+            page_size = min(commit_cap, 100)
             seen_pids: Set[str] = set()
-            for start in range(0, len(shas), 50):
+            unprocessed_found = 0
+            for skip_offset in range(0, commit_cap, page_size):
                 if deadline and time.monotonic() >= deadline:
                     break
-                chunk = shas[start:start + 50]
-                prq_resp, q_err, _ = _ado_api_json(
-                    f"{repo_api}/pullrequestquery?api-version=7.1",
-                    token=token, cwd=git_root, method="POST",
-                    body={"queries": [{"type": "lastMergeCommit", "items": chunk}]},
-                    timeout=_req_timeout(20),
-                )
-                if q_err or not isinstance(prq_resp, dict):
+                if unprocessed_found >= max_prs:
                     break
-                res_list = prq_resp.get("results") or []
-                mapping = res_list[0] if (res_list and isinstance(res_list[0], dict)) else {}
-                for sha in chunk:
-                    for pr in mapping.get(sha) or ():
-                        if not isinstance(pr, dict):
-                            continue
-                        pid = pr.get("pullRequestId")
-                        if pid is None:
-                            continue
-                        pid_str = str(pid)
-                        if pid_str in seen_pids:
-                            continue
-                        if str(pr.get("status") or "").lower() != "completed":
-                            continue
-                        seen_pids.add(pid_str)
-                        raw_prs.append(pr)
+                batch_top = min(page_size, commit_cap - skip_offset)
+                q_params = {
+                    "searchCriteria.itemPath": "/" + clean_prefix,
+                    "$top": str(batch_top),
+                    "api-version": "7.1",
+                }
+                if skip_offset > 0:
+                    q_params["$skip"] = str(skip_offset)
+                q = urllib.parse.urlencode(q_params)
+                commits_resp, c_err, c_msg = _ado_api_json(
+                    f"{repo_api}/commits?{q}",
+                    token=token, cwd=git_root, timeout=_req_timeout(20),
+                )
+                if c_err in ("SKIPPED_AUTH_REQUIRED", "SKIPPED_OFFLINE"):
+                    if raw_prs:
+                        break
+                    return [], c_err, c_msg
+                commits = list(commits_resp.get("value") or ()) if (not c_err and isinstance(commits_resp, dict)) else []
+                if not commits:
+                    break
+                shas = [str(c.get("commitId") or "") for c in commits if isinstance(c, dict) and c.get("commitId")]
+                for start in range(0, len(shas), 50):
+                    if deadline and time.monotonic() >= deadline:
+                        break
+                    chunk = shas[start:start + 50]
+                    prq_resp, q_err, _ = _ado_api_json(
+                        f"{repo_api}/pullrequestquery?api-version=7.1",
+                        token=token, cwd=git_root, method="POST",
+                        body={"queries": [{"type": "lastMergeCommit", "items": chunk}]},
+                        timeout=_req_timeout(20),
+                    )
+                    if q_err or not isinstance(prq_resp, dict):
+                        break
+                    res_list = prq_resp.get("results") or []
+                    mapping = res_list[0] if (res_list and isinstance(res_list[0], dict)) else {}
+                    for sha in chunk:
+                        for pr in mapping.get(sha) or ():
+                            if not isinstance(pr, dict):
+                                continue
+                            pid = pr.get("pullRequestId")
+                            if pid is None:
+                                continue
+                            pid_str = str(pid)
+                            if pid_str in seen_pids:
+                                continue
+                            if str(pr.get("status") or "").lower() != "completed":
+                                continue
+                            seen_pids.add(pid_str)
+                            raw_prs.append(pr)
+                            if pid_str not in processed_ids:
+                                unprocessed_found += 1
+                if len(commits) < batch_top:
+                    break
             if raw_prs:
                 path_scoped_discovery = True
 
@@ -1046,7 +1065,7 @@ def run_pr_collector(
     """Run one bounded incremental PR review -> DPO distillation pass for `workspace`."""
     identifier(workspace, "Workspace")
     load_policy(store, workspace)
-    require(type(max_prs) is int and 1 <= max_prs <= 50, "max_prs must be an integer 1-50")
+    require(type(max_prs) is int and 1 <= max_prs <= 200, "max_prs must be an integer 1-200")
     ws_rec = store.workspace(workspace)
     ws_root = Path(ws_rec["root"]).expanduser().resolve()
     if not ws_root.is_dir():
@@ -1064,7 +1083,7 @@ def run_pr_collector(
         }
     resolved_prefix = (meta.get("path_prefix") or "") if path_prefix is None else path_prefix.strip("/")
     repo_slug = meta.get("repo_slug") or workspace
-    budget_sec = max(10, min(180, int(max_seconds)))
+    budget_sec = max(10, min(300, int(max_seconds)))
     start_mono = time.monotonic()
     deadline = start_mono + budget_sec
     # High-priority sweep of the user's own watched PRs sharing one bounded wall-clock deadline.
