@@ -107,6 +107,14 @@ class ChangeImpactV2Tests(unittest.TestCase):
             "package demo\n"
             "class DelegatedLogger(private val inner: TelemetryLogger) : TelemetryLogger by inner\n",
         )
+        # Consumer class that injects TelemetryLogger but does NOT implement it -> MUST NOT false-positive!
+        self._write(
+            "core/ChatRepositoryConsumer.kt",
+            "package demo\n"
+            "class ChatRepositoryConsumer(private val logger: TelemetryLogger) : AutoCloseable {\n"
+            "    override fun close() {}\n"
+            "}\n",
+        )
         # Private constructor data class + split StateFlow + unguarded onShown/dismiss race
         self._write(
             "core/BillingBannerState.kt",
@@ -155,6 +163,7 @@ class ChangeImpactV2Tests(unittest.TestCase):
         dec_hits = [v["decorator"] for v in impact["violations"] if v["rule"] == "v2_decorator_default_method_drop"]
         self.assertIn("NamedDecoratorLogger", dec_hits)
         self.assertNotIn("DelegatedLogger", dec_hits)
+        self.assertNotIn("ChatRepositoryConsumer", dec_hits)
 
     def test_blueprint_keeps_all_matched_slots_under_budget_and_surfaces_federated_siblings(self):
         host_dir = self.root / "host"
