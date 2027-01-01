@@ -151,7 +151,7 @@ SLOT_TEMPLATES: Dict[str, Tuple[Dict[str, Any], ...]] = {
         _slot_def(
             "feature_flags", "特性开关与灰度配置",
             "FeatureGate/ChangeGate 在哪定义与读取？开关关闭时必须满足哪些恒等约束？",
-            ("featuregate", "changegate", "featureflag", "gator", "flight", "rollout", "experiment", "killswitch", "eligibility", "toggle", "ecs", "flag", "gate"),
+            ("featuregate", "changegate", "featureflag", "gator", "flight", "rollout", "experiment", "killswitch", "eligibility", "toggle", "ecs", "flag", "gate", "gated", "cg", "fg"),
             ("contract_and_companion", "architecture_boundary"),
         ),
         _slot_def(
@@ -193,7 +193,7 @@ SLOT_TEMPLATES: Dict[str, Tuple[Dict[str, Any], ...]] = {
         _slot_def("caching_consistency", "缓存与一致性策略", "分布式/本地缓存键规范、TTL、防击穿与失效通知机制是什么？",
                   ("cache", "redis", "memcached", "ttl", "invalidate", "evict", "etag", "consistency"), ("invariant_and_lifecycle",)),
         _slot_def("config_feature_flags", "配置管理与特性灰度", "环境配置注入、动态开关与安全回滚的规范入口在哪？",
-                  ("config", "env", "settings", "flag", "feature", "rollout", "gate", "toggle"), ("contract_and_companion",)),
+                  ("config", "env", "settings", "flag", "feature", "rollout", "gate", "gated", "toggle", "cg", "fg"), ("contract_and_companion",)),
         _slot_def("observability_privacy", "日志追踪与隐私脱敏", "结构化日志、Tracing、指标打点与 PII 脱敏规范是什么？",
                   ("log", "logging", "metric", "trace", "otel", "telemetry", "privacy", "pii", "redact", "mask", "alert"), ("contract_and_companion",)),
         _slot_def("error_resilience", "错误处理与容错限流", "统一异常映射、超时、熔断、限流与降级策略是什么？",
@@ -215,7 +215,7 @@ SLOT_TEMPLATES: Dict[str, Tuple[Dict[str, Any], ...]] = {
         _slot_def("i18n_resources", "多语言与静态资源", "文案翻译键、RTL、日期数字格式化与静态资源管线规范是什么？",
                   ("i18n", "l10n", "locale", "translation", "string", "rtl", "intl", "asset", "icon", "svg"), ("accessibility_and_ux", "contract_and_companion")),
         _slot_def("feature_flags", "特性开关与实验分流", "前端 Feature Flag 读取、默认值与未开启时的零副作用约束是什么？",
-                  ("flag", "feature", "gate", "experiment", "flight", "toggle", "config", "rollout"), ("contract_and_companion",)),
+                  ("flag", "feature", "gate", "gated", "experiment", "flight", "toggle", "config", "rollout", "cg", "fg"), ("contract_and_companion",)),
         _slot_def("observability_privacy", "埋点监控与隐私合规", "前端遥测、错误边界上报与敏感数据脱敏红线是什么？",
                   ("telemetry", "analytics", "metric", "sentry", "error", "logger", "privacy", "pii", "redact"), ("contract_and_companion",)),
         _slot_def("accessibility_perf", "无障碍与渲染性能", "键盘焦点、ARIA 语义、包体拆分与渲染防抖动规范是什么？",
@@ -1415,17 +1415,27 @@ def build_design_blueprint(
         "model_calls": 0,
     }
 
-    # Bound cleanly within MAX_PACKET_BYTES.
+    # Bound cleanly within MAX_PACKET_BYTES: compact verbose sub-fields FIRST before ever dropping a matched slot!
     def _size() -> int:
         return len(canonical(blueprint).encode("utf-8"))
 
-    while _size() > MAX_PACKET_BYTES and len(blueprint["matched_slots"]) > 1:
-        blueprint["matched_slots"].pop()
+    if _size() > MAX_PACKET_BYTES:
+        for slot in blueprint["matched_slots"]:
+            slot["governing_norms"] = []
+            for p in slot.get("pr_contrasts") or ():
+                p["critique"] = p.get("critique", "")[:120]
+                p["rejected_snippet"] = p.get("rejected_snippet", "")[:140]
+                p["chosen_snippet"] = p.get("chosen_snippet", "")[:140]
     if _size() > MAX_PACKET_BYTES:
         for slot in blueprint["matched_slots"]:
             slot["pr_contrasts"] = slot["pr_contrasts"][:1]
-            slot["governing_norms"] = []
             slot["verified_memos"] = slot["verified_memos"][:1]
+            slot["runtime_claims"] = slot["runtime_claims"][:1]
+    if _size() > MAX_PACKET_BYTES:
+        for slot in blueprint["matched_slots"]:
+            slot["pr_contrasts"] = []
+    while _size() > MAX_PACKET_BYTES and len(blueprint["matched_slots"]) > 1:
+        blueprint["matched_slots"].pop()
     return blueprint
 
 

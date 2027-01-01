@@ -629,6 +629,15 @@ class RepoAtlasPeriodicTableTests(unittest.TestCase):
         self.assertGreaterEqual(len(payload["modules"]), 3)
         self.assertTrue(payload["editor"])
 
+        # Shorthand CG/FG/gated phrasing in PR titles must recall the feature_flags slot cleanly.
+        bp_cg = build_design_blueprint(
+            self.store,
+            "sample-mobile/android",
+            goal="Add CG-gated telemetry behind EnableEmptyDiscoverRecheckCG",
+            max_slots=3,
+        )
+        self.assertIn("feature_flags", [s["slot_id"] for s in bp_cg["matched_slots"]])
+
 
 if __name__ == "__main__":
     unittest.main()
