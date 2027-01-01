@@ -13,6 +13,7 @@ from .learning_page import _hash
 from .platform_compat import open_path_in_os
 from .repo_atlas import (
     MATURITY_LABELS_ZH,
+    run_pr_backtest_convergence,
     show_repo_atlas,
     show_repo_slot,
     sync_repo_atlas,
@@ -333,6 +334,8 @@ def _collect_atlas_page_payload(store: Store, workspace: str) -> Dict[str, Any]:
         ).fetchone()[0]),
     }
 
+    convergence = run_pr_backtest_convergence(store, workspace)
+
     return {
         "schema": "llr.repo_atlas_page.v1",
         "workspace": workspace,
@@ -343,6 +346,7 @@ def _collect_atlas_page_payload(store: Store, workspace: str) -> Dict[str, Any]:
         "maturity_labels": MATURITY_LABELS_ZH,
         "auto_learn": atlas.get("auto_learn") or {"enabled": False, "mode": "hybrid", "backend": "active_session_only"},
         "next_priority_slots": atlas.get("next_priority_slots") or [],
+        "convergence": convergence,
         "stats": stats,
         "slots": slots_full,
         "modules": modules_out,
@@ -458,6 +462,7 @@ _ATLAS_BODY = """<body>
         <div id="maturity-legend" class="legend-row"></div>
       </div>
     </div>
+    <div id="conv-wrap" class="conv-wrap"></div>
     <div id="stat-grid" class="stat-grid"></div>
   </section>
 
@@ -555,7 +560,25 @@ h1{font-size:26px;letter-spacing:-.5px;line-height:1.2}
 .legend-row{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;font-size:11.5px;color:var(--muted)}
 .leg-dot{display:inline-flex;align-items:center;gap:4px}
 .leg-dot i{display:inline-block;width:8px;height:8px;border-radius:9px}
-.stat-grid{margin-top:16px;display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px}
+.stat-grid{margin-top:14px;display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px}
+.conv-wrap{margin-top:16px;padding:14px 16px;border-radius:13px;border:1px solid var(--line);background:#f8fbfc}
+.conv-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.conv-head h3{font-size:14px;color:var(--ink)}
+.conv-verdict{padding:3px 10px;border-radius:99px;font-size:11.5px;font-weight:700}
+.conv-CONVERGED{background:#d1fae5;color:#065f46}
+.conv-RUNTIME_VERIFYING{background:#e0e7ff;color:#3730a3}
+.conv-PR_CONVERGING{background:#fef3c7;color:#92400e}
+.conv-EXPLORING{background:#f1f5f9;color:#475569}
+.conv-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px}
+.conv-axis{padding:11px 13px;border-radius:11px;border:1px solid var(--line);background:#fff}
+.conv-axis.pass{border-color:#a7f3d0;background:#f0fdf9}
+.conv-axis .ax-top{display:flex;justify-content:space-between;align-items:center;font-size:12px;font-weight:700;margin-bottom:4px}
+.conv-axis .ax-val{font-size:18px;font-weight:700;color:var(--ink)}
+.conv-axis .ax-sub{font-size:11.5px;color:var(--muted);margin-top:3px}
+.conv-blockers{margin-top:10px;padding:8px 11px;border-radius:9px;background:#fffbeb;border:1px solid #fde68a;font-size:12px;color:#92400e}
+.sub-tag{display:inline-block;padding:1px 6px;border-radius:5px;background:#ede9fe;color:#5b21b6;font-size:10px;font-weight:700;margin-right:4px}
+.tier-tag{display:inline-block;padding:1px 6px;border-radius:5px;background:#d1fae5;color:#065f46;font-size:10.5px;font-weight:700;margin-right:6px}
+.tier2-tag{display:inline-block;padding:1px 6px;border-radius:5px;background:#dbeafe;color:#1e40af;font-size:10.5px;font-weight:700;margin-right:6px}
 .stat-box{padding:11px 14px;border-radius:12px;border:1px solid var(--line);background:#fbfdfd}
 .stat-box .k{font-size:11.5px;color:var(--muted)}
 .stat-box .v{font-size:20px;font-weight:700;color:var(--ink);margin-top:2px;font-variant-numeric:tabular-nums}
@@ -684,11 +707,60 @@ _ATLAS_JS = r"""
     sg.appendChild(b);
   });
 
-  // 01 Periodic Table Slots
+  // 3-Axis Honest Convergence Dashboard
+  const C = D.convergence || {};
+  const cw = document.getElementById("conv-wrap");
+  if (C && C.verdict) {
+    const verdictLabel = {
+      CONVERGED: "✅ 三轴已收敛 (CONVERGED)",
+      RUNTIME_VERIFYING: "🧪 架构与 PR 达标 · 待 App Runtime 实证收敛",
+      PR_CONVERGING: "🔁 架构已覆盖 · 待大批量 PR 回测收敛",
+      EXPLORING: "🔍 正在构建全仓架构图谱"
+    }[C.verdict] || C.verdict;
+    const ch = el("div", "conv-head");
+    ch.append(
+      el("h3", "", "诚实三轴收敛验收（全仓架构图谱 · 大批量 PR 回测 · 真实 App Runtime 实证）"),
+      el("span", "conv-verdict conv-" + C.verdict, verdictLabel)
+    );
+    cw.appendChild(ch);
+    const cg = el("div", "conv-grid");
+    const a1 = C.axis_1_architecture || {};
+    const a2 = C.axis_2_pr_verification || {};
+    const a3 = C.axis_3_app_runtime || {};
+    [
+      [
+        "① 全仓架构图谱", a1.passed,
+        (a1.horizontal_explored || 0) + "/" + (a1.horizontal_total || 0) + " 周期表 · " + (a1.subsystem_explored || 0) + " 子系统",
+        (a1.modules_count || 0) + " 模块 / " + (a1.module_deps_count || 0) + " 依赖 · 先验覆盖 " + (a1.priors_coverage_pct || 0) + "%"
+      ],
+      [
+        "② 大批量 PR 回测验证", a2.passed,
+        (a2.distinct_prs || 0) + " 个真实 PR · 回测覆盖 " + (a2.critique_alignment_pct || 0) + "%",
+        "有效对照 " + (a2.total_active_pairs || 0) + " 条 · 矛盾 " + (a2.contradiction_count || 0) + " · 盲区簇 " + ((a2.blind_spot_clusters || []).length)
+      ],
+      [
+        "③ 真实 App Runtime 实证", a3.passed,
+        (a3.runtime_verified_slots || 0) + "/" + (a3.total_slots || 0) + " 槽位实证 (" + (a3.runtime_verified_pct || 0) + "%)",
+        "Tier R1 构建/单测 " + (a3.tier1_test_probes || 0) + " 项 · Tier R2 App 运行探针 " + (a3.tier2_app_runtime_probes || 0) + " 项"
+      ]
+    ].forEach(([title, ok, val, sub]) => {
+      const box = el("div", "conv-axis" + (ok ? " pass" : ""));
+      const top = el("div", "ax-top");
+      top.append(el("span", "", title), el("span", "", ok ? "✅ 达标" : "⏳ 未收敛"));
+      box.append(top, el("div", "ax-val", val), el("div", "ax-sub", sub));
+      cg.appendChild(box);
+    });
+    cw.appendChild(cg);
+    if (C.blocking_reasons && C.blocking_reasons.length) {
+      cw.appendChild(el("div", "conv-blockers", "距离完全收敛还差：" + C.blocking_reasons.join("；")));
+    }
+  }
+
+  // 01 Periodic Table Slots + Vertical Subsystem Nodes
   let slotFilter = "ALL";
   let selectedSlotId = (D.slots[0] && D.slots[0].slot_id) || "";
   const filterWrap = document.getElementById("slot-filters");
-  [["ALL", "全部"], ["EXPLORED_PLUS", "已精读/实证"], ["NEEDS_WORK", "待精读/漂移"]].forEach(([code, label]) => {
+  [["ALL", "全部"], ["HORIZONTAL", "12 格周期表"], ["SUBSYSTEM", "垂直子系统"], ["EXPLORED_PLUS", "已精读/实证"], ["NEEDS_WORK", "待精读/漂移"]].forEach(([code, label]) => {
     const b = el("button", "filter-btn" + (code === "ALL" ? " active" : ""), label);
     b.type = "button";
     b.onclick = () => {
@@ -703,6 +775,8 @@ _ATLAS_JS = r"""
     const grid = document.getElementById("slot-grid");
     grid.innerHTML = "";
     const list = D.slots.filter(s => {
+      if (slotFilter === "HORIZONTAL") return !s.slot_id.startsWith("custom:");
+      if (slotFilter === "SUBSYSTEM") return s.slot_id.startsWith("custom:");
       if (slotFilter === "EXPLORED_PLUS") return s.has_explored_delta || s.maturity === "RUNTIME_VERIFIED";
       if (slotFilter === "NEEDS_WORK") return !s.has_explored_delta || s.maturity === "DRIFTED" || s.maturity === "EMPTY";
       return true;
@@ -721,9 +795,12 @@ _ATLAS_JS = r"""
         el("span", "", "入口 " + (c.seams || 0)),
         el("span", "", "PR " + (c.pr_contrasts || 0)),
         el("span", "", "旧债 " + (c.legacy_warnings || 0)),
-        el("span", "", "实证 " + ((c.memos || 0) + (c.runtime_claims || 0)))
+        el("span", "", "实证 " + ((s.verified_runtime_refs || []).length))
       );
-      cell.append(top, el("div", "slot-title", s.title), el("div", "slot-id", s.slot_id), metrics);
+      const titleEl = el("div", "slot-title");
+      if (s.slot_id.startsWith("custom:")) titleEl.append(el("span", "sub-tag", "子系统"));
+      titleEl.append(document.createTextNode(s.title));
+      cell.append(top, titleEl, el("div", "slot-id", s.slot_id), metrics);
       cell.onclick = () => { selectedSlotId = s.slot_id; renderSlots(); };
       grid.appendChild(cell);
     });
@@ -837,11 +914,24 @@ _ATLAS_JS = r"""
       cols.appendChild(prBox);
     }
 
-    // Memos & Runtime Claims inside this slot
-    if ((s.verified_memos && s.verified_memos.length) || (s.runtime_claims && s.runtime_claims.length)) {
+    // Verified Runtime Execution Proofs + Memos inside this slot
+    const rtRefs = s.verified_runtime_refs || [];
+    if (rtRefs.length || (s.verified_memos && s.verified_memos.length) || (s.runtime_claims && s.runtime_claims.length)) {
       const rtBox = el("div", "panel-box");
       rtBox.style.gridColumn = "1 / -1";
-      rtBox.append(el("h4", "", "关联排障经验与运行时实证"));
+      rtBox.append(el("h4", "", "真实运行时实证（Tier R1 单测 / Tier R2 App Runtime）与关联经验"));
+      rtRefs.forEach(ref => {
+        const row = el("div", "item-row");
+        const isT2 = ref.tier === "tier2_app_runtime" || ref.kind === "android_app_runtime" || ref.kind === "adb_probe";
+        row.append(
+          el("span", isT2 ? "tier2-tag" : "tier-tag", isT2 ? "Tier R2 · App Runtime" : "Tier R1 · 构建/单测"),
+          el("b", "mono", ref.command || ref.claim_id || ref.runner || ref.kind),
+          el("span", "sub", " · " + (ref.passed_count ? ("通过 " + ref.passed_count + " 项 · ") : "") + (ref.environment || ref.kind) + (ref.git_head ? (" · @" + ref.git_head.slice(0, 8)) : "")),
+          el("div", "", ref.summary || "")
+        );
+        if (ref.evidence_excerpt) row.append(el("pre", "code-block code-good", ref.evidence_excerpt));
+        rtBox.appendChild(row);
+      });
       (s.verified_memos || []).forEach(m => {
         const row = el("div", "item-row");
         row.append(el("span", "ok-tag", "Memo"), el("b", "", m.title), el("div", "sub", m.rule || ""));
@@ -849,7 +939,7 @@ _ATLAS_JS = r"""
       });
       (s.runtime_claims || []).forEach(c => {
         const row = el("div", "item-row");
-        row.append(el("span", "ok-tag", "运行实证"), el("b", "", c.title), el("div", "sub", c.statement || ""));
+        row.append(el("span", "ok-tag", "运行 Claim"), el("b", "", c.title), el("div", "sub", c.statement || ""));
         rtBox.appendChild(row);
       });
       cols.appendChild(rtBox);
@@ -1078,12 +1168,21 @@ _ATLAS_JS = r"""
   }
   renderArchGraph();
 
-  // 03 Verification Audit Trail
-  let auditTab = "pairs";
+  // 03 Verification Audit Trail (Runtime Ledger + PR Backtest + PR Contrasts + Memos)
+  const runtimeLedger = ((D.convergence || {}).axis_3_app_runtime || {}).probe_ledger || [];
+  const blindSpots = ((D.convergence || {}).axis_2_pr_verification || {}).blind_spot_clusters || [];
+  const contradictions = ((D.convergence || {}).axis_2_pr_verification || {}).contradictions || [];
+  let auditTab = runtimeLedger.length ? "runtime" : "pairs";
   let auditQuery = "";
   const tabsWrap = document.getElementById("audit-tabs");
-  [["pairs", "PR 评审对照 (" + D.recent_pairs.length + ")"], ["memos", "实证 Memo (" + D.memos.length + ")"], ["claims", "运行 Claim (" + D.claims.length + ")"]].forEach(([k, label]) => {
-    const b = el("button", k === "pairs" ? "active" : "", label);
+  [
+    ["runtime", "真实运行实证 (" + runtimeLedger.length + ")"],
+    ["backtest", "PR 回测盲区 (" + blindSpots.length + ")"],
+    ["pairs", "PR 评审对照 (" + D.recent_pairs.length + ")"],
+    ["memos", "实证 Memo (" + D.memos.length + ")"],
+    ["claims", "运行 Claim (" + D.claims.length + ")"]
+  ].forEach(([k, label]) => {
+    const b = el("button", k === auditTab ? "active" : "", label);
     b.type = "button";
     b.onclick = () => {
       auditTab = k;
@@ -1100,6 +1199,54 @@ _ATLAS_JS = r"""
   function renderAudit() {
     const list = document.getElementById("audit-list");
     list.innerHTML = "";
+    if (auditTab === "runtime") {
+      const items = runtimeLedger.filter(r => !auditQuery ||
+        (r.slot_id + " " + r.slot_title + " " + r.command + " " + r.summary + " " + r.environment).toLowerCase().includes(auditQuery));
+      if (!items.length) { list.append(el("p", "sub", "暂无已执行的 Tier R1/R2 真实运行实证记录（静态文档不会冒充运行实证）。")); return; }
+      items.forEach(r => {
+        const card = el("div", "audit-card");
+        const isT2 = r.tier === "tier2_app_runtime";
+        const meta = el("div", "audit-meta");
+        meta.append(
+          el("span", isT2 ? "tier2-tag" : "tier-tag", isT2 ? "Tier R2 · App Runtime" : "Tier R1 · 构建/单测"),
+          el("b", "", r.slot_title + " (" + r.slot_id + ")"),
+          el("span", "mono", r.environment || r.kind),
+          el("span", "", (r.passed_count ? ("通过 " + r.passed_count + " 项 · ") : "") + (r.duration_s ? (r.duration_s + "s · ") : "") + (r.verified_at || "").slice(0, 19).replace("T", " "))
+        );
+        card.append(meta, el("div", "audit-title mono", r.command), el("div", "audit-crit", r.summary));
+        list.appendChild(card);
+      });
+      return;
+    }
+    if (auditTab === "backtest") {
+      const a2 = (D.convergence || {}).axis_2_pr_verification || {};
+      const sumCard = el("div", "audit-card");
+      sumCard.append(
+        el("div", "audit-title", "PR 回测覆盖率：" + (a2.critique_alignment_pct || 0) + "%（" + (a2.distinct_prs || 0) + " 个真实 PR · " + (a2.total_active_pairs || 0) + " 条评审对照）"),
+        el("div", "audit-crit", "时间窗口收敛曲线：早期窗口 " + (a2.earliest_window_pct || 0) + "% → 最新窗口 " + (a2.latest_window_pct || 0) + "% · 模块先验命中 " + (a2.module_coverage_pct || 0) + "% · 矛盾条目 " + (a2.contradiction_count || 0))
+      );
+      list.appendChild(sumCard);
+      contradictions.forEach(ct => {
+        const card = el("div", "audit-card");
+        card.append(
+          el("div", "audit-meta", "⚠️ 发现权威入口与新 PR 矛盾 · 槽位 " + ct.slot_id + " · PR #" + ct.pr_id),
+          el("div", "audit-title mono", ct.symbol),
+          el("div", "audit-crit", ct.critique)
+        );
+        list.appendChild(card);
+      });
+      if (!blindSpots.length) { list.append(el("p", "sub", "🎉 当前无剩余高优 PR 盲区簇。")); return; }
+      blindSpots.forEach(b => {
+        const card = el("div", "audit-card");
+        card.append(
+          el("div", "audit-meta", "未收敛盲区簇 · 频次 " + b.count + " · PR: " + (b.pr_ids || []).join(", ")),
+          el("div", "audit-title mono", b.module_key + " [" + b.category + "]"),
+          el("div", "audit-crit", b.sample_critique || "")
+        );
+        list.appendChild(card);
+      });
+      return;
+    }
     if (auditTab === "pairs") {
       const items = D.recent_pairs.filter(p => !auditQuery ||
         (p.summary + " " + p.critique + " " + p.module_key + " " + p.path + " " + p.source_review_id).toLowerCase().includes(auditQuery));
