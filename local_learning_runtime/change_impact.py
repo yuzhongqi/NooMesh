@@ -371,20 +371,57 @@ def _extract_added_interface_default_methods(
     return found
 
 
+def _extract_class_headers_with_supertypes(source_text: str) -> List[Tuple[str, str]]:
+    """Return [(class_name, supertype_clause)] skipping balanced constructor parens so param types never mimic supertypes."""
+    out: List[Tuple[str, str]] = []
+    n = len(source_text)
+    for m in re.finditer(r"\bclass\s+([A-Z][A-Za-z0-9_]*)\b", source_text):
+        cls_name = m.group(1)
+        pos = m.end()
+        # Skip optional type params <...> and optional primary constructor (...) with balanced nesting.
+        paren_depth = 0
+        angle_depth = 0
+        super_start = -1
+        while pos < n:
+            ch = source_text[pos]
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth = max(0, paren_depth - 1)
+            elif paren_depth == 0 and ch == "<":
+                angle_depth += 1
+            elif paren_depth == 0 and ch == ">":
+                angle_depth = max(0, angle_depth - 1)
+            elif paren_depth == 0 and angle_depth == 0:
+                if ch == "{":
+                    break
+                if ch == ":" and super_start < 0:
+                    super_start = pos + 1
+                elif source_text.startswith("implements", pos) and super_start < 0:
+                    prev_ok = pos == 0 or not source_text[pos - 1].isalnum()
+                    next_ok = pos + 10 >= n or not source_text[pos + 10].isalnum()
+                    if prev_ok and next_ok:
+                        super_start = pos + 10
+            pos += 1
+        if super_start >= 0 and pos > super_start:
+            out.append((cls_name, source_text[super_start:pos]))
+    return out
+
+
 def _is_decorator_for_interface(source_text: str, iface_name: str, method_name: str) -> Optional[str]:
     """If `source_text` defines a Decorator/Wrapper class implementing & holding `iface_name` without overriding `method_name`, return class name."""
     if iface_name not in source_text:
         return None
-    # Class implements iface_name (Kotlin `: ... IfaceName` or Java `implements ... IfaceName`)
-    cls_rx = re.compile(
-        rf"\bclass\s+([A-Z][A-Za-z0-9_]*)[^{{]*?(?::|implements)\s*[^{{]*?\b{re.escape(iface_name)}\b",
-        re.S,
-    )
-    m = cls_rx.search(source_text)
-    if not m:
-        return None
-    cls_name = m.group(1)
-    if cls_name == iface_name:
+    iface_word = re.compile(rf"\b{re.escape(iface_name)}\b")
+    cls_name: Optional[str] = None
+    for cand_cls, supertypes in _extract_class_headers_with_supertypes(source_text):
+        if cand_cls != iface_name and iface_word.search(supertypes):
+            # Kotlin `by delegate` automatically forwards all interface methods.
+            if re.search(rf"\b{re.escape(iface_name)}\s+by\s+", supertypes):
+                continue
+            cls_name = cand_cls
+            break
+    if not cls_name:
         return None
     # Must also hold/accept an instance/collection/provider of `iface_name` (Decorator / Wrapper pattern!).
     wrap_rx = re.compile(
@@ -396,9 +433,6 @@ def _is_decorator_for_interface(source_text: str, iface_name: str, method_name: 
     # Already overrides or delegates `method_name`?
     ov_rx = re.compile(rf"\boverride\s+(?:suspend\s+)?fun\s+{re.escape(method_name)}\b|@Override\s+[\w<>?,\s]+\s+{re.escape(method_name)}\s*\(")
     if ov_rx.search(source_text):
-        return None
-    # Kotlin `by delegate` automatically forwards all interface methods.
-    if re.search(rf"\b{re.escape(iface_name)}\s+by\s+", source_text):
         return None
     return cls_name
 
