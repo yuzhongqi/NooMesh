@@ -335,6 +335,8 @@ def _collect_atlas_page_payload(store: Store, workspace: str) -> Dict[str, Any]:
     }
 
     convergence = run_pr_backtest_convergence(store, workspace)
+    from .repo_reinforce import get_reinforcement_status
+    reinforcement = get_reinforcement_status(store, workspace)
 
     return {
         "schema": "llr.repo_atlas_page.v1",
@@ -347,6 +349,7 @@ def _collect_atlas_page_payload(store: Store, workspace: str) -> Dict[str, Any]:
         "auto_learn": atlas.get("auto_learn") or {"enabled": False, "mode": "hybrid", "backend": "active_session_only"},
         "next_priority_slots": atlas.get("next_priority_slots") or [],
         "convergence": convergence,
+        "reinforcement": reinforcement,
         "stats": stats,
         "slots": slots_full,
         "modules": modules_out,
@@ -515,6 +518,21 @@ _ATLAS_BODY = """<body>
       </div>
     </div>
     <div id="audit-list" class="audit-list"></div>
+  </section>
+
+  <section class="card">
+    <div class="sec-head">
+      <div>
+        <span class="sec-num">04</span>
+        <h2>自主循环强化曲线与工程定律库（Held-Out Merged PR 收敛验证）</h2>
+        <p>采用严格 80/20 时序留出集（最新未参与训练的 Merged PR）持续评测架构命中率、改前代码拦截率与最终合并代码零误报率，追踪规律随 PR 精读轮次的真实收敛。</p>
+      </div>
+      <div id="loop-tabs" class="seg"></div>
+    </div>
+    <div class="sec-body">
+      <div id="loop-curve-wrap"></div>
+      <div id="loop-list" class="audit-list" style="padding:14px 0 0"></div>
+    </div>
   </section>
 
   <footer id="footer-meta"></footer>
@@ -1308,6 +1326,133 @@ _ATLAS_JS = r"""
     }
   }
   renderAudit();
+
+  // 04 V3 Autonomous Reinforcement Curve, Reinforced Laws & PR Case Studies
+  const R = D.reinforcement || {};
+  const curve = R.convergence_curve || [];
+  const curveWrap = document.getElementById("loop-curve-wrap");
+  if (curveWrap) {
+    const kpi = el("div", "stat-grid");
+    [
+      ["已精读 PR 案例", R.total_pr_studies || 0, "训练池 " + (R.train_pr_pool || 0) + " · 留出评测集 " + (R.held_out_eval_prs || 0) + " PR"],
+      ["沉淀工程规律", R.total_laws || 0, "多 PR 强化 " + ((R.law_lifecycle_counts || {}).CORROBORATED || 0) + " · 运行实证 " + ((R.law_lifecycle_counts || {}).RUNTIME_VERIFIED || 0)],
+      ["最新留出集收敛分", curve.length ? (curve[curve.length - 1].convergence_score.toFixed(1) + "%") : "未评测",
+       curve.length ? ("架构命中 " + curve[curve.length - 1].seam_hit_pct + "% · 改前拦截 " + curve[curve.length - 1].rejected_catch_pct + "% · 合并零误报 " + curve[curve.length - 1].merged_clean_pct + "%") : "运行 llr repo-loop tick 生成收敛曲线"]
+    ].forEach(([k, v, s]) => {
+      const b = el("div", "stat-box");
+      b.append(el("div", "k", k), el("div", "v", v), el("div", "s", s));
+      kpi.appendChild(b);
+    });
+    curveWrap.appendChild(kpi);
+
+    if (curve.length >= 2) {
+      const NS = "http://www.w3.org/2000/svg";
+      const W = 820, H = 175, px = 42, py = 18, pw = W - px * 2, ph = H - py * 2 - 14;
+      const svg = document.createElementNS(NS, "svg");
+      svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+      svg.style.width = "100%"; svg.style.maxWidth = "860px"; svg.style.marginTop = "12px";
+      [0, 50, 100].forEach(val => {
+        const y = py + ph - (val / 100) * ph;
+        const ln = document.createElementNS(NS, "line");
+        ln.setAttribute("x1", String(px)); ln.setAttribute("x2", String(W - px));
+        ln.setAttribute("y1", String(y)); ln.setAttribute("y2", String(y));
+        ln.setAttribute("stroke", "#e2e8f0"); ln.setAttribute("stroke-dasharray", "3,3");
+        svg.appendChild(ln);
+        const lb = document.createElementNS(NS, "text");
+        lb.setAttribute("x", "6"); lb.setAttribute("y", String(y + 4));
+        lb.setAttribute("font-size", "10"); lb.setAttribute("fill", "#64748b");
+        lb.textContent = val + "%";
+        svg.appendChild(lb);
+      });
+      const drawSeries = (key, color, width) => {
+        const pts = curve.map((pt, i) => {
+          const x = px + (curve.length === 1 ? pw / 2 : (i / (curve.length - 1)) * pw);
+          const y = py + ph - (Math.min(100, Math.max(0, pt[key] || 0)) / 100) * ph;
+          return [x, y, pt];
+        });
+        const pl = document.createElementNS(NS, "polyline");
+        pl.setAttribute("fill", "none"); pl.setAttribute("stroke", color); pl.setAttribute("stroke-width", String(width));
+        pl.setAttribute("points", pts.map(p => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" "));
+        svg.appendChild(pl);
+        pts.forEach(([x, y, pt]) => {
+          const c = document.createElementNS(NS, "circle");
+          c.setAttribute("cx", String(x)); c.setAttribute("cy", String(y)); c.setAttribute("r", "3.2");
+          c.setAttribute("fill", color);
+          svg.appendChild(c);
+        });
+      };
+      drawSeries("convergence_score", "#0d9488", 2.5);
+      drawSeries("rejected_catch_pct", "#4f46e5", 1.7);
+      drawSeries("merged_clean_pct", "#059669", 1.5);
+      curve.forEach((pt, i) => {
+        const x = px + (i / (curve.length - 1)) * pw;
+        const t = document.createElementNS(NS, "text");
+        t.setAttribute("x", String(x)); t.setAttribute("y", String(H - 4));
+        t.setAttribute("text-anchor", "middle"); t.setAttribute("font-size", "10"); t.setAttribute("fill", "#64748b");
+        t.textContent = "E" + pt.epoch + " (" + pt.studies_count + "PR)";
+        svg.appendChild(t);
+      });
+      curveWrap.appendChild(svg);
+      const leg2 = el("div", "legend-row");
+      [["#0d9488", "综合收敛分"], ["#4f46e5", "改前代码拦截率 (Recall)"], ["#059669", "最终合并零误报率 (Precision)"]].forEach(([col, txt]) => {
+        const sp = el("span", "leg-dot"); const dot = el("i"); dot.style.background = col;
+        sp.append(dot, document.createTextNode(txt)); leg2.appendChild(sp);
+      });
+      curveWrap.appendChild(leg2);
+    }
+
+    let loopTab = "laws";
+    const ltWrap = document.getElementById("loop-tabs");
+    [["laws", "强化规律库 (" + (R.laws || []).length + ")"], ["studies", "PR 精读案例 (" + (R.recent_studies || []).length + ")"]].forEach(([k, label]) => {
+      const b = el("button", k === "laws" ? "active" : "", label);
+      b.type = "button";
+      b.onclick = () => {
+        loopTab = k;
+        Array.from(ltWrap.children).forEach(c => c.classList.toggle("active", c === b));
+        renderLoopList();
+      };
+      ltWrap.appendChild(b);
+    });
+    function renderLoopList() {
+      const box = document.getElementById("loop-list");
+      box.innerHTML = "";
+      if (loopTab === "laws") {
+        const items = R.laws || [];
+        if (!items.length) { box.append(el("p", "sub", "运行 llr repo-loop tick 开始循序精读 PR 并沉淀规律。")); return; }
+        items.slice(0, 20).forEach(lw => {
+          const card = el("div", "audit-card");
+          const meta = el("div", "audit-meta");
+          meta.append(
+            el("span", lw.lifecycle === "RUNTIME_VERIFIED" ? "tier-tag" : "ok-tag", lw.lifecycle_label + " · v" + lw.version),
+            el("b", "mono", lw.slot_id),
+            el("span", "", "强化 x" + lw.support_count + " · 置信度 " + Math.round(lw.confidence * 100) + "% · PR: " + (lw.supporting_prs || []).slice(0, 4).join(", "))
+          );
+          card.append(meta, el("div", "audit-title", lw.title), el("div", "audit-crit", lw.statement));
+          if (lw.forbidden_patterns && lw.forbidden_patterns.length) {
+            card.append(el("div", "sub mono", "🚫 反模式特征：" + lw.forbidden_patterns.join(", ")));
+          }
+          if (lw.preferred_seams && lw.preferred_seams.length) {
+            card.append(el("div", "sub mono", "✅ 推荐范式：" + lw.preferred_seams.join(", ")));
+          }
+          box.appendChild(card);
+        });
+      } else {
+        const items = R.recent_studies || [];
+        if (!items.length) { box.append(el("p", "sub", "暂无 PR 精读案例记录。")); return; }
+        items.forEach(st => {
+          const card = el("div", "audit-card");
+          card.append(
+            el("div", "audit-meta", st.pr_id + " · " + st.source + " · " + st.studied_at + " · 提炼规律 " + (st.law_ids || []).length + " 条"),
+            el("div", "audit-title", st.title),
+            el("div", "audit-crit", "【实现了什么】" + st.what),
+            el("div", "audit-crit", "【为何如此架构】" + st.why_architecture)
+          );
+          box.appendChild(card);
+        });
+      }
+    }
+    renderLoopList();
+  }
 
   document.getElementById("footer-meta").textContent =
     "NooMesh 本地知识架构图谱 · 严格本地私有 · 源码锚点可回溯 · " + D.workspace;
