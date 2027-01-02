@@ -1494,6 +1494,9 @@ class MenuBarDashboardTests(unittest.TestCase):
         self.assertGreaterEqual(ws_entry["pending_rulepack_candidates"], 1)
         self.assertEqual(ws_entry["open_watched_prs"], 1)
         self.assertFalse(ws_entry["pr_collector_enabled"])
+        self.assertIn("workspace_evolutions", snap["autonomous_learning"])
+        self.assertIn("principles_total", snap["autonomous_learning"])
+        self.assertIn("consolidated_fragments_total", snap["autonomous_learning"])
 
         # Verify file:// screenshot link cleanup and stale >30min active session downgrade
         self.assertEqual(
