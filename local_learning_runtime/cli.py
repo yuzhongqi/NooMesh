@@ -896,6 +896,8 @@ def parser() -> argparse.ArgumentParser:
     rl_ev = rloop_sub.add_parser("evolve")
     rl_ev.add_argument("--workspace", required=True)
     rl_ev.add_argument("--max-studies", type=int, default=8)
+    rl_ev.add_argument("--fetch-prs", action="store_true")
+    rl_ev.add_argument("--max-prs", type=int, default=8)
     rl_ev.add_argument("--approve", action="store_true")
     rl_ac = rloop_sub.add_parser("auto-consolidate")
     rl_ac.add_argument("--workspace", required=True)
@@ -1564,7 +1566,11 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
                     publish_memo=not args.no_memo, approve=args.approve,
                 )
             return run_incremental_evolution_tick(
-                store, args.workspace, max_studies=args.max_studies, approve=args.approve,
+                store, args.workspace,
+                max_studies=args.max_studies,
+                fetch_prs=args.fetch_prs,
+                max_prs=args.max_prs,
+                approve=args.approve,
             )
         if args.loop_action == "auto-consolidate":
             from .repo_consolidate import auto_consolidate_next_facet

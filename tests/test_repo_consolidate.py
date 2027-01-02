@@ -225,8 +225,9 @@ class RepoConsolidateV6Tests(unittest.TestCase):
         self.assertEqual(bm["merged_clean_pct"], 100.0)
         self.assertGreater(bm["rejected_catch_pct"], 0.0)
 
-        # Verify incremental evolution tick surfaces the unverified falsifiable hypothesis!
-        ev = run_incremental_evolution_tick(self.store, self.ws, max_studies=2, approve=True)
+        # Verify incremental evolution tick surfaces the unverified falsifiable hypothesis and supports graceful fetch_prs!
+        ev = run_incremental_evolution_tick(self.store, self.ws, max_studies=2, fetch_prs=True, approve=True)
+        self.assertIn("harvest", ev)
         self.assertIsNotNone(ev["next_runtime_hypothesis"])
         self.assertIn("关闭复合开关", ev["next_runtime_hypothesis"]["falsifiable_hypothesis"])
 
