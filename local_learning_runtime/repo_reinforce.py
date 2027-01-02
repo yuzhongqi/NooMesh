@@ -1159,6 +1159,8 @@ def get_reinforcement_status(store: Store, workspace: str) -> Dict[str, Any]:
         "held_out_eval_prs": len(eval_prs),
         "total_pr_studies": total_studies,
         "total_laws": laws_res["total"],
+        "principles_count": laws_res.get("principles_count", 0),
+        "consolidated_fragments_count": laws_res.get("consolidated_fragments_count", 0),
         "law_lifecycle_counts": laws_res["lifecycle_counts"],
         "recent_studies": studies,
         "laws": laws_res["laws"],
