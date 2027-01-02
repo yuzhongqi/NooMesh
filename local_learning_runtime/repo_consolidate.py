@@ -952,12 +952,32 @@ def run_incremental_evolution_tick(
     workspace: str,
     *,
     max_studies: int = 8,
+    fetch_prs: bool = False,
+    max_prs: int = 8,
+    fetch_timeout_seconds: int = 35,
     approve: bool = False,
 ) -> Dict[str, Any]:
-    """Lightweight continuous incremental evolution tick: study new Train PRs, zero-FP prune, benchmark, and surface next abstraction/runtime target."""
+    """Lightweight continuous incremental evolution tick: optional remote PR harvest -> train study -> zero-FP prune -> benchmark."""
     identifier(workspace, "Workspace")
     load_policy(store, workspace)
     require(approve, "Explicit --approve is required for incremental evolution")
+
+    harvest_info: Dict[str, Any] = {"status": "SKIPPED", "scanned_prs": 0, "distilled_pairs": 0}
+    if fetch_prs:
+        from .pr_distill_collector import run_pr_collector
+        try:
+            hres = run_pr_collector(
+                store, workspace,
+                max_prs=max(1, min(30, int(max_prs))),
+                max_seconds=max(10, min(120, int(fetch_timeout_seconds))),
+            )
+            harvest_info = {
+                "status": str(hres.get("status") or "OK"),
+                "scanned_prs": int(hres.get("scanned_prs", 0)),
+                "distilled_pairs": int(hres.get("distilled_pairs", 0)),
+            }
+        except (RuntimeErrorBase, OSError, ValueError) as exc:
+            harvest_info = {"status": "SKIPPED_ERROR", "scanned_prs": 0, "distilled_pairs": 0, "error": str(exc)[:160]}
 
     reinforce_res = run_autonomous_reinforcement_tick(
         store, workspace, max_studies=max_studies, run_benchmark=False,
@@ -987,6 +1007,7 @@ def run_incremental_evolution_tick(
     return {
         "schema": EVOLVE_TICK_SCHEMA,
         "workspace": workspace,
+        "harvest": harvest_info,
         "studies_completed": reinforce_res.get("studies_completed", 0),
         "fp_patterns_stripped": prune_res.get("patterns_stripped", 0),
         "noisy_laws_retired": prune_res.get("laws_retired", 0),

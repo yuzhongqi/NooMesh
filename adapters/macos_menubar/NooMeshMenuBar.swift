@@ -1484,10 +1484,10 @@ final class DashboardViewModel: ObservableObject {
     func evolveWorkspaceNow(workspace: String) {
         guard !isBusyAction, !workspace.isEmpty else { return }
         isBusyAction = true
-        toastMessage = "正在增量进化 \(workspace)（学新 PR + 零误报剪枝 + 刷新图谱）…"
+        toastMessage = "正在增量进化 \(workspace)（拉取最新 PR + 精读剪枝 + 刷新图谱）…"
         let localCLI = cli
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let data = localCLI.executeJSON(["repo-loop", "evolve", "--workspace", workspace, "--approve"])
+            let data = localCLI.executeJSON(["repo-loop", "evolve", "--workspace", workspace, "--fetch-prs", "--approve"])
             _ = localCLI.executeJSON(["repo-atlas", "open", "--workspace", workspace, "--no-open"])
             let msg: String = {
                 guard let data = data,
@@ -1499,7 +1499,10 @@ final class DashboardViewModel: ObservableObject {
                 let clean = bm["merged_clean_pct"] as? Double ?? 0.0
                 let studies = obj["studies_completed"] as? Int ?? 0
                 let stripped = obj["fp_patterns_stripped"] as? Int ?? 0
-                return "已进化 \(workspace)：收敛 \(String(format: "%.1f", score))% · 零误报 \(String(format: "%.1f", clean))%（+\(studies) PR / 剪枝 \(stripped)）"
+                let harvest = obj["harvest"] as? [String: Any]
+                let pulledPairs = harvest?["distilled_pairs"] as? Int ?? 0
+                let pulledPrs = harvest?["scanned_prs"] as? Int ?? 0
+                return "已进化 \(workspace)：收敛 \(String(format: "%.1f", score))% · 零误报 \(String(format: "%.1f", clean))%（拉取 \(pulledPrs) PR/+\(pulledPairs) 对照 · 精读 +\(studies) · 剪枝 \(stripped)）"
             }()
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -1516,23 +1519,27 @@ final class DashboardViewModel: ObservableObject {
             .filter { !$0.isEmpty }
         guard !isBusyAction, !targets.isEmpty else { return }
         isBusyAction = true
-        toastMessage = "正在批量增量进化 \(targets.count) 个仓库…"
+        toastMessage = "正在批量增量进化 \(targets.count) 个仓库（含拉取最新 PR）…"
         let localCLI = cli
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var okCount = 0
             var totalStudies = 0
             var totalStripped = 0
+            var totalPairs = 0
             for ws in targets {
-                if let data = localCLI.executeJSON(["repo-loop", "evolve", "--workspace", ws, "--approve"]),
+                if let data = localCLI.executeJSON(["repo-loop", "evolve", "--workspace", ws, "--fetch-prs", "--approve"]),
                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                    obj["benchmark"] != nil {
                     okCount += 1
                     totalStudies += obj["studies_completed"] as? Int ?? 0
                     totalStripped += obj["fp_patterns_stripped"] as? Int ?? 0
+                    if let h = obj["harvest"] as? [String: Any] {
+                        totalPairs += h["distilled_pairs"] as? Int ?? 0
+                    }
                     _ = localCLI.executeJSON(["repo-atlas", "open", "--workspace", ws, "--no-open"])
                 }
             }
-            let msg = "已完成 \(okCount)/\(targets.count) 仓增量进化（+\(totalStudies) PR 精读 · 零误报剪枝 \(totalStripped) 条）"
+            let msg = "已完成 \(okCount)/\(targets.count) 仓进化（拉取 +\(totalPairs) 对照 · 精读 +\(totalStudies) PR · 剪枝 \(totalStripped)）"
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.isBusyAction = false
