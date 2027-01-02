@@ -4844,68 +4844,84 @@ struct LearningHomeView: View {
         let autoOn = atlas.auto_learn?.enabled == true
         let backend = atlas.auto_learn?.backend ?? "active_session_only"
         return VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 5) {
-                Image(systemName: "square.grid.3x3.topleft.filled")
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 5) {
+                    Image(systemName: "square.grid.3x3.topleft.filled")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.accentColor)
+                    Text(
+                        atlas.synced
+                            ? "工程知识周期表 · \(atlas.total_slots) 格（\(String(format: "%.0f", atlas.completeness_pct))%）"
+                            : "工程知识周期表 · 尚未初始化"
+                    )
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.accentColor)
-                Text(
-                    atlas.synced
-                        ? "工程知识周期表 · \(atlas.total_slots) 格（\(String(format: "%.0f", atlas.completeness_pct))%）"
-                        : "工程知识周期表 · 尚未初始化"
-                )
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(GlassPalette.primaryLabel)
-                .lineLimit(1)
-                Spacer(minLength: 4)
-                Button {
-                    vm.toggleAtlasAutoLearn(workspace: workspace, enable: !autoOn)
-                } label: {
-                    HStack(spacing: 3) {
-                        Circle()
-                            .fill(autoOn ? GlassPalette.onlineDot : GlassPalette.standbyDot)
-                            .frame(width: 5, height: 5)
-                        Text(autoOn ? "自动研学: 开" : "自动研学: 关")
-                            .font(.system(size: 9.5, weight: .semibold))
-                    }
-                    .foregroundColor(autoOn ? GlassPalette.primaryLabel : GlassPalette.secondaryLabel)
-                    .padding(.horizontal, 6.5)
-                    .padding(.vertical, 2.5)
-                    .background(Capsule().fill(GlassPalette.microCapsuleFill(colorScheme)))
+                    .foregroundColor(GlassPalette.primaryLabel)
+                    .lineLimit(1)
+                    Spacer(minLength: 4)
                 }
-                .buttonStyle(.plain)
-                .disabled(vm.isBusyAction)
-                .help(
-                    autoOn
-                        ? (backend == "active_session_only"
-                            ? "已开启：日常 Copilot/Codex 会话自动逐格补课并点亮周期表（配 Ollama 或后台 CLI 后可夜间无人值守）"
-                            : "已开启：空闲后台（\(backend)）+ 日常会话双引擎自动逐格研学")
-                        : "点击开启周期表自动研学：空闲后台或日常会话自动逐格精读并锚定 Repo Delta"
-                )
-                if atlas.synced {
-                    Button("增量进化") {
-                        vm.evolveWorkspaceNow(workspace: workspace)
+                HStack(spacing: 6) {
+                    Button {
+                        vm.toggleAtlasAutoLearn(workspace: workspace, enable: !autoOn)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Circle()
+                                .fill(autoOn ? GlassPalette.onlineDot : GlassPalette.standbyDot)
+                                .frame(width: 5, height: 5)
+                            Text(autoOn ? "自动研学: 开" : "自动研学: 关")
+                                .font(.system(size: 9.5, weight: .semibold))
+                        }
+                        .foregroundColor(autoOn ? GlassPalette.primaryLabel : GlassPalette.secondaryLabel)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2.5)
+                        .background(Capsule().fill(GlassPalette.microCapsuleFill(colorScheme)))
                     }
                     .buttonStyle(.plain)
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundColor(GlassPalette.onlineDot)
                     .disabled(vm.isBusyAction)
-                    .help("立刻执行轻量增量进化（吸收新 PR + 零误报剪枝 + 刷新收敛分与知识图谱）")
-                    Button("知识图谱 ↗") {
-                        vm.openRepoAtlasPage(workspace: workspace)
+                    .help(
+                        autoOn
+                            ? (backend == "active_session_only"
+                                ? "已开启：日常 Copilot/Codex 会话自动逐格补课并点亮周期表（配 Ollama 或后台 CLI 后可夜间无人值守）"
+                                : "已开启：空闲后台（\(backend)）+ 日常会话双引擎自动逐格研学")
+                            : "点击开启周期表自动研学：空闲后台或日常会话自动逐格精读并锚定 Repo Delta"
+                    )
+                    if atlas.synced {
+                        Button {
+                            vm.openRepoAtlasPage(workspace: workspace)
+                        } label: {
+                            Text("知识图谱 ↗")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(.accentColor)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(GlassPalette.microCapsuleFill(colorScheme)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vm.isBusyAction)
+                        .help("在浏览器中打开完整的交互式「仓库知识架构图谱」（含周期表、分层依赖图、抽象升华主法则与收敛曲线）")
+
+                        Button {
+                            vm.evolveWorkspaceNow(workspace: workspace)
+                        } label: {
+                            Text("增量进化")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(GlassPalette.onlineDot)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(GlassPalette.onlineDot.opacity(colorScheme == .dark ? 0.18 : 0.11)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vm.isBusyAction)
+                        .help("立刻执行轻量增量进化（吸收新 PR + 零误报剪枝 + 刷新收敛分与知识图谱）")
+                    } else {
+                        Button("立即建表") {
+                            vm.syncRepoAtlasNow(workspace: workspace)
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundColor(.accentColor)
+                        .disabled(vm.isBusyAction)
                     }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundColor(.accentColor)
-                    .disabled(vm.isBusyAction)
-                    .help("在浏览器中打开完整的交互式「仓库知识架构图谱」（含周期表、分层依赖图、抽象升华主法则与收敛曲线）")
-                } else {
-                    Button("立即建表") {
-                        vm.syncRepoAtlasNow(workspace: workspace)
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundColor(.accentColor)
-                    .disabled(vm.isBusyAction)
+                    Spacer(minLength: 0)
                 }
             }
             if atlas.synced && !atlas.slots.isEmpty {
@@ -6249,6 +6265,14 @@ struct WorkspaceListView: View {
                     action: { vm.showList(.overview) }
                 )
                 Spacer()
+                if !(vm.snapshot?.autonomous_learning?.workspace_evolutions ?? []).isEmpty {
+                    LiquidCapsuleButton(
+                        title: "全部进化",
+                        systemImage: "arrow.triangle.2.circlepath",
+                        disabled: vm.isBusyAction,
+                        action: { vm.evolveAllWorkspacesNow() }
+                    )
+                }
                 Text("工作区 (\(workspaces.count))")
                     .font(.headline)
             }
@@ -6579,7 +6603,21 @@ struct WorkspaceListView: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(vm.isBusyAction)
-                        .help("在浏览器中打开该仓库的完整知识架构图谱（周期表 + 模块依赖图 + PR 对照验收）")
+                        .help("在浏览器中打开该仓库的完整知识架构图谱（周期表 + 模块依赖图 + 抽象主法则 + PR 对照验收）")
+
+                        Button(action: {
+                            vm.evolveWorkspaceNow(workspace: item.id)
+                        }) {
+                            Text("增量进化")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(GlassPalette.onlineDot)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().fill(GlassPalette.onlineDot.opacity(colorScheme == .dark ? 0.18 : 0.11)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vm.isBusyAction)
+                        .help("对该仓库运行 llr repo-loop evolve --approve（学新 PR + 零误报剪枝 + 刷新离线图谱）")
 
                         Button(action: {
                             vm.runPrCollectorNow(workspace: item.id)
@@ -6668,14 +6706,21 @@ struct AutonomousLearningView: View {
                         .fixedSize(horizontal: false, vertical: true)
 
                         let autoLearnOn = auto?.auto_learn_enabled ?? false
-                        HStack(spacing: 8) {
+                        HStack(spacing: 6) {
                             LiquidCapsuleButton(
                                 title: autoLearnOn ? "自动学习: 开" : "自动学习: 关",
                                 systemImage: autoLearnOn ? "bolt.circle.fill" : "bolt.circle",
                                 disabled: vm.isBusyAction,
                                 action: { vm.toggleAllAtlasAutoLearn(enable: !autoLearnOn) }
                             )
-                            if !primaryWs.isEmpty {
+                            if !(auto?.workspace_evolutions ?? []).isEmpty {
+                                LiquidCapsuleButton(
+                                    title: "全部进化",
+                                    systemImage: "arrow.triangle.2.circlepath",
+                                    disabled: vm.isBusyAction,
+                                    action: { vm.evolveAllWorkspacesNow() }
+                                )
+                            } else if !primaryWs.isEmpty {
                                 LiquidCapsuleButton(
                                     title: "架构图谱 ↗",
                                     systemImage: "map",
@@ -6689,7 +6734,7 @@ struct AutonomousLearningView: View {
                                 disabled: false,
                                 action: { vm.showList(.workspaces) }
                             )
-                            Spacer()
+                            Spacer(minLength: 0)
                         }
                     }
                     .padding(12)
@@ -6698,39 +6743,38 @@ struct AutonomousLearningView: View {
                     // 1a. Per-workspace V6 Knowledge Atlas & One-Click Incremental Evolution
                     if let evos = auto?.workspace_evolutions, !evos.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 6) {
-                                Image(systemName: "brain.head.profile")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundColor(.accentColor)
-                                Text("知识图谱与增量进化")
-                                    .font(.system(size: 12.5, weight: .semibold))
-                                    .foregroundColor(GlassPalette.primaryLabel)
-                                if let pTotal = auto?.principles_total, pTotal > 0 {
-                                    Text("主法则 \(pTotal) · 归并 \(auto?.consolidated_fragments_total ?? 0)")
-                                        .font(.system(size: 9.5, weight: .medium))
-                                        .foregroundColor(GlassPalette.onlineDot)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1.5)
-                                        .background(Capsule().fill(GlassPalette.onlineDot.opacity(colorScheme == .dark ? 0.16 : 0.10)))
-                                }
-                                Spacer()
-                                Button {
-                                    vm.evolveAllWorkspacesNow()
-                                } label: {
-                                    HStack(spacing: 3) {
-                                        Image(systemName: "arrow.triangle.2.circlepath")
-                                            .font(.system(size: 9, weight: .semibold))
-                                        Text("全部进化")
-                                            .font(.system(size: 10, weight: .semibold))
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "brain.head.profile")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundColor(.accentColor)
+                                    Text("知识图谱与增量进化")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundColor(GlassPalette.primaryLabel)
+                                    Spacer(minLength: 4)
+                                    Button {
+                                        vm.evolveAllWorkspacesNow()
+                                    } label: {
+                                        HStack(spacing: 3) {
+                                            Image(systemName: "arrow.triangle.2.circlepath")
+                                                .font(.system(size: 9, weight: .semibold))
+                                            Text("全部进化")
+                                                .font(.system(size: 10, weight: .semibold))
+                                        }
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3.5)
+                                        .background(Capsule().fill(Color.accentColor))
                                     }
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3.5)
-                                    .background(Capsule().fill(Color.accentColor))
+                                    .buttonStyle(.plain)
+                                    .disabled(vm.isBusyAction)
+                                    .help("对以下全部仓库一键运行 repo-loop evolve（吸收新 PR、零误报剪枝并刷新离线图谱）")
                                 }
-                                .buttonStyle(.plain)
-                                .disabled(vm.isBusyAction)
-                                .help("对以下全部仓库一键运行 repo-loop evolve（吸收新 PR、零误报剪枝并刷新离线图谱）")
+                                if let pTotal = auto?.principles_total, pTotal > 0 {
+                                    Text("抽象主法则 \(auto?.runtime_principles_total ?? 0)/\(pTotal) 已实证 · 已归并 \(auto?.consolidated_fragments_total ?? 0) 条 PR 碎片")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundColor(GlassPalette.onlineDot)
+                                }
                             }
 
                             ForEach(evos) { ev in
@@ -6740,6 +6784,7 @@ struct AutonomousLearningView: View {
                                             .font(.system(size: 11, weight: .semibold))
                                             .foregroundColor(GlassPalette.primaryLabel)
                                             .lineLimit(1)
+                                        Spacer(minLength: 4)
                                         if let score = ev.convergence_score {
                                             Text("收敛 \(String(format: "%.1f", score))%")
                                                 .font(.system(size: 9.5, weight: .semibold))
@@ -6753,7 +6798,9 @@ struct AutonomousLearningView: View {
                                                     )
                                                 )
                                         }
-                                        Spacer(minLength: 4)
+                                    }
+
+                                    HStack(spacing: 6) {
                                         Button {
                                             vm.openRepoAtlasPage(workspace: ev.workspace)
                                         } label: {
@@ -6764,7 +6811,7 @@ struct AutonomousLearningView: View {
                                                     .font(.system(size: 9.5, weight: .semibold))
                                             }
                                             .foregroundColor(.accentColor)
-                                            .padding(.horizontal, 7)
+                                            .padding(.horizontal, 7.5)
                                             .padding(.vertical, 3)
                                             .background(Capsule().fill(GlassPalette.microCapsuleFill(colorScheme)))
                                         }
@@ -6782,13 +6829,14 @@ struct AutonomousLearningView: View {
                                                     .font(.system(size: 9.5, weight: .semibold))
                                             }
                                             .foregroundColor(GlassPalette.onlineDot)
-                                            .padding(.horizontal, 7)
+                                            .padding(.horizontal, 7.5)
                                             .padding(.vertical, 3)
                                             .background(Capsule().fill(GlassPalette.onlineDot.opacity(colorScheme == .dark ? 0.18 : 0.11)))
                                         }
                                         .buttonStyle(.plain)
                                         .disabled(vm.isBusyAction)
                                         .help("对该仓库运行 llr repo-loop evolve --approve（学新 PR + 零误报剪枝 + 刷新图谱）")
+                                        Spacer(minLength: 0)
                                     }
 
                                     let metricsLine: String = {
