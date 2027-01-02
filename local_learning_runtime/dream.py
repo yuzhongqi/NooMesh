@@ -597,12 +597,13 @@ def run_idle_dreams(store: Store) -> List[Dict[str, Any]]:
             from .teaching import idle_teaching
             from .growth import idle_host
             from .repo_atlas_learner import idle_atlas_learn
-            from .repo_consolidate import run_incremental_evolution_tick
+            from .repo_consolidate import auto_consolidate_next_facet, run_incremental_evolution_tick
             host_job = idle_host(store, workspace)
             teaching = (idle_teaching(store, workspace) if host_job == "DISABLED"
                         else {"status": "HOST_SELECTED", "attempts": 0})
             atlas_learn = idle_atlas_learn(store, workspace)
             reinforce_tick: Dict[str, Any] = {"status": "DISABLED", "studies_completed": 0}
+            auto_cons: Dict[str, Any] = {"status": "SKIPPED"}
             if atlas_learn.get("status") != "DISABLED":
                 try:
                     evo = run_incremental_evolution_tick(
@@ -616,6 +617,9 @@ def run_idle_dreams(store: Store) -> List[Dict[str, Any]]:
                         "benchmark": evo.get("benchmark") or {},
                         "next_consolidation_facet": ((evo.get("next_consolidation_facet") or {}).get("facet_id") or ""),
                     }
+                    auto_cons = auto_consolidate_next_facet(
+                        store, workspace, min_raw_laws=5, approve=True,
+                    )
                 except (RuntimeErrorBase, ValueError, OSError):
                     reinforce_tick = {"status": "SKIPPED_ERROR", "studies_completed": 0}
             ts = now()
@@ -637,6 +641,7 @@ def run_idle_dreams(store: Store) -> List[Dict[str, Any]]:
                     "fp_patterns_stripped": int(reinforce_tick.get("fp_patterns_stripped", 0)),
                     "noisy_laws_retired": int(reinforce_tick.get("noisy_laws_retired", 0)),
                     "next_consolidation_facet": reinforce_tick.get("next_consolidation_facet", ""),
+                    "auto_consolidation_status": auto_cons.get("status", "SKIPPED"),
                     "convergence_score": ((reinforce_tick.get("benchmark") or {}).get("convergence_score")),
                 },
                 "host_job": host_job,

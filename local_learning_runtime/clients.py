@@ -325,8 +325,13 @@ def _maybe_auto_pre_coding_brief(
         ]
 
     from .repo_atlas_learner import build_session_auto_study_directive
+    from .repo_consolidate import build_session_consolidation_directive
     auto_study = build_session_auto_study_directive(
         store, workspace, session, epoch, cur_seq, query_text=query_text, rel_paths=rel_paths[:6],
+    )
+    auto_consolidate = (
+        None if auto_study
+        else build_session_consolidation_directive(store, workspace, session, epoch, cur_seq)
     )
 
     out: Dict[str, Any] = {
@@ -341,13 +346,15 @@ def _maybe_auto_pre_coding_brief(
         "runtime_claims": brief.get("runtime_claims", [])[:2],
         "missing_slots_jit": missing_jit,
         **({"atlas_auto_study": auto_study} if auto_study else {}),
+        **({"facet_auto_consolidate": auto_consolidate} if auto_consolidate else {}),
         "directives": brief.get("design_directives", ())[:4],
     }
     for trim_key in ("missing_slots_jit", "semantic_findings", "runtime_claims", "atlas_slots"):
         while len(canonical(out).encode("utf-8")) > 4800 and out.get(trim_key):
             out[trim_key].pop()
-    if len(canonical(out).encode("utf-8")) > 4800 and "atlas_auto_study" in out:
-        out.pop("atlas_auto_study", None)
+    for drop_key in ("facet_auto_consolidate", "atlas_auto_study"):
+        if len(canonical(out).encode("utf-8")) > 4800 and drop_key in out:
+            out.pop(drop_key, None)
     while len(canonical(out).encode("utf-8")) > 4800 and len(out["in_context_dpo_pairs"]) > 1:
         out["in_context_dpo_pairs"].pop()
     with store.transaction():
