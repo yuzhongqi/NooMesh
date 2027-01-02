@@ -892,12 +892,14 @@ def distill_fetched_prs(
         pr_pairs: List[Dict[str, Any]] = []
 
         file_cache: Dict[Tuple[str, str], Tuple[str, bool]] = {}
+        from .repo_consolidate import is_foreign_platform_path
         eligible_comments = [
             cm for cm in (norm.get("comments") or ())
             if cm.get("caused_edit")
             and cm.get("author_kind") not in ("system", "bot_noise")
             and cm.get("status") not in ("wont_fix", "by_design")
             and len((cm.get("text") or "").strip()) >= 12
+            and not is_foreign_platform_path(workspace, str(cm.get("path") or ""))
         ]
         # Bounded parallel prefetch of unique (sha, path) revisions when remote fallback is enabled.
         if remote_file_fetcher is not None and after_sha and len(eligible_comments) > 1:

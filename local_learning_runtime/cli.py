@@ -877,6 +877,26 @@ def parser() -> argparse.ArgumentParser:
     rl_bm = rloop_sub.add_parser("benchmark")
     rl_bm.add_argument("--workspace", required=True)
     rl_bm.add_argument("--no-record", action="store_true")
+    rl_fc = rloop_sub.add_parser("facets")
+    rl_fc.add_argument("--workspace", required=True)
+    rl_pf = rloop_sub.add_parser("prune-fp")
+    rl_pf.add_argument("--workspace", required=True)
+    rl_pf.add_argument("--dry-run", action="store_true")
+    rl_pf.add_argument("--approve", action="store_true")
+    rl_br = rloop_sub.add_parser("brief")
+    rl_br.add_argument("--workspace", required=True)
+    rl_br.add_argument("--facet", required=True)
+    rl_br.add_argument("--max-laws", type=int, default=80)
+    rl_cs = rloop_sub.add_parser("consolidate")
+    rl_cs.add_argument("--workspace", required=True)
+    rl_cs.add_argument("--facet", required=True)
+    rl_cs.add_argument("--file", required=True, type=Path)
+    rl_cs.add_argument("--no-memo", action="store_true")
+    rl_cs.add_argument("--approve", action="store_true")
+    rl_ev = rloop_sub.add_parser("evolve")
+    rl_ev.add_argument("--workspace", required=True)
+    rl_ev.add_argument("--max-studies", type=int, default=8)
+    rl_ev.add_argument("--approve", action="store_true")
     return result
 
 
@@ -1490,6 +1510,34 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
         if args.loop_action == "benchmark":
             return run_held_out_pr_benchmark(
                 store, args.workspace, record_checkpoint=not args.no_record,
+            )
+        if args.loop_action in ("facets", "prune-fp", "brief", "consolidate", "evolve"):
+            from .repo_consolidate import (
+                commit_abstracted_principles,
+                discover_engineering_facets,
+                prepare_facet_consolidation_brief,
+                prune_false_positive_laws,
+                run_incremental_evolution_tick,
+            )
+            if args.loop_action == "facets":
+                return discover_engineering_facets(store, args.workspace)
+            if args.loop_action == "prune-fp":
+                return prune_false_positive_laws(
+                    store, args.workspace, apply=not args.dry_run, approve=args.approve,
+                )
+            if args.loop_action == "brief":
+                return prepare_facet_consolidation_brief(
+                    store, args.workspace, args.facet, max_raw_laws=args.max_laws,
+                )
+            if args.loop_action == "consolidate":
+                payload = read_json(args.file)
+                principles = payload.get("principles") if isinstance(payload, dict) else payload
+                return commit_abstracted_principles(
+                    store, args.workspace, args.facet, principles or (),
+                    publish_memo=not args.no_memo, approve=args.approve,
+                )
+            return run_incremental_evolution_tick(
+                store, args.workspace, max_studies=args.max_studies, approve=args.approve,
             )
         if args.loop_action == "verify-law":
             return verify_law_runtime(
