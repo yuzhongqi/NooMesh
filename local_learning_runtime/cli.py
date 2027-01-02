@@ -897,6 +897,33 @@ def parser() -> argparse.ArgumentParser:
     rl_ev.add_argument("--workspace", required=True)
     rl_ev.add_argument("--max-studies", type=int, default=8)
     rl_ev.add_argument("--approve", action="store_true")
+    rl_ac = rloop_sub.add_parser("auto-consolidate")
+    rl_ac.add_argument("--workspace", required=True)
+    rl_ac.add_argument("--facet", default=None)
+    rl_ac.add_argument("--min-raw-laws", type=int, default=3)
+    rl_ac.add_argument("--approve", action="store_true")
+    rl_pc = rloop_sub.add_parser("probe-config")
+    rl_pc.add_argument("--workspace", required=True)
+    rl_pc.add_argument("--runner", choices=["auto", "gradle", "swift", "python", "go", "cargo", "npm"], default="auto")
+    rl_pc.add_argument("--subdir", default="")
+    rl_pc.add_argument("--extra-arg", action="append", default=[])
+    rl_pc.add_argument("--block-module", action="append", default=[])
+    rl_pc.add_argument("--timeout", type=int, default=180)
+    rl_pc.add_argument("--disable", action="store_true")
+    rl_pc.add_argument("--approve", action="store_true")
+    rl_va = rloop_sub.add_parser("verify-auto")
+    rl_va.add_argument("--workspace", required=True)
+    rl_va.add_argument("--law", default=None)
+    rl_va.add_argument("--approve", action="store_true")
+    rl_ap = rloop_sub.add_parser("autopilot")
+    rl_ap.add_argument("--workspace", required=True)
+    rl_ap.add_argument("--max-prs", type=int, default=15)
+    rl_ap.add_argument("--max-studies", type=int, default=15)
+    rl_ap.add_argument("--max-consolidations", type=int, default=2)
+    rl_ap.add_argument("--run-tests", action="store_true")
+    rl_ap.add_argument("--max-runtime-probes", type=int, default=2)
+    rl_ap.add_argument("--skip-static-sync", action="store_true")
+    rl_ap.add_argument("--approve", action="store_true")
     return result
 
 
@@ -1538,6 +1565,39 @@ def dispatch(store: Store, args: argparse.Namespace) -> Any:
                 )
             return run_incremental_evolution_tick(
                 store, args.workspace, max_studies=args.max_studies, approve=args.approve,
+            )
+        if args.loop_action == "auto-consolidate":
+            from .repo_consolidate import auto_consolidate_next_facet
+            return auto_consolidate_next_facet(
+                store, args.workspace, facet_id=args.facet,
+                min_raw_laws=args.min_raw_laws, approve=args.approve,
+            )
+        if args.loop_action in ("probe-config", "verify-auto", "autopilot"):
+            from .repo_autopilot import (
+                register_runtime_probe_profile,
+                run_autonomous_repo_learn,
+                run_hypothesis_runtime_probe,
+            )
+            if args.loop_action == "probe-config":
+                return register_runtime_probe_profile(
+                    store, args.workspace, enabled=not args.disable,
+                    runner_kind=args.runner, subdir=args.subdir,
+                    extra_args=args.extra_arg, blocked_modules=args.block_module,
+                    timeout_seconds=args.timeout, approve=args.approve,
+                )
+            if args.loop_action == "verify-auto":
+                return run_hypothesis_runtime_probe(
+                    store, args.workspace, law_id=args.law, approve=args.approve,
+                )
+            return run_autonomous_repo_learn(
+                store, args.workspace,
+                max_prs=args.max_prs,
+                max_studies=args.max_studies,
+                max_consolidations=args.max_consolidations,
+                run_tests=args.run_tests,
+                max_runtime_probes=args.max_runtime_probes,
+                skip_static_sync=args.skip_static_sync,
+                approve=args.approve,
             )
         if args.loop_action == "verify-law":
             return verify_law_runtime(
