@@ -222,6 +222,23 @@ struct RecentPairPreviewItem: Decodable, Identifiable, Equatable {
     let created_ago: String
 }
 
+struct WorkspaceEvolutionItem: Decodable, Identifiable, Equatable {
+    var id: String { workspace }
+    let workspace: String
+    let atlas_synced: Bool
+    let atlas_slots_total: Int
+    let atlas_completeness_pct: Double
+    let principles_count: Int
+    let runtime_principles_count: Int
+    let consolidated_fragments_count: Int
+    let convergence_score: Double?
+    let seam_hit_pct: Double?
+    let rejected_catch_pct: Double?
+    let merged_clean_pct: Double?
+    let active_pairs: Int
+    let last_evolved_ago: String
+}
+
 struct AutonomousLearningSnapshot: Decodable, Equatable {
     let dpo_active_total: Int
     let dpo_stale_total: Int
@@ -245,6 +262,10 @@ struct AutonomousLearningSnapshot: Decodable, Equatable {
     let auto_learn_total_workspaces: Int?
     let recent_pairs_24h: Int?
     let recent_pairs_preview: [RecentPairPreviewItem]?
+    let principles_total: Int?
+    let runtime_principles_total: Int?
+    let consolidated_fragments_total: Int?
+    let workspace_evolutions: [WorkspaceEvolutionItem]?
 }
 
 struct GasGaugeSnapshot: Decodable, Equatable {
@@ -1456,6 +1477,67 @@ final class DashboardViewModel: ObservableObject {
                 guard let self = self else { return }
                 self.isBusyAction = false
                 self.showTemporaryToast(ok ? "已在浏览器打开仓库知识架构图谱" : "生成知识架构图谱失败，请重试")
+            }
+        }
+    }
+
+    func evolveWorkspaceNow(workspace: String) {
+        guard !isBusyAction, !workspace.isEmpty else { return }
+        isBusyAction = true
+        toastMessage = "正在增量进化 \(workspace)（学新 PR + 零误报剪枝 + 刷新图谱）…"
+        let localCLI = cli
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let data = localCLI.executeJSON(["repo-loop", "evolve", "--workspace", workspace, "--approve"])
+            _ = localCLI.executeJSON(["repo-atlas", "open", "--workspace", workspace, "--no-open"])
+            let msg: String = {
+                guard let data = data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let bm = obj["benchmark"] as? [String: Any] else {
+                    return "增量进化 \(workspace) 失败，请确认后台服务已在线"
+                }
+                let score = bm["convergence_score"] as? Double ?? 0.0
+                let clean = bm["merged_clean_pct"] as? Double ?? 0.0
+                let studies = obj["studies_completed"] as? Int ?? 0
+                let stripped = obj["fp_patterns_stripped"] as? Int ?? 0
+                return "已进化 \(workspace)：收敛 \(String(format: "%.1f", score))% · 零误报 \(String(format: "%.1f", clean))%（+\(studies) PR / 剪枝 \(stripped)）"
+            }()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isBusyAction = false
+                self.showTemporaryToast(msg)
+                self.refreshDashboardAndList()
+            }
+        }
+    }
+
+    func evolveAllWorkspacesNow() {
+        let targets = (snapshot?.autonomous_learning?.workspace_evolutions ?? [])
+            .map(\.workspace)
+            .filter { !$0.isEmpty }
+        guard !isBusyAction, !targets.isEmpty else { return }
+        isBusyAction = true
+        toastMessage = "正在批量增量进化 \(targets.count) 个仓库…"
+        let localCLI = cli
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var okCount = 0
+            var totalStudies = 0
+            var totalStripped = 0
+            for ws in targets {
+                if let data = localCLI.executeJSON(["repo-loop", "evolve", "--workspace", ws, "--approve"]),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   obj["benchmark"] != nil {
+                    okCount += 1
+                    totalStudies += obj["studies_completed"] as? Int ?? 0
+                    totalStripped += obj["fp_patterns_stripped"] as? Int ?? 0
+                    _ = localCLI.executeJSON(["repo-atlas", "open", "--workspace", ws, "--no-open"])
+                }
+            }
+            let msg = "已完成 \(okCount)/\(targets.count) 仓增量进化（+\(totalStudies) PR 精读 · 零误报剪枝 \(totalStripped) 条）"
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isBusyAction = false
+                self.showTemporaryToast(msg)
+                self.refreshDashboardAndList()
             }
         }
     }
@@ -4800,6 +4882,14 @@ struct LearningHomeView: View {
                         : "点击开启周期表自动研学：空闲后台或日常会话自动逐格精读并锚定 Repo Delta"
                 )
                 if atlas.synced {
+                    Button("增量进化") {
+                        vm.evolveWorkspaceNow(workspace: workspace)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(GlassPalette.onlineDot)
+                    .disabled(vm.isBusyAction)
+                    .help("立刻执行轻量增量进化（吸收新 PR + 零误报剪枝 + 刷新收敛分与知识图谱）")
                     Button("知识图谱 ↗") {
                         vm.openRepoAtlasPage(workspace: workspace)
                     }
@@ -4807,7 +4897,7 @@ struct LearningHomeView: View {
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundColor(.accentColor)
                     .disabled(vm.isBusyAction)
-                    .help("在浏览器中打开完整的交互式「仓库知识架构图谱」（含周期表、分层依赖图与 PR 红黑对照验收流水）")
+                    .help("在浏览器中打开完整的交互式「仓库知识架构图谱」（含周期表、分层依赖图、抽象升华主法则与收敛曲线）")
                 } else {
                     Button("立即建表") {
                         vm.syncRepoAtlasNow(workspace: workspace)
@@ -6605,6 +6695,133 @@ struct AutonomousLearningView: View {
                     .padding(12)
                     .liquidDroplet(cornerRadius: 14, emphasized: true)
 
+                    // 1a. Per-workspace V6 Knowledge Atlas & One-Click Incremental Evolution
+                    if let evos = auto?.workspace_evolutions, !evos.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "brain.head.profile")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(.accentColor)
+                                Text("知识图谱与增量进化")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundColor(GlassPalette.primaryLabel)
+                                if let pTotal = auto?.principles_total, pTotal > 0 {
+                                    Text("主法则 \(pTotal) · 归并 \(auto?.consolidated_fragments_total ?? 0)")
+                                        .font(.system(size: 9.5, weight: .medium))
+                                        .foregroundColor(GlassPalette.onlineDot)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(Capsule().fill(GlassPalette.onlineDot.opacity(colorScheme == .dark ? 0.16 : 0.10)))
+                                }
+                                Spacer()
+                                Button {
+                                    vm.evolveAllWorkspacesNow()
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "arrow.triangle.2.circlepath")
+                                            .font(.system(size: 9, weight: .semibold))
+                                        Text("全部进化")
+                                            .font(.system(size: 10, weight: .semibold))
+                                    }
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3.5)
+                                    .background(Capsule().fill(Color.accentColor))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(vm.isBusyAction)
+                                .help("对以下全部仓库一键运行 repo-loop evolve（吸收新 PR、零误报剪枝并刷新离线图谱）")
+                            }
+
+                            ForEach(evos) { ev in
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack(spacing: 6) {
+                                        Text(ev.workspace)
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundColor(GlassPalette.primaryLabel)
+                                            .lineLimit(1)
+                                        if let score = ev.convergence_score {
+                                            Text("收敛 \(String(format: "%.1f", score))%")
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                                .foregroundColor(score >= 85 ? GlassPalette.onlineDot : .accentColor)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
+                                                .background(
+                                                    Capsule().fill(
+                                                        (score >= 85 ? GlassPalette.onlineDot : Color.accentColor)
+                                                            .opacity(colorScheme == .dark ? 0.18 : 0.11)
+                                                    )
+                                                )
+                                        }
+                                        Spacer(minLength: 4)
+                                        Button {
+                                            vm.openRepoAtlasPage(workspace: ev.workspace)
+                                        } label: {
+                                            HStack(spacing: 2.5) {
+                                                Image(systemName: "map")
+                                                    .font(.system(size: 9, weight: .medium))
+                                                Text("图谱 ↗")
+                                                    .font(.system(size: 9.5, weight: .semibold))
+                                            }
+                                            .foregroundColor(.accentColor)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 3)
+                                            .background(Capsule().fill(GlassPalette.microCapsuleFill(colorScheme)))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(vm.isBusyAction)
+                                        .help("生成并在浏览器中打开 \(ev.workspace) 离线知识与主法则图谱")
+
+                                        Button {
+                                            vm.evolveWorkspaceNow(workspace: ev.workspace)
+                                        } label: {
+                                            HStack(spacing: 2.5) {
+                                                Image(systemName: "sparkles")
+                                                    .font(.system(size: 9, weight: .medium))
+                                                Text("增量进化")
+                                                    .font(.system(size: 9.5, weight: .semibold))
+                                            }
+                                            .foregroundColor(GlassPalette.onlineDot)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 3)
+                                            .background(Capsule().fill(GlassPalette.onlineDot.opacity(colorScheme == .dark ? 0.18 : 0.11)))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(vm.isBusyAction)
+                                        .help("对该仓库运行 llr repo-loop evolve --approve（学新 PR + 零误报剪枝 + 刷新图谱）")
+                                    }
+
+                                    let metricsLine: String = {
+                                        var parts: [String] = []
+                                        if ev.atlas_synced {
+                                            parts.append("周期表 \(ev.atlas_slots_total) 格 (\(String(format: "%.0f", ev.atlas_completeness_pct))%)")
+                                        }
+                                        if ev.principles_count > 0 {
+                                            parts.append("主法则 \(ev.runtime_principles_count)/\(ev.principles_count) 实证 · 归并 \(ev.consolidated_fragments_count) 碎片")
+                                        }
+                                        if let rej = ev.rejected_catch_pct, let clean = ev.merged_clean_pct {
+                                            parts.append("拦截 \(String(format: "%.1f", rej))% · 零误报 \(String(format: "%.1f", clean))%")
+                                        }
+                                        parts.append("对照 \(ev.active_pairs) 条")
+                                        return parts.joined(separator: " · ")
+                                    }()
+                                    Text(metricsLine)
+                                        .font(.system(size: 9.5))
+                                        .foregroundColor(GlassPalette.secondaryLabel)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(8.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(GlassPalette.microCapsuleFill(colorScheme))
+                                )
+                            }
+                        }
+                        .padding(12)
+                        .liquidDroplet(cornerRadius: 14)
+                    }
+
                     // 1b. Latest harvested PR review lessons preview (1-click jump to What We Learned)
                     if let previews = auto?.recent_pairs_preview, !previews.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
@@ -7241,6 +7458,11 @@ struct DashboardPopoverView: View {
         let subtitle: String = {
             if pendGates > 0 {
                 return "发现 \(pendGates) 条零误报高频反模式，点击一键批准升格硬门禁"
+            }
+            if let pTotal = auto?.principles_total, pTotal > 0 {
+                let cTotal = auto?.consolidated_fragments_total ?? 0
+                let rtTotal = auto?.runtime_principles_total ?? 0
+                return "抽象主法则 \(rtTotal)/\(pTotal) 已实证（归并 \(cTotal) 碎片）· 点击打开图谱或一键进化"
             }
             if retro7d > 0 {
                 return "近 7 天复盘 \(retro7d) 个 PR · 均返工 \(String(format: "%.1f", avgRework)) 条/PR"

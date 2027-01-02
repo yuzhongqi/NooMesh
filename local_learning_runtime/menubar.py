@@ -695,6 +695,92 @@ def _autonomous_learning_snapshot(store: Store, clock: datetime) -> Tuple[Dict[s
             "created_ago": relative_time_zh(r["created_at"], clock),
         })
 
+    # Per-workspace V6 Atlas + Abstractive Consolidation + Held-Out Convergence summaries (pure SQLite).
+    maturity_weights = {
+        "RUNTIME_VERIFIED": 1.0,
+        "PR_CORROBORATED": 0.85,
+        "EXPLORED": 0.65,
+        "STATIC_MAPPED": 0.35,
+        "DRIFTED": 0.25,
+    }
+    slots_by_ws: Dict[str, List[str]] = {}
+    for r in store.db.execute("SELECT workspace, maturity FROM repo_knowledge_slots"):
+        if r["workspace"] in registered_ws_ids:
+            slots_by_ws.setdefault(r["workspace"], []).append(str(r["maturity"] or ""))
+
+    laws_stats_by_ws: Dict[str, Dict[str, int]] = {}
+    principles_total = 0
+    runtime_principles_total = 0
+    consolidated_fragments_total = 0
+    for r in store.db.execute("SELECT workspace, lifecycle, body FROM repo_laws"):
+        ws_id = r["workspace"]
+        if ws_id not in registered_ws_ids:
+            continue
+        st = laws_stats_by_ws.setdefault(ws_id, {
+            "principles": 0, "runtime_principles": 0, "consolidated": 0, "active": 0,
+        })
+        lc = str(r["lifecycle"] or "")
+        if lc == "CONSOLIDATED":
+            st["consolidated"] += 1
+            consolidated_fragments_total += 1
+            continue
+        if lc == "FALSIFIED":
+            continue
+        st["active"] += 1
+        try:
+            lb = json.loads(r["body"]) if r["body"] else {}
+        except ValueError:
+            lb = {}
+        if lb.get("is_abstracted_principle"):
+            st["principles"] += 1
+            principles_total += 1
+            if lc == "RUNTIME_VERIFIED":
+                st["runtime_principles"] += 1
+                runtime_principles_total += 1
+
+    latest_bm_by_ws: Dict[str, Dict[str, Any]] = {}
+    for r in store.db.execute(
+        "SELECT workspace, convergence_score, seam_hit_pct, rejected_catch_pct, merged_clean_pct, created_at "
+        "FROM repo_benchmark_runs ORDER BY created_at ASC, id ASC"
+    ):
+        if r["workspace"] in registered_ws_ids:
+            latest_bm_by_ws[r["workspace"]] = {
+                "convergence_score": float(r["convergence_score"] or 0.0),
+                "seam_hit_pct": float(r["seam_hit_pct"] or 0.0),
+                "rejected_catch_pct": float(r["rejected_catch_pct"] or 0.0),
+                "merged_clean_pct": float(r["merged_clean_pct"] or 0.0),
+                "created_at": str(r["created_at"] or ""),
+            }
+
+    evo_ws_ids = sorted(
+        (set(slots_by_ws) | set(laws_stats_by_ws) | set(latest_bm_by_ws)) & registered_ws_ids
+    )
+    workspace_evolutions: List[Dict[str, Any]] = []
+    for ws_id in evo_ws_ids:
+        ms = slots_by_ws.get(ws_id) or []
+        comp_pct = round((sum(maturity_weights.get(m, 0.0) for m in ms) / float(len(ms))) * 100.0, 1) if ms else 0.0
+        ls = laws_stats_by_ws.get(ws_id) or {}
+        bm = latest_bm_by_ws.get(ws_id) or {}
+        b_ws = by_ws.get(ws_id) or {}
+        workspace_evolutions.append({
+            "workspace": ws_id,
+            "atlas_synced": len(ms) > 0,
+            "atlas_slots_total": len(ms),
+            "atlas_completeness_pct": comp_pct,
+            "principles_count": int(ls.get("principles", 0)),
+            "runtime_principles_count": int(ls.get("runtime_principles", 0)),
+            "consolidated_fragments_count": int(ls.get("consolidated", 0)),
+            "convergence_score": bm.get("convergence_score"),
+            "seam_hit_pct": bm.get("seam_hit_pct"),
+            "rejected_catch_pct": bm.get("rejected_catch_pct"),
+            "merged_clean_pct": bm.get("merged_clean_pct"),
+            "active_pairs": int(b_ws.get("dpo_active", 0)),
+            "last_evolved_ago": relative_time_zh(bm.get("created_at"), clock) if bm.get("created_at") else "尚未评测",
+        })
+    workspace_evolutions.sort(
+        key=lambda x: (-(x["convergence_score"] or -1.0), -x["active_pairs"], x["workspace"].casefold())
+    )
+
     summary = {
         "dpo_active_total": dpo_active_total,
         "dpo_stale_total": dpo_stale_total,
@@ -718,6 +804,10 @@ def _autonomous_learning_snapshot(store: Store, clock: datetime) -> Tuple[Dict[s
         "auto_learn_total_workspaces": len(registered_ws_ids),
         "recent_pairs_24h": recent_pairs_24h,
         "recent_pairs_preview": recent_pairs_preview,
+        "principles_total": principles_total,
+        "runtime_principles_total": runtime_principles_total,
+        "consolidated_fragments_total": consolidated_fragments_total,
+        "workspace_evolutions": workspace_evolutions,
     }
     return by_ws, summary
 
