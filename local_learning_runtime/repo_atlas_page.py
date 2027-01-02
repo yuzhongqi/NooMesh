@@ -1335,7 +1335,8 @@ _ATLAS_JS = r"""
     const kpi = el("div", "stat-grid");
     [
       ["已精读 PR 案例", R.total_pr_studies || 0, "训练池 " + (R.train_pr_pool || 0) + " · 留出评测集 " + (R.held_out_eval_prs || 0) + " PR"],
-      ["沉淀工程规律", R.total_laws || 0, "多 PR 强化 " + ((R.law_lifecycle_counts || {}).CORROBORATED || 0) + " · 运行实证 " + ((R.law_lifecycle_counts || {}).RUNTIME_VERIFIED || 0)],
+      ["抽象升华主法则", (R.principles_count || 0) + " / " + (R.total_laws || 0),
+       "已归并碎片 " + (R.consolidated_fragments_count || 0) + " 条 · 运行实证 " + ((R.law_lifecycle_counts || {}).RUNTIME_VERIFIED || 0) + " 条"],
       ["最新留出集收敛分", curve.length ? (curve[curve.length - 1].convergence_score.toFixed(1) + "%") : "未评测",
        curve.length ? ("架构命中 " + curve[curve.length - 1].seam_hit_pct + "% · 改前拦截 " + curve[curve.length - 1].rejected_catch_pct + "% · 合并零误报 " + curve[curve.length - 1].merged_clean_pct + "%") : "运行 llr repo-loop tick 生成收敛曲线"]
     ].forEach(([k, v, s]) => {
@@ -1422,17 +1423,29 @@ _ATLAS_JS = r"""
         items.slice(0, 20).forEach(lw => {
           const card = el("div", "audit-card");
           const meta = el("div", "audit-meta");
+          if (lw.is_abstracted_principle) {
+            meta.append(el("span", "tier-tag", "🧠 抽象升华主法则"));
+          }
           meta.append(
             el("span", lw.lifecycle === "RUNTIME_VERIFIED" ? "tier-tag" : "ok-tag", lw.lifecycle_label + " · v" + lw.version),
-            el("b", "mono", lw.slot_id),
-            el("span", "", "强化 x" + lw.support_count + " · 置信度 " + Math.round(lw.confidence * 100) + "% · PR: " + (lw.supporting_prs || []).slice(0, 4).join(", "))
+            el("b", "mono", lw.facet_id || lw.slot_id),
+            el("span", "", "支撑 PR x" + lw.support_count + " · 置信度 " + Math.round(lw.confidence * 100) + "% · " + (lw.supporting_prs || []).slice(0, 4).join(", "))
           );
           card.append(meta, el("div", "audit-title", lw.title), el("div", "audit-crit", lw.statement));
+          if (lw.mechanism_why) {
+            card.append(el("div", "sub", "⚙️ 因果机理：" + lw.mechanism_why));
+          }
+          if (lw.scope_variants && lw.scope_variants.length) {
+            card.append(el("div", "sub", "🧭 分场景边界：" + lw.scope_variants.join(" ｜ ")));
+          }
+          if (lw.falsifiable_hypothesis) {
+            card.append(el("div", "sub", "🧪 待证伪假设：" + lw.falsifiable_hypothesis));
+          }
           if (lw.forbidden_patterns && lw.forbidden_patterns.length) {
-            card.append(el("div", "sub mono", "🚫 反模式特征：" + lw.forbidden_patterns.join(", ")));
+            card.append(el("div", "sub mono", "🚫 零误报拦截特征：" + lw.forbidden_patterns.slice(0, 8).join(", ") + (lw.forbidden_patterns.length > 8 ? " …(共" + lw.forbidden_patterns.length + "项)" : "")));
           }
           if (lw.preferred_seams && lw.preferred_seams.length) {
-            card.append(el("div", "sub mono", "✅ 推荐范式：" + lw.preferred_seams.join(", ")));
+            card.append(el("div", "sub mono", "✅ 推荐范式：" + lw.preferred_seams.slice(0, 8).join(", ") + (lw.preferred_seams.length > 8 ? " …(共" + lw.preferred_seams.length + "项)" : "")));
           }
           box.appendChild(card);
         });

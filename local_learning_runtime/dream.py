@@ -597,7 +597,7 @@ def run_idle_dreams(store: Store) -> List[Dict[str, Any]]:
             from .teaching import idle_teaching
             from .growth import idle_host
             from .repo_atlas_learner import idle_atlas_learn
-            from .repo_reinforce import run_autonomous_reinforcement_tick
+            from .repo_consolidate import run_incremental_evolution_tick
             host_job = idle_host(store, workspace)
             teaching = (idle_teaching(store, workspace) if host_job == "DISABLED"
                         else {"status": "HOST_SELECTED", "attempts": 0})
@@ -605,9 +605,17 @@ def run_idle_dreams(store: Store) -> List[Dict[str, Any]]:
             reinforce_tick: Dict[str, Any] = {"status": "DISABLED", "studies_completed": 0}
             if atlas_learn.get("status") != "DISABLED":
                 try:
-                    reinforce_tick = run_autonomous_reinforcement_tick(
-                        store, workspace, max_studies=2, run_benchmark=True,
+                    evo = run_incremental_evolution_tick(
+                        store, workspace, max_studies=2, approve=True,
                     )
+                    reinforce_tick = {
+                        "status": "EVOLVED" if evo.get("studies_completed") or evo.get("fp_patterns_stripped") else "STEADY",
+                        "studies_completed": int(evo.get("studies_completed", 0)),
+                        "fp_patterns_stripped": int(evo.get("fp_patterns_stripped", 0)),
+                        "noisy_laws_retired": int(evo.get("noisy_laws_retired", 0)),
+                        "benchmark": evo.get("benchmark") or {},
+                        "next_consolidation_facet": ((evo.get("next_consolidation_facet") or {}).get("facet_id") or ""),
+                    }
                 except (RuntimeErrorBase, ValueError, OSError):
                     reinforce_tick = {"status": "SKIPPED_ERROR", "studies_completed": 0}
             ts = now()
@@ -626,6 +634,9 @@ def run_idle_dreams(store: Store) -> List[Dict[str, Any]]:
                 "reinforce_loop": {
                     "status": reinforce_tick.get("status", "SKIPPED"),
                     "studies_completed": int(reinforce_tick.get("studies_completed", 0)),
+                    "fp_patterns_stripped": int(reinforce_tick.get("fp_patterns_stripped", 0)),
+                    "noisy_laws_retired": int(reinforce_tick.get("noisy_laws_retired", 0)),
+                    "next_consolidation_facet": reinforce_tick.get("next_consolidation_facet", ""),
                     "convergence_score": ((reinforce_tick.get("benchmark") or {}).get("convergence_score")),
                 },
                 "host_job": host_job,
