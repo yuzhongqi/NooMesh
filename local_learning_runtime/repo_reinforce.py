@@ -33,14 +33,55 @@ REPO_LAW_SCHEMA = "llr.repo_law.v1"
 BENCHMARK_SCHEMA = "llr.repo_benchmark_run.v1"
 LOOP_TICK_SCHEMA = "llr.repo_loop_tick.v1"
 
-LAW_LIFECYCLES = ("HYPOTHESIS", "CORROBORATED", "RUNTIME_VERIFIED", "REFINED", "FALSIFIED")
+LAW_LIFECYCLES = ("HYPOTHESIS", "CORROBORATED", "RUNTIME_VERIFIED", "REFINED", "CONSOLIDATED", "FALSIFIED")
 LAW_LABELS_ZH = {
     "HYPOTHESIS": "初步假设",
     "CORROBORATED": "多 PR 强化",
     "RUNTIME_VERIFIED": "运行实证定律",
     "REFINED": "边界已细化",
+    "CONSOLIDATED": "已抽象升华归并",
     "FALSIFIED": "已证伪淘汰",
 }
+
+_GRADLE_MODULE_TASK_RE = re.compile(r"(:[a-zA-Z0-9_:-]+):test[A-Za-z0-9_]*")
+
+
+def _extract_gradle_tested_modules(command: str) -> Set[str]:
+    mods: Set[str] = set()
+    for m in _GRADLE_MODULE_TASK_RE.findall(command or ""):
+        norm = re.sub(r"/src$", "", m.strip().lower().lstrip(":")).replace("/", ":")
+        if norm:
+            mods.add(norm)
+    return mods
+
+
+def _extract_law_scoped_modules(title: str, body: Dict[str, Any]) -> Set[str]:
+    mods: Set[str] = set()
+    for m in (body.get("applies_to_modules") or ()):
+        s = re.sub(r"/src$", "", str(m or "").strip().lower().lstrip(":")).replace("/", ":")
+        if s and s != "workspace":
+            mods.add(s)
+    hdr = re.match(r"^\s*([:a-zA-Z0-9_/-]+)\s*·", title or "")
+    if hdr:
+        s = re.sub(r"/src$", "", hdr.group(1).strip().lower().lstrip(":")).replace("/", ":")
+        if s and s != "workspace":
+            mods.add(s)
+    return mods
+
+
+def _gradle_command_matches_law_scope(command: str, title: str, body: Dict[str, Any]) -> bool:
+    """Return True if `command` tests a Gradle module owned by this law (or has no explicit module scope mismatch)."""
+    tested = _extract_gradle_tested_modules(command)
+    if not tested:
+        return True
+    lmods = _extract_law_scoped_modules(title, body)
+    if not lmods:
+        return True
+    for tm in tested:
+        for lm in lmods:
+            if tm == lm or tm.endswith(":" + lm) or lm.endswith(":" + tm):
+                return True
+    return False
 
 _SYMBOL_TOKEN_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]{3,48}|[a-z][a-zA-Z0-9_]{3,36}\.[A-Za-z_][A-Za-z0-9_]{2,36})\b")
 _CALL_TOKEN_RE = re.compile(r"\b([a-zA-Z_][A-Za-z0-9_]{3,42})\s*\(")
@@ -686,6 +727,7 @@ def verify_law_runtime(
     git_head: str = "",
     excerpt: str = "",
     approve: bool = False,
+    enforce_scope: bool = True,
 ) -> Dict[str, Any]:
     """Bind a law-specific passing Gradle/unit/audit/App Runtime verification directly to `law_id`."""
     identifier(workspace, "Workspace")
@@ -707,6 +749,12 @@ def verify_law_runtime(
     key = privacy_key(store)
     stamp = now()
     body = json.loads(row["body"]) if row["body"] else {}
+    if enforce_scope and clean_kind == "gradle_unit_test":
+        require(
+            _gradle_command_matches_law_scope(command, str(row["title"] or ""), body),
+            f"Gradle test module(s) {_extract_gradle_tested_modules(command)} do not match law scope "
+            f"{_extract_law_scoped_modules(str(row['title'] or ''), body)}; run tests owned by this law's module",
+        )
     checks = list(body.get("runtime_checks") or ())
     check_obj = {
         "check_id": "law-rt-" + digest(f"{workspace}|{law_id}|{clean_kind}|{command}".encode("utf-8"))[:10],
@@ -752,23 +800,34 @@ def list_repo_laws(store: Store, workspace: str, *, limit: int = 50) -> Dict[str
     """Return active reinforced laws ordered by lifecycle strength & support count."""
     identifier(workspace, "Workspace")
     store.workspace(workspace)
-    order = {"RUNTIME_VERIFIED": 0, "REFINED": 1, "CORROBORATED": 2, "HYPOTHESIS": 3, "FALSIFIED": 4}
+    order = {"RUNTIME_VERIFIED": 0, "REFINED": 1, "CORROBORATED": 2, "HYPOTHESIS": 3, "CONSOLIDATED": 4, "FALSIFIED": 5}
     rows = store.db.execute(
         "SELECT * FROM repo_laws WHERE workspace=?", (workspace,),
     ).fetchall()
     items: List[Dict[str, Any]] = []
     counts = {k: 0 for k in LAW_LIFECYCLES}
+    principles_count = 0
     for r in rows:
         lc = str(r["lifecycle"])
         if lc in counts:
             counts[lc] += 1
         b = json.loads(r["body"]) if r["body"] else {}
+        is_principle = bool(b.get("is_abstracted_principle"))
+        if is_principle and lc not in ("FALSIFIED", "CONSOLIDATED"):
+            principles_count += 1
+        if lc == "CONSOLIDATED":
+            continue
         items.append({
             "law_id": r["law_id"],
             "slot_id": r["slot_id"],
             "title": r["title"],
             "lifecycle": lc,
             "lifecycle_label": LAW_LABELS_ZH.get(lc, lc),
+            "is_abstracted_principle": is_principle,
+            "facet_id": str(b.get("facet_id") or ""),
+            "mechanism_why": str(b.get("mechanism_why") or ""),
+            "scope_variants": list(b.get("scope_variants") or ()),
+            "falsifiable_hypothesis": str(b.get("falsifiable_hypothesis") or ""),
             "version": int(r["version"]),
             "support_count": int(r["support_count"]),
             "refute_count": int(r["refute_count"]),
@@ -782,11 +841,19 @@ def list_repo_laws(store: Store, workspace: str, *, limit: int = 50) -> Dict[str
             "updated_at": r["updated_at"],
             "verified_at": r["verified_at"],
         })
-    items.sort(key=lambda x: (order.get(x["lifecycle"], 9), -x["support_count"], -x["confidence"], x["law_id"]))
+    items.sort(key=lambda x: (
+        0 if x["is_abstracted_principle"] else 1,
+        order.get(x["lifecycle"], 9),
+        -x["support_count"],
+        -x["confidence"],
+        x["law_id"],
+    ))
     return {
         "schema": "llr.repo_laws_list.v1",
         "workspace": workspace,
         "total": len(items),
+        "principles_count": principles_count,
+        "consolidated_fragments_count": counts.get("CONSOLIDATED", 0),
         "lifecycle_counts": counts,
         "laws": items[:limit],
         "model_calls": 0,
@@ -813,9 +880,9 @@ def run_held_out_pr_benchmark(
         "SELECT COUNT(*) FROM repo_pr_studies WHERE workspace=?", (workspace,),
     ).fetchone()[0])
 
-    # Load active learned laws.
+    # Load active learned laws (exclude FALSIFIED and CONSOLIDATED raw fragments subsumed by principles).
     law_rows = store.db.execute(
-        "SELECT * FROM repo_laws WHERE workspace=? AND lifecycle != 'FALSIFIED'", (workspace,),
+        "SELECT * FROM repo_laws WHERE workspace=? AND lifecycle NOT IN ('FALSIFIED', 'CONSOLIDATED')", (workspace,),
     ).fetchall()
     laws: List[Dict[str, Any]] = []
     runtime_laws_count = 0
@@ -829,15 +896,22 @@ def run_held_out_pr_benchmark(
             pstr = str(pat).strip()
             if len(pstr) >= 5:
                 forb_compiled.append((pstr, re.compile(r"\b" + re.escape(pstr) + r"\b")))
+        cats = {str(c).lower() for c in (b.get("categories") or ()) if str(c).strip()}
+        primary_cat = str(b.get("category") or "general").lower()
+        cats.add(primary_cat)
         laws.append({
             "law_id": str(r["law_id"]),
             "slot_id": str(r["slot_id"]),
             "lifecycle": lc,
-            "category": str(b.get("category") or "general").lower(),
+            "category": primary_cat,
+            "categories": cats,
             "modules": {_norm_module_key(str(m)) for m in (b.get("applies_to_modules") or ()) if str(m).strip()},
             "preferred_seams": {str(s).lower() for s in (b.get("preferred_seams") or ())},
             "forb_patterns": forb_compiled,
-            "tokens": _tokenize_text(f"{r['title']} {b.get('statement', '')} {' '.join(b.get('preferred_seams') or ())}"),
+            "tokens": _tokenize_text(
+                f"{r['title']} {b.get('statement', '')} {' '.join(b.get('preferred_seams') or ())} "
+                f"{' '.join(b.get('absorbed_keywords') or ())}"
+            ),
         })
 
     # Load active rulepack regexes & explored Atlas legacy warnings & module priors.
@@ -945,7 +1019,7 @@ def run_held_out_pr_benchmark(
                     for lw in laws:
                         if lw["modules"] and mkey_low and mkey_low not in lw["modules"]:
                             continue
-                        if lw["category"] == pair["category"] and len(ctoks & lw["tokens"]) >= 2:
+                        if pair["category"] in lw["categories"] and len(ctoks & lw["tokens"]) >= 2:
                             caught_rej = True
                             break
                 if caught_rej:
